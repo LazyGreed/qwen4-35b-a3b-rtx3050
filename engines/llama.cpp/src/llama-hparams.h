@@ -368,6 +368,14 @@ struct llama_hparams {
     // Shared indexers reuse top-k from previous full layer
     std::array<uint32_t, LLAMA_MAX_LAYERS> is_indexer_full_impl;
 
+    // Looped Qwen4 recurrent depth. loop_n_passes == 1 is the stock single pass and the
+    // mixers are then unused, so an ordinary checkpoint loads bit-identical.
+    uint32_t loop_n_passes   = 1;
+    uint32_t loop_core_start = 0;   // first layer of the repeated block
+    uint32_t loop_core_end   = 0;   // one past the last repeated layer
+    std::array<uint32_t, 4> loop_mixer_layers = { 0, 0, 0, 0 }; // cross-pass mixers, after these layers
+    float    loop_cd_omega   = 0.0f; // LoopCD-Hidden blend, 0 disables it
+
     // DeepSeek-V4
     uint32_t dsv4_o_group_count        = 0;
     uint32_t dsv4_o_lora_rank          = 0;

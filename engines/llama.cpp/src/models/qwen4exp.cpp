@@ -53,6 +53,21 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
     qwen4exp_require_nonzero(ml, LLM_KV_HYPER_CONNECTION_LOW_RANK, hparams.hc_low_rank);
     hparams.n_embd_out_impl = hparams.dsv4_hc_mult * hparams.n_embd;
 
+    // Looped Qwen4 (optional). Absent keys keep the stock single pass.
+    ml.get_key(LLM_KV_LOOP_N_PASSES,   hparams.loop_n_passes,   false);
+    ml.get_key(LLM_KV_LOOP_CORE_START, hparams.loop_core_start, false);
+    ml.get_key(LLM_KV_LOOP_CORE_END,   hparams.loop_core_end,   false);
+    ml.get_key(LLM_KV_LOOP_CD_OMEGA,   hparams.loop_cd_omega,   false);
+    ml.get_key_or_arr(LLM_KV_LOOP_MIXER_LAYERS, hparams.loop_mixer_layers, 4, false);
+    if (hparams.loop_n_passes > 1) {
+        if (!(0 < hparams.loop_core_start && hparams.loop_core_start < hparams.loop_core_end &&
+              hparams.loop_core_end < hparams.n_layer())) {
+            throw std::runtime_error(format("%s: loop core range [%u, %u) is not inside 40 layers",
+                                            ml.llm_kv(LLM_KV_LOOP_N_PASSES).c_str(),
+                                            hparams.loop_core_start, hparams.loop_core_end));
+        }
+    }
+
     ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
     ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
     ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);

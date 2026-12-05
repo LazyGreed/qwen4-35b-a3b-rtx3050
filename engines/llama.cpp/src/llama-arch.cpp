@@ -374,6 +374,12 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_ATTENTION_LOG_SCALE_FLOOR,              "%s.attention.log_scale_floor"              },
     { LLM_KV_ATTENTION_LOG_SCALE_ALPHA,              "%s.attention.log_scale_alpha"              },
 
+    { LLM_KV_LOOP_N_PASSES,                          "%s.loop.n_passes"                         },
+    { LLM_KV_LOOP_CORE_START,                        "%s.loop.core_start"                       },
+    { LLM_KV_LOOP_CORE_END,                          "%s.loop.core_end"                         },
+    { LLM_KV_LOOP_MIXER_LAYERS,                      "%s.loop.mixer_layers"                     },
+    { LLM_KV_LOOP_CD_OMEGA,                          "%s.loop.cd_omega"                         },
+
     { LLM_KV_HYPER_CONNECTION_COUNT,                 "%s.hyper_connection.count"                 },
     { LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS,   "%s.hyper_connection.sinkhorn_iterations"   },
     { LLM_KV_HYPER_CONNECTION_EPSILON,               "%s.hyper_connection.epsilon"               },
