@@ -3,16 +3,16 @@
 #
 # Usage: launch.sh [fast|balanced|quality] [extra llama-server args...]
 #
-# fast     : 8 expert layers in VRAM, 16K context, MTP speculative decoding
-# balanced : 7 expert layers in VRAM, 32K context, MTP speculative decoding
-# quality  : 5 expert layers in VRAM, 64K context, q8_0 KV, MTP speculative decoding
+# fast     : 7 expert layers in VRAM, 16K context, MTP speculative decoding
+# balanced : 5 expert layers in VRAM, 32K context, MTP speculative decoding
+# quality  : 3 expert layers in VRAM, 64K context, MTP speculative decoding
 #
-# Every flag below was checked against the build in $HOME/qwen4/llama.cpp
-# (b13005). See README.md for the measurements behind the choices.
+# Every flag below was checked against the pinned llama.cpp build (b13005,
+# see build.sh). See README.md for the measurements behind the choices.
 set -euo pipefail
-ROOT=$HOME/qwen4
-BIN=$ROOT/llama.cpp/build/bin/llama-server
-M=$ROOT/models/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf
+. "$(dirname "$0")/common.sh"
+BIN=$LLAMA_BUILD/bin/llama-server
+M=$MODEL
 PROFILE=${1:-balanced}
 shift || true
 
@@ -47,8 +47,7 @@ esac
 # hurt decode when it evicts the table aggressively, so it is off by default.
 if [ "${GOVERNOR:-0}" = 1 ]; then
     setsid nohup python3 "$(dirname "$0")/cache-governor.py" \
-        "$ROOT/models/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf" \
-        --interval 30 --min-avail-gib 3 > "$ROOT/logs/governor.log" 2>&1 &
+        "$ENGRAM" --interval 30 --min-avail-gib 3 > "$LOGS/governor.log" 2>&1 &
 fi
 
 exec "$BIN" "${common[@]}" "$@"

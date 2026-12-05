@@ -45,20 +45,47 @@ an i5-12450HX and 20 GB of RAM, using <a href="https://github.com/ggml-org/llama
 
 ## Quick start
 
+### On a machine with the same configuration (recommended)
+
 ```bash
-# 1. build llama.cpp with CUDA for this GPU
-scripts/build.sh
+git clone https://github.com/LazyGreed/qwen4-35b-a3b-rtx3050.git qwen4
+cd qwen4
+scripts/install.sh          # checks the machine, builds, downloads, smoke-tests
+scripts/launch.sh balanced  # serve the API on 127.0.0.1:8080
+```
 
-# 2. fetch the model + engram shard (about 27 GB, needs the `hf` CLI)
-scripts/download.sh
+`install.sh` is idempotent: it skips the build and the download when they
+already exist, and it fails loudly when a tool is missing or disk is low.
 
-# 3. serve an OpenAI-compatible API on 127.0.0.1:8080
-scripts/launch.sh balanced
+### Manual steps
 
-# 4. measure it / check quality
+```bash
+scripts/build.sh                          # llama.cpp with CUDA for SM 8.6 (pinned commit)
+scripts/download.sh                       # model + engram shard, ~27 GB (needs `hf`)
+scripts/launch.sh balanced                # OpenAI-compatible API on 127.0.0.1:8080
 python3 scripts/bench_api.py --context 16384 --max-tokens 128
 python3 scripts/quality_check.py --context 16384
 ```
+
+### Where things live
+
+Everything is rooted at `$QWEN4_ROOT` (default `$HOME/qwen4`):
+
+| Path | Contents |
+|---|---|
+| `$QWEN4_ROOT/llama.cpp` | llama.cpp checkout and build |
+| `$QWEN4_ROOT/models` | GGUF weights |
+| `$QWEN4_ROOT/logs` | server logs and pid files |
+
+```bash
+QWEN4_ROOT=$HOME/qwen4 scripts/install.sh     # install somewhere else
+MODELS=/mnt/big/qwen4-models scripts/launch.sh fast
+```
+
+### Prerequisites
+
+CachyOS/Arch: `pacman -S --needed base-devel cmake ninja cuda curl git python-huggingface-hub`,
+a recent NVIDIA driver, and ~40 GiB free on the target disk.
 
 ## Model layout
 
@@ -175,6 +202,8 @@ Keep zram (compressed RAM, no NVMe writes).
 
 ```
 scripts/
+  install.sh        one-shot setup for a matching machine (check, build, fetch, smoke test)
+  common.sh         shared paths, everything under $QWEN4_ROOT
   build.sh          compile llama.cpp with CUDA for SM 8.6 (pinned commit)
   download.sh       fetch the GGUF model and engram shard
   launch.sh         serve the API with a profile (fast/balanced/quality)

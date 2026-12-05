@@ -2,12 +2,12 @@
 # Start llama-server with a given config and wait until it answers.
 # Usage: serve.sh <tag> [llama-server args...]
 set -u
-ROOT=$HOME/qwen4
-BIN=$ROOT/llama.cpp/build/bin/llama-server
-M=$ROOT/models/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf
+. "$(dirname "$0")/common.sh"
+BIN=$LLAMA_BUILD/bin/llama-server
+M=$MODEL
 tag=$1; shift
-log=$ROOT/logs/server-$tag.log
-pidfile=$ROOT/logs/server-$tag.pid
+log=$LOGS/server-$tag.log
+pidfile=$LOGS/server-$tag.pid
 
 # one server at a time on this machine
 pkill -x llama-server 2>/dev/null

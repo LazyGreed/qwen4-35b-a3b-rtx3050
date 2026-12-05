@@ -2,8 +2,9 @@
 # Build llama.cpp for this laptop: RTX 3050 Laptop (Ampere SM 8.6), CUDA 13.5.
 # CachyOS / Arch: pacman -S --needed base-devel cmake ninja cuda
 set -euo pipefail
-SRC=${SRC:-$HOME/qwen4/llama.cpp}
-BUILD=${BUILD:-$SRC/build}
+. "$(dirname "$0")/common.sh"
+SRC=${SRC:-$LLAMA_SRC}
+BUILD=${BUILD:-$LLAMA_BUILD}
 # Commit all numbers in README.md were measured with (build b13005).
 PIN=${PIN:-0a069810e}
 
