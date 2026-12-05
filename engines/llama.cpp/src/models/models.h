@@ -3176,6 +3176,11 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inject,
                             int   il);
 
+        // Looped Qwen4: which pass the layer loop is in. Pass p > 0 maps its
+        // core layers to the extra cache cells (see hparams::cache_layer_to_model).
+        int loop_pass = 0;
+        int loop_cache_il(int il) const;
+
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,
