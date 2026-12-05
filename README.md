@@ -231,6 +231,7 @@ scripts/
   bench_api.py      streaming benchmark: TTFT, prefill, decode, VRAM, RSS, NVMe, swap
   sweep.sh          llama-bench placement sweeps
   quality_check.py  coding / reasoning / fact / needle checks
+  manifest.py       record the machine, OS, toolchain and model hashes (G00)
   cache-governor.py experiment: drop engram pages from the page cache
 benchmarks/         raw JSON output of every measured run
 benchmarks/sweeps/  raw llama-bench logs behind the placement table
