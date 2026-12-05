@@ -100,15 +100,71 @@ def adapter_tensors(adapter_dir, cfg, passes, hc_lr):
     return out
 
 
+# The engine refuses a sidecar whose binding does not match the loaded base.
+BINDING_KEYS = ("block_count", "embedding_length", "hyper_connection.low_rank")
+
+
+def write_sidecar(args):
+    base = sorted(glob.glob(os.path.join(args.base, "*.gguf")))[0] if os.path.isdir(args.base) else args.base
+    r = gguf.GGUFReader(base)
+    arch = str(bytes(r.get_field("general.architecture").parts[-1]), "utf-8")
+
+    def value(key):
+        f = r.get_field(f"{arch}.{key}")
+        if f is None:
+            raise SystemExit(f"base model has no {arch}.{key}")
+        return f.contents()
+
+    with open(os.path.join(args.adapter, "loop_adapter_mlx.json")) as f:
+        cfg = json.load(f)
+    hc_lr = int(value("hyper_connection.low_rank"))
+    extra = adapter_tensors(args.adapter, cfg, args.passes, hc_lr)
+
+    if os.path.exists(args.out):
+        raise SystemExit(f"{args.out} exists, refusing to overwrite")
+    w = gguf.GGUFWriter(args.out, arch, endianess=gguf.GGUFEndian.LITTLE)
+    w.add_string("general.name", os.path.basename(args.adapter) + "-loop-adapter")
+    w.add_uint32(f"{arch}.loop.adapter_version", 1)
+    for key in BINDING_KEYS:
+        v = value(key)
+        if isinstance(v, int):
+            w.add_uint32(f"{arch}.{key}", v)
+        else:
+            raise SystemExit(f"unexpected type for {key}: {type(v)}")
+    w.add_uint32(f"{arch}.loop.n_passes", args.passes)
+    w.add_uint32(f"{arch}.loop.core_start", int(cfg["core_start"]))
+    w.add_uint32(f"{arch}.loop.core_end", int(cfg["core_end"]))
+    w.add_array(f"{arch}.loop.mixer_layers", [int(x) for x in cfg["mixer_layers"]])
+    w.add_float32(f"{arch}.loop.cd_omega", float(args.cd_omega))
+    for name, (arr, raw_shape) in extra.items():
+        w.add_tensor(name, np.ascontiguousarray(arr, dtype=np.float32), raw_shape=raw_shape)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    print(f"wrote {args.out} ({os.path.getsize(args.out)/1e6:.2f} MB): {len(extra)} tensors, "
+          f"passes {args.passes}, core {cfg['core_start']}..{cfg['core_end']}")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--src", required=True, help="model GGUF file or directory of shards")
+    ap.add_argument("--src", help="model GGUF file or directory of shards")
+    ap.add_argument("--adapter-only", action="store_true",
+                    help="write only the adapter sidecar (tensors + loop metadata + base binding)")
+    ap.add_argument("--base", help="base model GGUF/dir to bind the sidecar to (with --adapter-only)")
     ap.add_argument("--adapter", required=True, help="adapter dir with loop_adapter_mlx.{json,safetensors}")
     ap.add_argument("--passes", type=int, default=3)
     ap.add_argument("--cd-omega", type=float, default=0.0)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
+    if args.adapter_only:
+        if not args.base:
+            raise SystemExit("--adapter-only needs --base to bind the sidecar to")
+        return write_sidecar(args)
+    if not args.src:
+        raise SystemExit("--src is required")
     srcs = sorted(glob.glob(os.path.join(args.src, "*.gguf"))) if os.path.isdir(args.src) else [args.src]
     if not srcs:
         raise SystemExit(f"no GGUF in {args.src}")
@@ -144,21 +200,28 @@ def main():
             if key in seen or key in ("split.no", "split.count"):
                 continue
             seen.add(key)
-            sub = field.types[-1] if field.types else None
-            writer.add_key_value(key, field.parts[-1], vtype=field.types[0], sub_type=sub)
+            sub = field.types[-1] if field.types[0] == gguf.GGUFValueType.ARRAY else None
+            writer.add_key_value(key, field.contents(), vtype=field.types[0], sub_type=sub)
     writer.add_uint32(f"{arch}.loop.n_passes", args.passes)
     writer.add_uint32(f"{arch}.loop.core_start", int(cfg["core_start"]))
     writer.add_uint32(f"{arch}.loop.core_end", int(cfg["core_end"]))
     writer.add_array(f"{arch}.loop.mixer_layers", [int(x) for x in cfg["mixer_layers"]])
     writer.add_float32(f"{arch}.loop.cd_omega", float(args.cd_omega))
 
-    # TensoInfo is filled in directly: add_tensor() reads raw_shape as a byte
-    # shape, and the merged ragged tensors (hc_*_down_inject, ne0 = 260) fail
-    # that check even though llama.cpp handles them.
+    # The writer keeps shapes in row-major order and reverses them into ggml
+    # ne order when writing, and raw_shape is a *byte* shape when raw_dtype is
+    # given: innermost dimension = bytes per row. The reader hands back ne
+    # order, so reverse it here; the block-size check then runs on real values.
+    plain = (gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16)
     for r in readers:
         for t in r.tensors:
-            writer.tensors[0][t.name] = gguf.gguf_writer.TensorInfo(
-                shape=t.shape, dtype=t.tensor_type, nbytes=t.data.nbytes, tensor=t.data)
+            if t.tensor_type in plain:
+                writer.add_tensor(t.name, np.asarray(t.data), raw_shape=tuple(reversed(t.shape)))
+            elif t.data.dtype == np.uint8:
+                byte_shape = (*reversed(t.shape[1:]), int(t.data.shape[-1]))
+                writer.add_tensor(t.name, np.asarray(t.data), raw_shape=byte_shape, raw_dtype=t.tensor_type)
+            else:
+                writer.add_tensor(t.name, np.asarray(t.data), raw_shape=tuple(reversed(t.shape)), raw_dtype=t.tensor_type)
     for name, (arr, raw_shape) in extra.items():
         writer.add_tensor(name, np.ascontiguousarray(arr, dtype=np.float32), raw_shape=raw_shape)
 

@@ -1,0 +1,162 @@
+"""Round-trip and validation tests for tools/loop_adapter_gguf.py.
+
+Covers the three failure modes that blocked the merged export:
+  * metadata of every GGUF type survives write -> read
+  * quantized tensors are described by their byte shape, and a wrong byte
+    shape is rejected by gguf-py's block-size check instead of bypassed
+  * the adapter sidecar's tensors equal the safetensors values after the
+    ggml layout transform (transpose + zero padding to the HC rank)
+
+Self-contained: builds its own fixtures, no model files needed.
+
+    uv run tests/test_loop_adapter_gguf.py
+"""
+
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tools"))
+
+import gguf
+
+from loop_adapter_gguf import adapter_tensors, load_safetensors, pad_rank
+
+
+def roundtrip_kv(writer_kv, path):
+    w = gguf.GGUFWriter(path, "qwen4exp")
+    for key, val, vtype, sub in writer_kv:
+        w.add_key_value(key, val, vtype=vtype, sub_type=sub)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.close()
+    r = gguf.GGUFReader(path)
+    return {k: r.get_field(k).contents() for k in r.fields if not k.startswith("GGUF.")}
+
+
+def test_metadata_roundtrip(tmp):
+    V = gguf.GGUFValueType
+    cases = [
+        ("t.str",   "qwen4exp",            V.STRING,  None),
+        ("t.u32",   28,                   V.UINT32,  None),
+        ("t.i32",   -7,                   V.INT32,   None),
+        ("t.f32",   0.125,                V.FLOAT32, None),
+        ("t.bool",  True,                 V.BOOL,    None),
+        ("t.arr_s", ["blk.12", "loop"],    V.ARRAY,   V.STRING),
+        ("t.arr_i", [15, 19, 23, 27],      V.ARRAY,   V.INT32),
+        ("t.arr_u", [1, 2, 3],             V.ARRAY,   V.UINT32),
+        ("t.arr_b", [True, False, True],   V.ARRAY,   V.BOOL),
+    ]
+    got = roundtrip_kv(cases, os.path.join(tmp, "kv.gguf"))
+    for key, val, _, _ in cases:
+        assert got[key] == val, f"{key}: {got[key]!r} != {val!r}"
+    print(f"  metadata round-trip: {len(cases)} keys of 7 types ok")
+    # gguf-py refuses empty arrays; keep that explicit rather than silent
+    try:
+        roundtrip_kv([("t.empty", [], V.ARRAY, V.INT32)], os.path.join(tmp, "empty.gguf"))
+    except ValueError as e:
+        assert "Empty array" in str(e), e
+        print("  empty array rejected as expected")
+
+
+def test_quantized_shape_validation(tmp):
+    """A Q8_0 row must be described in bytes; the block check must run."""
+    rng = np.random.default_rng(0)
+    ne0, ne1 = 64, 3                      # 64 elements = 2 blocks of 32
+    q = gguf.quants.quantize(rng.standard_normal((ne1, ne0)).astype(np.float32), gguf.GGMLQuantizationType.Q8_0)
+    assert q.shape == (ne1, ne0 // 32 * 34), q.shape
+
+    path = os.path.join(tmp, "q.gguf")
+    w = gguf.GGUFWriter(path, "qwen4exp")
+    # tensor shapes are row-major, and a byte shape carries bytes-per-row last
+    w.add_tensor("blk.0.q.weight", q, raw_shape=(ne1, q.shape[-1]), raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+    r = gguf.GGUFReader(path)
+    t = r.tensors[0]
+    assert tuple(t.shape) == (ne0, ne1), t.shape
+    assert np.array_equal(np.asarray(t.data), q), "quantized bytes changed"
+
+    w = gguf.GGUFWriter(os.path.join(tmp, "bad.gguf"), "qwen4exp")
+    try:
+        w.add_tensor("blk.0.q.weight", q, raw_shape=(ne1, ne0), raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+    except ValueError as e:
+        assert "block size" in str(e) or "type size" in str(e), e
+        print(f"  wrong byte shape rejected: {str(e).splitlines()[0][:70]}")
+    else:
+        raise AssertionError("invalid byte shape was accepted")
+    print("  quantized byte-shape validation ok")
+
+
+def test_adapter_layout(tmp):
+    """The sidecar tensor equals the safetensors value, padded and transposed."""
+    adir = os.path.join(tmp, "adapter")
+    os.makedirs(adir)
+    hc_lr, r, d, hc = 8, 3, 4, 2
+    tens = {
+        "workspace_entry.norm_s.weight": np.arange(d * hc, dtype=np.float32),
+        "workspace_entry.norm_a.weight": np.arange(d * hc, dtype=np.float32) + 1,
+        "workspace_entry.entry_a_t":     np.arange(2 * d * hc * r, dtype=np.float32).reshape(2 * d * hc, r),
+        "workspace_entry.entry_b_t":     np.arange(r * d * hc, dtype=np.float32).reshape(r, d * hc),
+        "pass.1.workspace_entry.gs_tanh": np.array([0.5, -0.25], dtype=np.float32),
+        "pass.1.workspace_entry.gm_tanh": np.array([0.125, 0.75], dtype=np.float32),
+        "mixer.15.norm.weight":          np.arange(d * hc, dtype=np.float32),
+        "mixer.15.mix_a_t":              np.arange(d * hc * r, dtype=np.float32).reshape(d * hc, r),
+        "mixer.15.mix_b_t":              np.arange(r * d * hc, dtype=np.float32).reshape(r, d * hc),
+        "pass.1.mixer.15.gamma_tanh":    np.array([0.5, 0.5], dtype=np.float32),
+        "pass.1.mixer.15.one_plus_dkappa_tanh": np.array([1.5, 0.5], dtype=np.float32),
+    }
+    header, off = {}, 0
+    blobs = []
+    for name, arr in tens.items():
+        arr = np.ascontiguousarray(arr, dtype=np.float32)
+        header[name] = {"dtype": "F32", "shape": list(arr.shape), "data_offsets": [off, off + arr.nbytes]}
+        blobs.append(arr.tobytes())
+        off += arr.nbytes
+    hb = json.dumps(header).encode()
+    with open(os.path.join(adir, "loop_adapter_mlx.safetensors"), "wb") as f:
+        f.write(struct.pack("<Q", len(hb)))
+        f.write(hb)
+        for b in blobs:
+            f.write(b)
+    cfg = {"core_start": 12, "core_end": 28, "mixer_layers": [15]}
+    with open(os.path.join(adir, "loop_adapter_mlx.json"), "w") as f:
+        json.dump(cfg, f)
+
+    out = adapter_tensors(adir, cfg, passes=2, hc_lr=hc_lr)
+    loaded = load_safetensors(os.path.join(adir, "loop_adapter_mlx.safetensors"))
+
+    # [k, r] matrices are stored with ne = (hc_lr, k): padded then transposed
+    a = out["blk.12.loop_we.a.weight"][0]
+    want = pad_rank(loaded["workspace_entry.entry_a_t"], hc_lr, axis=1).T
+    assert a.shape == (hc_lr, 2 * d * hc), a.shape
+    assert np.array_equal(a, want), "loop_we.a layout"
+    # [r, n] matrices keep their orientation, padded along r
+    b = out["blk.12.loop_we.b.weight"][0]
+    assert b.shape == (hc_lr, d * hc) and np.array_equal(b, pad_rank(loaded["workspace_entry.entry_b_t"], hc_lr, axis=0))
+    # gate vectors stay 1-D in ne order
+    assert np.array_equal(out["blk.12.loop_we.gs.p1"][0], loaded["pass.1.workspace_entry.gs_tanh"])
+    assert np.array_equal(out["blk.15.loop_mixer.dkappa.p1"][0], loaded["pass.1.mixer.15.one_plus_dkappa_tanh"])
+    print(f"  adapter layout: {len(out)} tensors, rank padded {r}->{hc_lr}")
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        print("loop_adapter_gguf tests")
+        test_metadata_roundtrip(tmp)
+        test_quantized_shape_validation(tmp)
+        test_adapter_layout(tmp)
+    print("all passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
