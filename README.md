@@ -183,10 +183,29 @@ not from wall-clock arithmetic. The JSON files now also record the label,
 KV math for the QSA layers (corrected): the 4-token block compression applies
 only to the lightweight MQA indexer, the 10 QSA layers store full K/V for every
 token: 10 layers x 2 KV heads x 256 dim x 2 (K+V) x 2 B = 20 KiB per token at
-f16, ~10.6 KiB at q8_0 and ~5.6 KiB at q4_0. That is 5.0 GiB (f16), 2.66 GiB
-(q8_0) or 1.41 GiB (q4_0) at 256K, plus the indexer cache, which is why a 256K
-context needs `-nkvo` on 6 GB of VRAM. Context is not cheap; the GDN layers'
-recurrent state is the cheap part (~60 MiB, constant).
+f16, ~10.6 KiB at q8_0 and ~5.6 KiB at q4_0. The indexer cache adds ~5 KiB per
+token at f16 (measured: 160 MiB at 32K, a quarter of the K/V as its keys are
+pooled), so a 256K context costs 6.25 GiB at f16, 3.3 GiB at q8_0 or 1.75 GiB at
+q4_0 - which is why it needs `-nkvo` on 6 GB of VRAM. Context is not cheap; the
+GDN layers' recurrent state is the cheap part (~60 MiB, constant).
+
+### KV cache format (`scripts/kv_sweep.sh`, 32K context, balanced placement)
+
+One variable changed, everything else fixed: same model, `-ngl 99 -ncmoe 36
+-ub 128 -t 8`, flash attention on, warm page cache, `-p 4096 -n 64 -r 3` in
+llama-bench. Allocations are the server's own report; VRAM is `nvidia-smi`
+while loaded.
+
+| k/v | attention KV | indexer | VRAM loaded | prefill 4096 | decode 64 |
+|---|---|---|---|---|---|
+| f16 | 640 MiB | 160 MiB | 5037 MiB | 221.6 tok/s | 23.63 tok/s |
+| q8_0 | 340 MiB | 85 MiB | 4671 MiB | 220.5 tok/s | 23.60 tok/s |
+| q4_0 | 180 MiB | 45 MiB | 4471 MiB | 220.8 tok/s | 23.55 tok/s |
+
+Quantizing the cache is a memory trade, not a speed one: both prefill and
+decode land within noise across the three formats, while the 32K cache drops
+from 800 MiB to 225 MiB. That 575 MiB is VRAM the expert pool can use, and it
+scales: roughly 4.5 GiB at 256K. Raw logs in `benchmarks/sweeps/sweep-kv-*.log`.
 
 ## Quality
 
