@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Streaming benchmark for an OpenAI-compatible llama-server endpoint.
+
+Measures TTFT, prompt processing and decode speed while sampling host
+resources (VRAM, RSS, NVMe, swap, temperature) from /proc and nvidia-smi.
+Stdlib only.
+"""
+import argparse
+import json
+import os
+import statistics
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+SAMPLE_INTERVAL = 0.5
+
+
+def read_kv(path, sep=None):
+    out = {}
+    with open(path) as f:
+        for line in f:
+            parts = line.split(sep) if sep else line.split()
+            if len(parts) >= 2:
+                out[parts[0].rstrip(":")] = parts[1]
+    return out
+
+
+def diskstats():
+    out = {}
+    with open("/proc/diskstats") as f:
+        for line in f:
+            p = line.split()
+            if p[2].startswith("nvme") and "p" not in p[2]:
+                out[p[2]] = (int(p[5]) * 512, int(p[9]) * 512)  # sectors read/written
+    return out
+
+
+def nvidia():
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used,utilization.gpu,temperature.gpu,power.draw",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=2)
+        if r.returncode == 0:
+            v = [x.strip() for x in r.stdout.strip().split(",")]
+            return {"vram_mib": float(v[0]), "gpu_util": float(v[1]),
+                    "gpu_temp": float(v[2]), "gpu_watt": float(v[3])}
+    except Exception:
+        pass
+    return {}
+
+
+def hw_temps():
+    out = {}
+    for base in ("/sys/class/hwmon", "/sys/class/thermal"):
+        for d in sorted(os.listdir(base)):
+            p = os.path.join(base, d)
+            name = None
+            for cand in ("name", "type"):
+                fp = os.path.join(p, cand)
+                if os.path.exists(fp):
+                    name = open(fp).read().strip()
+                    break
+            for t in sorted(os.listdir(p)):
+                if t.startswith("temp") and t.endswith("_input"):
+                    try:
+                        out[f"{name or d}:{t}"] = int(open(os.path.join(p, t)).read()) / 1000.0
+                    except Exception:
+                        pass
+    return out
+
+
+class Sampler(threading.Thread):
+    def __init__(self, server_pid):
+        super().__init__(daemon=True)
+        self.server_pid = server_pid
+        self.stop = threading.Event()
+        self.samples = []
+
+    def run(self):
+        d0 = diskstats()
+        t0 = time.time()
+        while not self.stop.wait(SAMPLE_INTERVAL):
+            mem = read_kv("/proc/meminfo")
+            vm = read_kv("/proc/vmstat")
+            d = diskstats()
+            s = {
+                "t": time.time() - t0,
+                "ram_avail_mib": int(mem["MemAvailable"]) / 1024,
+                "ram_cached_mib": int(mem["Cached"]) / 1024,
+                "swap_used_mib": (int(mem["SwapTotal"]) - int(mem["SwapFree"])) / 1024,
+                "pswpin_pages": int(vm.get("pswpin", 0)),
+                "pswpout_pages": int(vm.get("pswpout", 0)),
+                "majflt": int(vm.get("pgmajfault", 0)),
+                "nvme_read_mib": sum(d[k][0] for k in d if k in d0) / 2**20,
+                "nvme_write_mib": sum(d[k][1] for k in d if k in d0) / 2**20,
+            }
+            if self.server_pid and os.path.exists(f"/proc/{self.server_pid}/status"):
+                st = read_kv(f"/proc/{self.server_pid}/status")
+                s["server_rss_mib"] = int(st.get("VmRSS", 0)) / 1024
+                s["server_peak_rss_mib"] = int(st.get("VmHWM", 0)) / 1024
+            s.update(nvidia())
+            self.samples.append(s)
+
+    def summary(self):
+        if not self.samples:
+            return {}
+        keys = [k for k in self.samples[0] if k != "t"]
+        out = {}
+        for k in keys:
+            vals = [s[k] for s in self.samples if k in s]
+            if not vals:
+                continue
+            if k in ("vram_mib", "server_rss_mib", "server_peak_rss_mib", "ram_avail_mib",
+                     "swap_used_mib", "gpu_temp", "gpu_watt", "gpu_util"):
+                out[k + "_max"] = round(max(vals), 1)
+                out[k + "_min"] = round(min(vals), 1)
+            elif k in ("nvme_read_mib", "nvme_write_mib", "pswpin_pages", "pswpout_pages", "majflt"):
+                out[k] = round(vals[-1] - vals[0], 1)
+        if "ram_avail_mib" in out:
+            pass
+        return out
+
+
+def post_json(url, payload):
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=600) as r:
+        return json.loads(r.read())
+
+
+def tokenize(base, text):
+    return post_json(base + "/tokenize", {"content": text})["tokens"]
+
+
+def stream_chat(base, payload):
+    req = urllib.request.Request(base + "/v1/chat/completions",
+                                 data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    t0 = time.time()
+    ttft = None
+    chunks = 0
+    text = []
+    usage = None
+    timings = None
+    with urllib.request.urlopen(req, timeout=3600) as r:
+        for raw in r:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                j = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            if j.get("usage"):
+                usage = j["usage"]
+            if j.get("timings"):
+                timings = j["timings"]
+            for ch in j.get("choices", []):
+                piece = (ch.get("delta") or {}).get("content")
+                if piece:
+                    if ttft is None:
+                        ttft = time.time() - t0
+                    chunks += 1
+                    text.append(piece)
+    total = time.time() - t0
+    return {"ttft_s": ttft, "total_s": total, "chunks": chunks,
+            "usage": usage, "timings": timings, "text": "".join(text)}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--url", default="http://127.0.0.1:8080")
+    ap.add_argument("--model", default="qwen4")
+    ap.add_argument("--prompt", default="Write a short Python function that merges two sorted lists.")
+    ap.add_argument("--context", type=int, default=0,
+                    help="pad the prompt with filler until it is about this many tokens")
+    ap.add_argument("--max-tokens", type=int, default=128)
+    ap.add_argument("--runs", type=int, default=1)
+    ap.add_argument("--no-thinking", action="store_true")
+    ap.add_argument("--server-pid", type=int, default=0)
+    ap.add_argument("--json-out", default="")
+    ap.add_argument("--label", default="")
+    args = ap.parse_args()
+
+    base = args.url.rstrip("/")
+    prompt = args.prompt
+    if args.context:
+        filler = ("The quick brown fox jumps over the lazy dog while the county "
+                  "clerk records every invoice in a ledger that nobody reads. ")
+        target = int(args.context * 0.85) - args.max_tokens
+        body = prompt + "\n\nReference material:\n"
+        n = len(tokenize(base, body))
+        filler_tokens = len(tokenize(base, filler))
+        while n + filler_tokens < target:
+            body += filler
+            n += filler_tokens
+        prompt = body
+    n_prompt = len(tokenize(base, prompt))
+
+    results = []
+    for i in range(args.runs):
+        sampler = Sampler(args.server_pid)
+        sampler.start()
+        payload = {
+            "model": args.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": args.max_tokens,
+            "temperature": 0,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if args.no_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        r = stream_chat(base, payload)
+        time.sleep(1)
+        sampler.stop.set()
+        sampler.join()
+        r.update(sampler.summary())
+        r["prompt_tokens"] = n_prompt
+        r["label"] = args.label
+        if r["usage"]:
+            gen = r["usage"].get("completion_tokens", r["chunks"])
+        else:
+            gen = r["chunks"]
+        r["decode_tps"] = round(gen / (r["total_s"] - (r["ttft_s"] or 0)), 2) if r["ttft_s"] and gen > 1 else None
+        r["pp_tps"] = round(n_prompt / r["ttft_s"], 1) if r["ttft_s"] else None
+        results.append(r)
+        print(f"[{args.label or 'run'}] ctx={n_prompt} tok  ttft={r['ttft_s']:.2f}s  "
+              f"pp={r['pp_tps']} t/s  decode={r['decode_tps']} t/s  total={r['total_s']:.1f}s  "
+              f"vram_max={r.get('vram_mib_max', '-')} MiB  rss_peak={r.get('server_peak_rss_mib_max', '-')} MiB  "
+              f"nvme_read={r.get('nvme_read_mib', '-')} MiB  swap_max={r.get('swap_used_mib_max', '-')} MiB",
+              flush=True)
+        if i == 0:
+            print("--- sample output ---")
+            print(r["text"][:600])
+            print("---------------------")
+
+    if args.json_out:
+        with open(args.json_out, "w") as f:
+            json.dump(results, f, indent=2)
+
+
+if __name__ == "__main__":
+    main()
