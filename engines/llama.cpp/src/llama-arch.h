@@ -800,6 +800,17 @@ enum llm_tensor {
     LLM_TENSOR_HC_FFN_BASE,
     LLM_TENSOR_HC_FFN_SCALE,
     LLM_TENSOR_HC_ATTN_NORM,   // qwen4exp
+    LLM_TENSOR_LOOP_WE_NORM_S,   // qwen4exp loop
+    LLM_TENSOR_LOOP_WE_NORM_A,   // qwen4exp loop
+    LLM_TENSOR_LOOP_WE_A,   // qwen4exp loop
+    LLM_TENSOR_LOOP_WE_B,   // qwen4exp loop
+    LLM_TENSOR_LOOP_WE_GS,   // qwen4exp loop
+    LLM_TENSOR_LOOP_WE_GM,   // qwen4exp loop
+    LLM_TENSOR_LOOP_MIXER_NORM,   // qwen4exp loop
+    LLM_TENSOR_LOOP_MIXER_A,   // qwen4exp loop
+    LLM_TENSOR_LOOP_MIXER_B,   // qwen4exp loop
+    LLM_TENSOR_LOOP_MIXER_GAMMA,   // qwen4exp loop
+    LLM_TENSOR_LOOP_MIXER_DKAPPA,   // qwen4exp loop
     LLM_TENSOR_HC_ATTN_DOWN,   // qwen4exp
     LLM_TENSOR_HC_ATTN_UP,     // qwen4exp
     LLM_TENSOR_HC_ATTN_INJECT, // qwen4exp

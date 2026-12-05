@@ -280,6 +280,33 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             }
         };
 
+        // Looped Qwen4 adapter (optional): the workspace entry lives once at
+        // loop_core_start, the four cross-pass mixers after their core layers.
+        if (hparams.loop_n_passes > 1 && il == hparams.loop_core_start) {
+            const auto opt = flags | TENSOR_NOT_REQUIRED;
+            layer.loop_we_norm_s = create_tensor(tn(LLM_TENSOR_LOOP_WE_NORM_S, "weight", il), { n_embd, hc }, opt | TENSOR_ALLOW_RESHAPE);
+            layer.loop_we_norm_a = create_tensor(tn(LLM_TENSOR_LOOP_WE_NORM_A, "weight", il), { n_embd, hc }, opt | TENSOR_ALLOW_RESHAPE);
+            layer.loop_we_a      = create_tensor(tn(LLM_TENSOR_LOOP_WE_A,      "weight", il), { 2 * hc_dim, hc_lr }, opt);
+            layer.loop_we_b      = create_tensor(tn(LLM_TENSOR_LOOP_WE_B,      "weight", il), { hc_lr, hc_dim }, opt);
+            for (uint32_t p = 1; p < hparams.loop_n_passes; ++p) {
+                const std::string sfx = format("p%u", p);
+                layer.loop_we_gs[p] = create_tensor(tn(LLM_TENSOR_LOOP_WE_GS, sfx.c_str(), il), { n_embd, hc }, opt | TENSOR_ALLOW_RESHAPE);
+                layer.loop_we_gm[p] = create_tensor(tn(LLM_TENSOR_LOOP_WE_GM, sfx.c_str(), il), { n_embd, hc }, opt | TENSOR_ALLOW_RESHAPE);
+            }
+        }
+        if (hparams.loop_n_passes > 1 &&
+                std::find(hparams.loop_mixer_layers.begin(), hparams.loop_mixer_layers.end(), il) != hparams.loop_mixer_layers.end()) {
+            const auto opt = flags | TENSOR_NOT_REQUIRED;
+            layer.loop_mixer_norm = create_tensor(tn(LLM_TENSOR_LOOP_MIXER_NORM, "weight", il), { n_embd, hc }, opt | TENSOR_ALLOW_RESHAPE);
+            layer.loop_mixer_a    = create_tensor(tn(LLM_TENSOR_LOOP_MIXER_A,    "weight", il), { hc_dim, hc_lr }, opt);
+            layer.loop_mixer_b    = create_tensor(tn(LLM_TENSOR_LOOP_MIXER_B,    "weight", il), { hc_lr, hc_dim }, opt);
+            for (uint32_t p = 1; p < hparams.loop_n_passes; ++p) {
+                const std::string sfx = format("p%u", p);
+                layer.loop_mixer_gamma[p]  = create_tensor(tn(LLM_TENSOR_LOOP_MIXER_GAMMA,  sfx.c_str(), il), { n_embd, hc }, opt | TENSOR_ALLOW_RESHAPE);
+                layer.loop_mixer_dkappa[p] = create_tensor(tn(LLM_TENSOR_LOOP_MIXER_DKAPPA, sfx.c_str(), il), { n_embd, hc }, opt | TENSOR_ALLOW_RESHAPE);
+            }
+        }
+
         // two HC modules per layer: before the token mixer, before the MoE
         layer.hc_attn_norm   = create_tensor(tn(LLM_TENSOR_HC_ATTN_NORM,   "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
         layer.hc_attn_up     = create_tensor(tn(LLM_TENSOR_HC_ATTN_UP,     "weight", il), { hc_lr, hc_dim }, flags);

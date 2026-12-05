@@ -615,6 +615,18 @@ struct llama_layer {
     struct ggml_tensor * index_k_norm = nullptr;
 
     struct ggml_tensor * hc_attn_norm   = nullptr;
+    // Looped Qwen4 adapter (optional). Pass-indexed tensors are [0]=unused, [1..2].
+    struct ggml_tensor * loop_we_norm_s = nullptr;
+    struct ggml_tensor * loop_we_norm_a = nullptr;
+    struct ggml_tensor * loop_we_a      = nullptr;
+    struct ggml_tensor * loop_we_b      = nullptr;
+    std::array<struct ggml_tensor *, 3> loop_we_gs = {};
+    std::array<struct ggml_tensor *, 3> loop_we_gm = {};
+    struct ggml_tensor * loop_mixer_norm = nullptr;
+    struct ggml_tensor * loop_mixer_a    = nullptr;
+    struct ggml_tensor * loop_mixer_b    = nullptr;
+    std::array<struct ggml_tensor *, 3> loop_mixer_gamma  = {};
+    std::array<struct ggml_tensor *, 3> loop_mixer_dkappa = {};
     struct ggml_tensor * hc_attn_down   = nullptr;
     struct ggml_tensor * hc_attn_up     = nullptr;
     struct ggml_tensor * hc_attn_inject = nullptr;
