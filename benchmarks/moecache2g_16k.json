@@ -1,0 +1,52 @@
+[
+  {
+    "ttft_s": 69.57611107826233,
+    "total_s": 79.59270167350769,
+    "chunks": 64,
+    "usage": {
+      "completion_tokens": 64,
+      "prompt_tokens": 13288,
+      "total_tokens": 13352,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 13288,
+      "prompt_ms": 69561.087,
+      "prompt_per_token_ms": 5.2348801173991575,
+      "prompt_per_second": 191.0263420696689,
+      "predicted_n": 64,
+      "predicted_ms": 10017.517,
+      "predicted_per_token_ms": 159.00820634920635,
+      "predicted_per_second": 6.288983587449864
+    },
+    "text": "# Merging Two Sorted Lists\n\nHere's a clean Python function that merges two sorted lists:\n\n```python\ndef merge_sorted(list1, list2):\n    \"\"\"Merge two sorted lists into a single sorted list.\"\"\"\n    merged = []\n    i = j = 0\n\n    while i < len",
+    "ram_avail_mib_max": 12754.7,
+    "ram_avail_mib_min": 11326.4,
+    "swap_used_mib_max": 8406.5,
+    "swap_used_mib_min": 7329.5,
+    "pswpin_pages": 198394,
+    "pswpout_pages": 410051,
+    "majflt": 206991,
+    "nvme_read_mib": 33041.0,
+    "nvme_write_mib": 37.1,
+    "server_rss_mib_max": 9619.9,
+    "server_rss_mib_min": 5372.1,
+    "server_peak_rss_mib_max": 12698.8,
+    "server_peak_rss_mib_min": 12698.8,
+    "vram_mib_max": 4801.0,
+    "vram_mib_min": 4757.0,
+    "gpu_util_max": 90.0,
+    "gpu_util_min": 0.0,
+    "gpu_temp_max": 78.4,
+    "gpu_temp_min": 58.1,
+    "gpu_watt_max": 62.1,
+    "gpu_watt_min": 4.7,
+    "prompt_tokens": 13265,
+    "label": "moecache2g_16k",
+    "decode_tps": 6.39,
+    "pp_tps": 190.7
+  }
+]

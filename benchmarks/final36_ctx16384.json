@@ -1,0 +1,54 @@
+[
+  {
+    "ttft_s": 33.227235317230225,
+    "total_s": 60.31849789619446,
+    "chunks": 96,
+    "usage": {
+      "completion_tokens": 96,
+      "prompt_tokens": 13265,
+      "total_tokens": 13361,
+      "prompt_tokens_details": {
+        "cached_tokens": 6463
+      }
+    },
+    "timings": {
+      "cache_n": 6463,
+      "prompt_n": 6802,
+      "prompt_ms": 33216.493,
+      "prompt_per_token_ms": 4.883342105263158,
+      "prompt_per_second": 204.7777891543216,
+      "predicted_n": 96,
+      "predicted_ms": 27073.728,
+      "predicted_per_token_ms": 284.98661052631576,
+      "predicted_per_second": 3.5089367818129813,
+      "draft_n": 74,
+      "draft_n_accepted": 57
+    },
+    "text": "Here's a clean Python function to merge two sorted lists:\n\n```python\ndef merge_sorted(list1, list2):\n    \"\"\"Merge two sorted lists into a single sorted list.\"\"\"\n    merged = []\n    i = j = 0\n\n    while i < len(list1) and j < len(list2):\n        if list1[i] <= list2[j]:\n            merged.append(list1[i])\n            i += 1\n        else",
+    "ram_avail_mib_max": 10629.5,
+    "ram_avail_mib_min": 10407.5,
+    "swap_used_mib_max": 10010.7,
+    "swap_used_mib_min": 9676.6,
+    "pswpin_pages": 54099,
+    "pswpout_pages": 115144,
+    "majflt": 74150,
+    "nvme_read_mib": 13002.3,
+    "nvme_write_mib": 31.7,
+    "server_rss_mib_max": 8138.6,
+    "server_rss_mib_min": 7016.2,
+    "server_peak_rss_mib_max": 10556.6,
+    "server_peak_rss_mib_min": 10556.6,
+    "vram_mib_max": 5217.0,
+    "vram_mib_min": 5217.0,
+    "gpu_util_max": 91.0,
+    "gpu_util_min": 0.0,
+    "gpu_temp_max": 73.2,
+    "gpu_temp_min": 58.2,
+    "gpu_watt_max": 55.8,
+    "gpu_watt_min": 5.6,
+    "prompt_tokens": 13242,
+    "label": "final36_ctx16384",
+    "decode_tps": 3.54,
+    "pp_tps": 398.5
+  }
+]

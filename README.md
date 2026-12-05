@@ -175,7 +175,7 @@ Keep zram (compressed RAM, no NVMe writes).
 
 ```
 scripts/
-  build.sh          compile llama.cpp with CUDA for SM 8.6
+  build.sh          compile llama.cpp with CUDA for SM 8.6 (pinned commit)
   download.sh       fetch the GGUF model and engram shard
   launch.sh         serve the API with a profile (fast/balanced/quality)
   serve.sh          serve with explicit flags and log/pid management
@@ -183,8 +183,15 @@ scripts/
   sweep.sh          llama-bench placement sweeps
   quality_check.py  coding / reasoning / fact / needle checks
   cache-governor.py experiment: drop engram pages from the page cache
+benchmarks/         raw JSON output of every measured run
 README.md
 ```
+
+The 38 GB under `$HOME/qwen4/` (model weights, llama.cpp checkout,
+build tree, download cache, server logs) is deliberately not in this repo:
+weights are fetched by `scripts/download.sh`, the checkout is pinned by
+`scripts/build.sh`, and the logs are machine-local noise. Only the small,
+reproducible evidence (benchmark JSON) is committed here.
 
 ## References
 

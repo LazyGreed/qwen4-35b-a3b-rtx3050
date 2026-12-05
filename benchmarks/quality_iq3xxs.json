@@ -1,0 +1,15 @@
+{
+  "coding": {
+    "pass": true,
+    "stderr": "",
+    "code": "def merge_sorted(a, b):\n    merged = []\n    i = j = 0\n    while i < len(a) and j < len(b):\n        if a[i] <= b[j]:\n            merged.append(a[i])\n            i += 1\n        else:\n            merged.append(b[j])\n            j += 1\n    merged.extend(a[i:])\n    merged.extend(b[j:])\n    return merged\n"
+  },
+  "reasoning": {
+    "answer": "**42**\n\nTotal distance = 240 + 180 = 420 km. Total time = 3 + 2 = 5 hours. Average speed = 420 \u00f7 5 = **42** km/h.",
+    "pass": false
+  },
+  "fact": {
+    "answer": "Paris",
+    "pass": true
+  }
+}

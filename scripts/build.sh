@@ -4,12 +4,15 @@
 set -euo pipefail
 SRC=${SRC:-$HOME/qwen4/llama.cpp}
 BUILD=${BUILD:-$SRC/build}
+# Commit all numbers in README.md were measured with (build b13005).
+PIN=${PIN:-0a069810e}
 
 if [ ! -d "$SRC/.git" ]; then
     git clone https://github.com/ggml-org/llama.cpp.git "$SRC"
 fi
 cd "$SRC"
-git pull --ff-only
+git fetch origin
+git checkout "$PIN"   # set PIN=master to track the latest build
 
 cmake -B "$BUILD" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
