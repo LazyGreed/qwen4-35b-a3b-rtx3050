@@ -53,26 +53,6 @@ def nvidia():
     return {}
 
 
-def hw_temps():
-    out = {}
-    for base in ("/sys/class/hwmon", "/sys/class/thermal"):
-        for d in sorted(os.listdir(base)):
-            p = os.path.join(base, d)
-            name = None
-            for cand in ("name", "type"):
-                fp = os.path.join(p, cand)
-                if os.path.exists(fp):
-                    name = open(fp).read().strip()
-                    break
-            for t in sorted(os.listdir(p)):
-                if t.startswith("temp") and t.endswith("_input"):
-                    try:
-                        out[f"{name or d}:{t}"] = int(open(os.path.join(p, t)).read()) / 1000.0
-                    except Exception:
-                        pass
-    return out
-
-
 class Sampler(threading.Thread):
     def __init__(self, server_pid):
         super().__init__(daemon=True)
@@ -81,9 +61,8 @@ class Sampler(threading.Thread):
         self.samples = []
 
     def run(self):
-        d0 = diskstats()
         t0 = time.time()
-        while not self.stop.wait(SAMPLE_INTERVAL):
+        while True:
             mem = read_kv("/proc/meminfo")
             vm = read_kv("/proc/vmstat")
             d = diskstats()
@@ -95,8 +74,8 @@ class Sampler(threading.Thread):
                 "pswpin_pages": int(vm.get("pswpin", 0)),
                 "pswpout_pages": int(vm.get("pswpout", 0)),
                 "majflt": int(vm.get("pgmajfault", 0)),
-                "nvme_read_mib": sum(d[k][0] for k in d if k in d0) / 2**20,
-                "nvme_write_mib": sum(d[k][1] for k in d if k in d0) / 2**20,
+                "nvme_read_mib": sum(v[0] for v in d.values()) / 2**20,
+                "nvme_write_mib": sum(v[1] for v in d.values()) / 2**20,
             }
             if self.server_pid and os.path.exists(f"/proc/{self.server_pid}/status"):
                 st = read_kv(f"/proc/{self.server_pid}/status")
@@ -104,6 +83,8 @@ class Sampler(threading.Thread):
                 s["server_peak_rss_mib"] = int(st.get("VmHWM", 0)) / 1024
             s.update(nvidia())
             self.samples.append(s)
+            if self.stop.wait(SAMPLE_INTERVAL):
+                break
 
     def summary(self):
         if not self.samples:
@@ -120,8 +101,6 @@ class Sampler(threading.Thread):
                 out[k + "_min"] = round(min(vals), 1)
             elif k in ("nvme_read_mib", "nvme_write_mib", "pswpin_pages", "pswpout_pages", "majflt"):
                 out[k] = round(vals[-1] - vals[0], 1)
-        if "ram_avail_mib" in out:
-            pass
         return out
 
 
@@ -130,6 +109,13 @@ def post_json(url, payload):
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=600) as r:
         return json.loads(r.read())
+
+
+def server_cmdline(pid):
+    if not pid or not os.path.exists(f"/proc/{pid}/cmdline"):
+        return ""
+    with open(f"/proc/{pid}/cmdline", "rb") as f:
+        return " ".join(a.decode() for a in f.read().split(b"\0") if a)
 
 
 def tokenize(base, text):
@@ -225,15 +211,39 @@ def main():
         r.update(sampler.summary())
         r["prompt_tokens"] = n_prompt
         r["label"] = args.label
+        r["max_tokens"] = args.max_tokens
+        r["thinking"] = not args.no_thinking
+        r["server_cmdline"] = server_cmdline(args.server_pid)
         if r["usage"]:
             gen = r["usage"].get("completion_tokens", r["chunks"])
         else:
             gen = r["chunks"]
-        r["decode_tps"] = round(gen / (r["total_s"] - (r["ttft_s"] or 0)), 2) if r["ttft_s"] and gen > 1 else None
-        r["pp_tps"] = round(n_prompt / r["ttft_s"], 1) if r["ttft_s"] else None
+        timings = r.get("timings") or {}
+        # the first token arrives at ttft, so only gen-1 tokens took the rest
+        if timings.get("predicted_per_second"):
+            r["decode_tps"] = round(timings["predicted_per_second"], 2)
+        elif r["ttft_s"] and gen > 1:
+            r["decode_tps"] = round((gen - 1) / (r["total_s"] - r["ttft_s"]), 2)
+        else:
+            r["decode_tps"] = None
+        # prefill speed must not count KV prefix cache hits
+        cached = timings.get("cache_n") or 0
+        mostly_cached = cached >= 0.5 * max(n_prompt, 1)
+        if mostly_cached:
+            r["pp_tps"] = None
+            r["pp_cached_tokens"] = cached
+        elif timings.get("prompt_per_second"):
+            r["pp_tps"] = round(timings["prompt_per_second"], 1)
+            r["pp_cached_tokens"] = timings.get("cache_n", 0)
+        elif r["ttft_s"]:
+            r["pp_tps"] = round(max(n_prompt - cached, 1) / r["ttft_s"], 1)
+            r["pp_cached_tokens"] = cached
+        else:
+            r["pp_tps"] = None
         results.append(r)
-        print(f"[{args.label or 'run'}] ctx={n_prompt} tok  ttft={r['ttft_s']:.2f}s  "
-              f"pp={r['pp_tps']} t/s  decode={r['decode_tps']} t/s  total={r['total_s']:.1f}s  "
+        ttft = f"{r['ttft_s']:.2f}s" if r["ttft_s"] is not None else "n/a"
+        print(f"[{args.label or 'run'}] ctx={n_prompt} tok  ttft={ttft}  "
+              f"pp={r['pp_tps'] or 'cached'} t/s  decode={r['decode_tps']} t/s  total={r['total_s']:.1f}s  "
               f"vram_max={r.get('vram_mib_max', '-')} MiB  rss_peak={r.get('server_peak_rss_mib_max', '-')} MiB  "
               f"nvme_read={r.get('nvme_read_mib', '-')} MiB  swap_max={r.get('swap_used_mib_max', '-')} MiB",
               flush=True)

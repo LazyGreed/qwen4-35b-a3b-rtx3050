@@ -8,7 +8,7 @@ an i5-12450HX and 20 GB of RAM, using <a href="https://github.com/ggml-org/llama
 
 | | |
 |---|---|
-| **Best measured decode** | `26.9 tok/s` (16K context, MTP spec decoding, experts resident) |
+| **Best measured decode** | `26.7 tok/s` (16K context, MTP spec decoding, warm KV cache) |
 | **Cold baseline** | `0.98 tok/s` |
 | **Measured speed-up** | `~27x` |
 | **Context verified** | `32K` end to end, `256K` capacity only |
@@ -122,7 +122,7 @@ GPU, which is the central trade-off on this machine.
 
 ## Results
 
-### Placement sweep (warm page cache, `llama-bench`)
+### Placement sweep (`llama-bench`, raw logs in `benchmarks/sweeps/`)
 
 | Config | Prefill pp512 | Decode tg256 |
 |---|---|---|
@@ -134,17 +134,32 @@ GPU, which is the central trade-off on this machine.
 | `-ncmoe 32 -ub 128 -t 6` | 173.1 | 7.1 |
 | `-ncmoe 32 -ub 128 -t 8 -ctk/-ctv q4_0` | 160.9 | 23.6 |
 
-### API server (`bench_api.py`, 96-128 tokens generated)
+### API server (`bench_api.py`, 64-128 tokens generated)
 
-| Setup | TTFT | Prefill | Decode |
-|---|---|---|---|
-| 16K context, MTP `n-max 2` | 23.4 s | 582 tok/s | **26.9 tok/s** |
-| 16K context, no spec decoding | 24.4 s | 561 tok/s | 17.2 tok/s |
-| 32K context, `-ncmoe 36` + MTP | 62.9 s | 422 tok/s | 4.6 tok/s |
-| 32K context, `-ncmoe 34` + MTP | – | – | OOM (VRAM) |
+Every row comes from a committed JSON in `benchmarks/`. Prefill is the server's
+own `timings.prompt_per_second`, which excludes KV prefix cache hits; decode is
+`timings.predicted_per_second`.
+
+| Run | Prompt tok | Cached | Prefill tok/s | Decode tok/s |
+|---|---|---|---|---|
+| `base16k_r1` (16K, no MTP) | 13288 | 0 | 174.8 | 7.98 |
+| `base16k_r2` (16K, no MTP, warm KV) | 13284 | 13284 | (all cached) | 16.97 |
+| `mtp2_16k_r1` (16K, MTP n-max 2) | 13242 | 0 | 155.4 | 9.75 |
+| `mtp2_16k_r2` (16K, MTP n-max 2, warm KV) | 13238 | 13238 | (all cached) | **26.70** |
+| `final36_ctx32768` (32K, `-ncmoe 36`, MTP) | 13472 | 13133 | 214.1 | 4.55 |
+| `base_ctx8192` (8K, no MTP) | 9424 | 0 | 149.2 | 6.50 |
+
+Warm-KV rows reuse the previous run's prompt cache, so their prefill is not a
+measurement. Decode is unaffected by that reuse and improves because the expert
+weights are resident by then. The cold first run of the day was 0.98 tok/s.
 
 Peak VRAM: **5.2-5.6 GiB of 5.7 GiB**. Peak RSS: **10.5-13.2 GiB**.
 MTP acceptance rate 0.83, mean accepted length 2.65 tokens.
+
+Methodology notes: prefill throughput is only reported when the run actually
+processed tokens (`cache_n < prompt_n`); decode comes from the server timings,
+not from wall-clock arithmetic. The JSON files now also record the label,
+`max_tokens`, thinking on/off and the server command line.
 
 ## What did not work
 
@@ -214,6 +229,7 @@ scripts/
   quality_check.py  coding / reasoning / fact / needle checks
   cache-governor.py experiment: drop engram pages from the page cache
 benchmarks/         raw JSON output of every measured run
+benchmarks/sweeps/  raw llama-bench logs behind the placement table
 README.md
 ```
 

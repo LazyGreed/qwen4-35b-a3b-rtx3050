@@ -11,6 +11,7 @@ Usage: quality_check.py [--url http://127.0.0.1:8080] [--context 8192]
 import argparse
 import json
 import re
+import resource
 import subprocess
 import sys
 import urllib.request
@@ -43,6 +44,22 @@ def tokenize(base, text):
         return json.loads(r.read())["tokens"]
 
 
+def _limits(mem_mib=512, cpu_s=10):
+    """Resource limits for the generated-code child (best effort, not a jail)."""
+    def apply():
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s))
+        resource.setrlimit(resource.RLIMIT_AS, (mem_mib * 2**20, mem_mib * 2**20))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    return apply
+
+
+def run_generated(code):
+    """Run model-written code with limits, -I is no path/user env, no site."""
+    return subprocess.run([sys.executable, "-I", "-c", code], capture_output=True,
+                          text=True, timeout=30, preexec_fn=_limits())
+
+
 def extract_code(text):
     m = re.search(r"```(?:python)?\n(.*?)```", text, re.S)
     return m.group(1) if m else text
@@ -60,15 +77,14 @@ def main():
     code = extract_code(chat(base, "Write a Python function `merge_sorted(a, b)` that merges two "
                                 "ascending integer lists into one ascending list. Reply with only "
                                 "the code in a python block."))
-    test = merge_test = """
+    merge_test = """
 assert merge_sorted([1,3,5],[2,4,6]) == [1,2,3,4,5,6]
 assert merge_sorted([],[1]) == [1]
 assert merge_sorted([2,2],[2]) == [2,2,2]
 print("OK")
 """
     try:
-        out = subprocess.run([sys.executable, "-c", code + merge_test], capture_output=True,
-                             text=True, timeout=60)
+        out = run_generated(code + merge_test)
         res["coding"] = {"pass": out.stdout.strip().endswith("OK"), "stderr": out.stderr[-400:],
                          "code": code}
     except Exception as e:  # noqa: BLE001

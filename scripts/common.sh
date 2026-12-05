@@ -12,4 +12,6 @@ QUANT=${QUANT:-UD-IQ3_XXS}
 MODEL=$MODELS/$QUANT/Qwen4-35B-A3B-$QUANT-00001-of-00002.gguf
 ENGRAM=$MODELS/$QUANT/Qwen4-35B-A3B-$QUANT-00002-of-00002.gguf
 LOGS=$QWEN4_ROOT/logs
-mkdir -p "$LOGS" "$MODELS"
+
+# scripts that write call this; sourcing the file stays side-effect free
+ensure_dirs() { mkdir -p "$LOGS" "$MODELS"; }

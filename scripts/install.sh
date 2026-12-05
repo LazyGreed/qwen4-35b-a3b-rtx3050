@@ -11,9 +11,10 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/common.sh"
 
+ensure_dirs
 echo "== machine =="
 miss=0
-for c in nvidia-smi nvcc cmake ninja python3 curl git; do
+for c in nvidia-smi nvcc cmake ninja python3 curl git hf; do
     if command -v "$c" >/dev/null; then echo "  ok   $c"; else echo "  MISS $c"; miss=1; fi
 done
 if command -v nvidia-smi >/dev/null; then
@@ -45,13 +46,18 @@ else
 fi
 
 echo "== smoke test =="
-"$here/launch.sh" fast -c 4096 > "$LOGS/install-smoke.log" 2>&1 &
+port=${SMOKE_PORT:-18099}
+if curl -sf -m 2 "http://127.0.0.1:$port/health" >/dev/null; then
+    echo "  something already answers on port $port, refusing to benchmark it" >&2
+    exit 1
+fi
+"$here/launch.sh" fast -c 4096 --port "$port" > "$LOGS/install-smoke.log" 2>&1 &
 srv=$!
 trap 'kill "$srv" 2>/dev/null || true' EXIT
 for _ in $(seq 1 600); do
-    if curl -sf -m 2 http://127.0.0.1:8080/health >/dev/null; then
-        echo "  API healthy on http://127.0.0.1:8080/v1"
-        curl -s -m 120 http://127.0.0.1:8080/v1/chat/completions \
+    if curl -sf -m 2 "http://127.0.0.1:$port/health" >/dev/null; then
+        echo "  API healthy on http://127.0.0.1:$port/v1"
+        curl -s -m 120 "http://127.0.0.1:$port/v1/chat/completions" \
             -H 'Content-Type: application/json' \
             -d '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the single word ok."}],"max_tokens":8,"chat_template_kwargs":{"enable_thinking":false}}' \
             | python3 -c 'import json,sys; print("  reply:", json.load(sys.stdin)["choices"][0]["message"]["content"].strip()[:80])'

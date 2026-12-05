@@ -13,6 +13,7 @@ set -euo pipefail
 . "$(dirname "$0")/common.sh"
 BIN=$LLAMA_BUILD/bin/llama-server
 M=$MODEL
+ensure_dirs
 PROFILE=${1:-balanced}
 shift || true
 
@@ -23,7 +24,6 @@ common=(
     --load-mode mmap --lazy-mode on
     --flash-attn on
     -t 8 -tb 8            # 4 P-cores + 4 E-cores, 8 threads beats 12
-    --ctx-size 32768
     -np 1                 # one slot: the model needs all the RAM it can get
     -ctk q8_0 -ctv q8_0    # quantized KV, requires flash attention
     -ub 128               # small ubatch: fewer distinct experts per step
@@ -46,8 +46,11 @@ esac
 # Drop the engram from the page cache only when memory gets tight. Measured to
 # hurt decode when it evicts the table aggressively, so it is off by default.
 if [ "${GOVERNOR:-0}" = 1 ]; then
+    # one governor at a time: a restart must not leak another daemon
+    pkill -f cache-governor.py 2>/dev/null || true
     setsid nohup python3 "$(dirname "$0")/cache-governor.py" \
         "$ENGRAM" --interval 30 --min-avail-gib 3 > "$LOGS/governor.log" 2>&1 &
+    echo $! > "$LOGS/governor.pid"
 fi
 
 exec "$BIN" "${common[@]}" "$@"

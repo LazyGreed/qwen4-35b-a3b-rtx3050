@@ -8,6 +8,7 @@ set -u
 . "$(dirname "$0")/common.sh"
 BIN=$LLAMA_BUILD/bin/llama-bench
 M=$MODEL
+ensure_dirs
 tag=$1; shift
 common=(-m "$M" -lm mmap -lzm on -fa on -o md "$@")
 

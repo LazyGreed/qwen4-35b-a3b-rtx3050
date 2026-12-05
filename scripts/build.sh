@@ -21,6 +21,8 @@ cmake -B "$BUILD" -G Ninja \
     -DCMAKE_CUDA_ARCHITECTURES=86 \
     -DLLAMA_CURL=ON \
     -DGGML_NATIVE=ON
-cmake --build "$BUILD" -j 10
+# nvcc is memory hungry; 10 parallel jobs can OOM on a 20 GB machine
+JOBS=${JOBS:-8}
+cmake --build "$BUILD" -j "$JOBS"
 
 "$BUILD/bin/llama-server" --version
