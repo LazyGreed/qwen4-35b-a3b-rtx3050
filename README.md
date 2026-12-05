@@ -40,7 +40,7 @@ an i5-12450HX and 20 GB of RAM, using <a href="https://github.com/ggml-org/llama
 | GPU | NVIDIA RTX 3050 Laptop, 6 GB VRAM, Ampere SM 8.6 |
 | CPU | Intel i5-12450HX, 12 threads max (4 P-cores + 4 E-cores) |
 | RAM | 20 GB (19 GiB usable) |
-| Storage | NVMe at `NVMe/` |
+| Storage | NVMe |
 | OS | CachyOS (Arch-based), CUDA 13.5 |
 
 ## Quick start
@@ -78,7 +78,8 @@ Everything is rooted at `$QWEN4_ROOT` (default `$HOME/qwen4`):
 | `$QWEN4_ROOT/logs` | server logs and pid files |
 
 ```bash
-QWEN4_ROOT=$HOME/qwen4 scripts/install.sh     # install somewhere else
+QWEN4_ROOT=/mnt/data/qwen4 scripts/install.sh  # install somewhere else
+# or put QWEN4_ROOT=... in scripts/local.sh (gitignored, per machine)
 MODELS=/mnt/big/qwen4-models scripts/launch.sh fast
 ```
 
@@ -216,7 +217,7 @@ benchmarks/         raw JSON output of every measured run
 README.md
 ```
 
-The 38 GB under `$HOME/qwen4/` (model weights, llama.cpp checkout,
+The ~30 GB in `$QWEN4_ROOT` (model weights, llama.cpp checkout,
 build tree, download cache, server logs) is deliberately not in this repo:
 weights are fetched by `scripts/download.sh`, the checkout is pinned by
 `scripts/build.sh`, and the logs are machine-local noise. Only the small,
