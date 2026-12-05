@@ -180,9 +180,13 @@ not from wall-clock arithmetic. The JSON files now also record the label,
   `-c 262144 -nkvo -ub 32 -ncmoe 40`. A full 256K prefill was not run: at the
   measured prefill rates it takes tens of minutes to hours.
 
-KV math for the QSA layers: 10 layers x 2 KV heads x 256 dim x 2 (K+V) / 4
-(compression) = 2.5 KiB per token at f16, 1.25 KiB at q8_0, i.e. about 320 MiB
-for 256K in q8_0. Context is cheap; prefill time and expert RAM are not.
+KV math for the QSA layers (corrected): the 4-token block compression applies
+only to the lightweight MQA indexer, the 10 QSA layers store full K/V for every
+token: 10 layers x 2 KV heads x 256 dim x 2 (K+V) x 2 B = 20 KiB per token at
+f16, ~10.6 KiB at q8_0 and ~5.6 KiB at q4_0. That is 5.0 GiB (f16), 2.66 GiB
+(q8_0) or 1.41 GiB (q4_0) at 256K, plus the indexer cache, which is why a 256K
+context needs `-nkvo` on 6 GB of VRAM. Context is not cheap; the GDN layers'
+recurrent state is the cheap part (~60 MiB, constant).
 
 ## Quality
 
