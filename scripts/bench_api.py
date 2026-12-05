@@ -53,6 +53,39 @@ def nvidia():
     return {}
 
 
+def swap_devices():
+    """Used MiB per swap device.
+
+    With zram at a higher priority than the disk swapfile, this is what tells
+    compressed RAM apart from pages that actually reached the NVMe.
+    """
+    out = {}
+    try:
+        with open("/proc/swaps") as f:
+            next(f)
+            for line in f:
+                p = line.split()
+                out[p[0]] = int(p[3]) / 1024
+    except OSError:
+        pass
+    return out
+
+
+def psi_memory():
+    """Memory pressure stall information: avg10 of some/full, and totals."""
+    out = {}
+    try:
+        with open("/proc/pressure/memory") as f:
+            for line in f:
+                p = line.split()
+                fields = dict(x.split("=") for x in p[1:])
+                out[p[0]] = {"avg10": float(fields["avg10"]),
+                             "total": int(fields["total"])}
+    except OSError:
+        pass
+    return out
+
+
 class Sampler(threading.Thread):
     def __init__(self, server_pid):
         super().__init__(daemon=True)
@@ -77,10 +110,19 @@ class Sampler(threading.Thread):
                 "nvme_read_mib": sum(v[0] for v in d.values()) / 2**20,
                 "nvme_write_mib": sum(v[1] for v in d.values()) / 2**20,
             }
+            sw = swap_devices()
+            s["swap_zram_mib"] = sum(v for k, v in sw.items() if "zram" in k)
+            s["swap_disk_mib"] = sum(v for k, v in sw.items() if "zram" not in k)
+            psi = psi_memory()
+            for lvl in ("some", "full"):
+                if lvl in psi:
+                    s[f"psi_{lvl}_avg10"] = psi[lvl]["avg10"]
+                    s[f"psi_{lvl}_total_us"] = psi[lvl]["total"]
             if self.server_pid and os.path.exists(f"/proc/{self.server_pid}/status"):
                 st = read_kv(f"/proc/{self.server_pid}/status")
                 s["server_rss_mib"] = int(st.get("VmRSS", 0)) / 1024
                 s["server_peak_rss_mib"] = int(st.get("VmHWM", 0)) / 1024
+                s["server_swap_mib"] = int(st.get("VmSwap", 0)) / 1024
             s.update(nvidia())
             self.samples.append(s)
             if self.stop.wait(SAMPLE_INTERVAL):
@@ -96,10 +138,12 @@ class Sampler(threading.Thread):
             if not vals:
                 continue
             if k in ("vram_mib", "server_rss_mib", "server_peak_rss_mib", "ram_avail_mib",
-                     "swap_used_mib", "gpu_temp", "gpu_watt", "gpu_util"):
+                     "swap_used_mib", "swap_zram_mib", "swap_disk_mib", "server_swap_mib",
+                     "psi_some_avg10", "psi_full_avg10", "gpu_temp", "gpu_watt", "gpu_util"):
                 out[k + "_max"] = round(max(vals), 1)
                 out[k + "_min"] = round(min(vals), 1)
-            elif k in ("nvme_read_mib", "nvme_write_mib", "pswpin_pages", "pswpout_pages", "majflt"):
+            elif k in ("nvme_read_mib", "nvme_write_mib", "pswpin_pages", "pswpout_pages", "majflt",
+                       "psi_some_total_us", "psi_full_total_us"):
                 out[k] = round(vals[-1] - vals[0], 1)
         return out
 
