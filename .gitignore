@@ -4,3 +4,4 @@ logs/
 .wt/
 *.log
 scripts/local.sh
+engines/kinetic/target/

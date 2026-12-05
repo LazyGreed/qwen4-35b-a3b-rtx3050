@@ -1,0 +1,181 @@
+//! The GPUs the CUDA driver and the Vulkan loader report.
+
+/// One GPU as one API sees it.
+pub struct Gpu {
+    pub api: &'static str,
+    pub name: String,
+    pub driver: String,
+    pub memory_total: u64,
+    /// Free memory, where the API reports it without allocating.
+    pub memory_free: Option<u64>,
+    /// Nominal memory bandwidth in bytes per second.
+    pub bandwidth: Option<f64>,
+    /// Why Kinetic cannot use it and what to do, if it cannot.
+    pub problem: Option<String>,
+}
+
+/// Every GPU found, and for each API that found none, why.
+pub fn gpus() -> (Vec<Gpu>, Vec<String>) {
+    let mut found = Vec::new();
+    let mut notes = Vec::new();
+    for (api, probe) in [
+        ("CUDA", cuda as fn() -> Result<Vec<Gpu>, String>),
+        (crate::gpu::VULKAN, vulkan),
+    ] {
+        match probe() {
+            Ok(g) if g.is_empty() => notes.push(format!("{api}: no devices")),
+            Ok(g) => found.extend(g),
+            Err(e) => notes.push(format!("{api}: {e}")),
+        }
+    }
+    (found, notes)
+}
+
+/// The most free memory of any CUDA GPU, without asking Vulkan.
+pub fn cuda_free() -> Option<u64> {
+    cuda().ok()?.iter().filter_map(|g| g.memory_free).max()
+}
+
+#[cfg(feature = "cuda")]
+fn cuda() -> Result<Vec<Gpu>, String> {
+    use kinetic_cuda::{driver_version, Context, Device};
+    let s = |e: kinetic_cuda::Error| e.to_string();
+    let (major, minor) = driver_version().map_err(s)?;
+    let mut gpus = Vec::new();
+    for i in 0..Device::count().map_err(s)? {
+        let device = Device::get(i).map_err(s)?;
+        let info = device.info().map_err(s)?;
+        let free = Context::new(device)
+            .and_then(|c| c.memory_info())
+            .ok()
+            .map(|(free, _)| free as u64);
+        let (cc_major, cc_minor) = info.compute_capability;
+        gpus.push(Gpu {
+            api: "CUDA",
+            driver: format!("CUDA {major}.{minor}, compute {cc_major}.{cc_minor}"),
+            memory_total: info.total_memory as u64,
+            memory_free: free,
+            bandwidth: info.peak_bandwidth(),
+            problem: None,
+            name: info.name,
+        });
+    }
+    Ok(gpus)
+}
+
+/// For each ordered pair of CUDA GPUs, a line on how copies between them
+/// go, which a model spread over them with `--gpus` makes for every token,
+/// and the fixes those copies call for.
+#[cfg(feature = "cuda")]
+pub fn cuda_links() -> (Vec<String>, Vec<String>) {
+    use kinetic_cuda::peer::{time_copies, CopyTiming, LARGE_COPY, SMALL_COPY};
+    use kinetic_cuda::Device;
+    let n = Device::count().unwrap_or(0);
+    let (mut lines, mut fixes) = (Vec::new(), Vec::new());
+    let show = |t: &CopyTiming| {
+        let small = t
+            .small_us
+            .map_or("did not finish".into(), |us| format!("{us:.0} µs"));
+        let large = t
+            .large_bytes_per_s
+            .map_or("did not finish".into(), |b| format!("{:.1} GB/s", b / 1e9));
+        (small, large)
+    };
+    for (i, j) in (0..n).flat_map(|i| (0..n).filter(move |&j| j != i).map(move |j| (i, j))) {
+        let measured = Device::get(i)
+            .and_then(|a| Device::get(j).map(|b| (a, b)))
+            .and_then(|(a, b)| time_copies(a, b));
+        let p = match measured {
+            Ok(p) => p,
+            Err(e) => {
+                lines.push(format!("{i} → {j}: {e}"));
+                continue;
+            }
+        };
+        let (hs, hl) = show(&p.through_host);
+        let mut line = format!(
+            "{i} → {j}: {} KB copy {hs} through RAM, {} MB at {hl}",
+            SMALL_COPY >> 10,
+            LARGE_COPY >> 20
+        );
+        match &p.direct {
+            Some(d) => {
+                let (ds, dl) = show(d);
+                line += &format!("; direct access {ds}, {dl}");
+                let slower = match (d.small_us, p.through_host.small_us) {
+                    (None, _) => true,
+                    (Some(direct), Some(host)) => direct > 2.0 * host,
+                    (Some(_), None) => false,
+                };
+                if slower {
+                    fixes.push(format!(
+                        "copies from GPU {i} to GPU {j} are slower with direct access than through RAM, often from the IOMMU or PCIe access control; run with KINETIC_CUDA_P2P=0 when using --gpus"
+                    ));
+                }
+            }
+            None if p.direct_offered => line += "; direct access off (KINETIC_CUDA_P2P)",
+            None => line += "; no direct access",
+        }
+        if p.through_host.small_us.is_none() {
+            fixes.push(format!(
+                "copies from GPU {i} to GPU {j} did not finish in 5 s; check the driver, and `dmesg` for IOMMU faults"
+            ));
+        }
+        lines.push(line);
+        if p.stuck {
+            // a copy may still be running; further pairs would queue behind it
+            break;
+        }
+    }
+    (lines, fixes)
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn cuda_links() -> (Vec<String>, Vec<String>) {
+    (Vec::new(), Vec::new())
+}
+
+#[cfg(not(feature = "cuda"))]
+fn cuda() -> Result<Vec<Gpu>, String> {
+    Err("this kinetic was built without CUDA".into())
+}
+
+#[cfg(feature = "vulkan")]
+fn vulkan() -> Result<Vec<Gpu>, String> {
+    let devices = kinetic_vulkan::Instance::new()
+        .and_then(|i| i.physical_devices())
+        .map_err(|e| e.to_string())?;
+    Ok(devices
+        .iter()
+        // a software renderer such as llvmpipe is the CPU, not a GPU to fix
+        .filter(|d| d.info().kind != kinetic_vulkan::DeviceKind::Cpu)
+        .map(|d| {
+            let info = d.info();
+            let (major, minor, patch) = info.api_version;
+            Gpu {
+                api: kinetic_vulkan::API,
+                name: info.name.clone(),
+                // Metal is its own driver and has no version to report.
+                driver: match kinetic_vulkan::API {
+                    "Vulkan" => format!(
+                        "{} {}, Vulkan {major}.{minor}.{patch}",
+                        info.driver_name, info.driver_info
+                    ),
+                    api => api.to_owned(),
+                },
+                memory_total: info.device_local_bytes,
+                memory_free: None,
+                bandwidth: None,
+                problem: info.missing().map(|why| match info.subgroups_too_wide() {
+                    true => format!("{why}; no driver changes that, so models run on the CPU"),
+                    false => format!("{why}; update its driver"),
+                }),
+            }
+        })
+        .collect())
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn vulkan() -> Result<Vec<Gpu>, String> {
+    Err("this kinetic was built without Vulkan".into())
+}
