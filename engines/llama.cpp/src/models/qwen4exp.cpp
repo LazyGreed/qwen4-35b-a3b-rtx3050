@@ -395,6 +395,18 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const 
 }
 
 // DFlash drafters read the layer inputs as [n_embd, T] rows, so collapse the streams
+// per-stream RMS of x [d, hc, nt], broadcast back over d
+static ggml_tensor * hc_stream_rms(ggml_context * ctx0, ggml_tensor * x, float eps) {
+    ggml_tensor * ms = ggml_mean(ctx0, ggml_sqr(ctx0, x));
+    return ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ms, 1.0f, eps));
+}
+
+// scale each HC stream of src to the per-stream RMS of ref
+static ggml_tensor * hc_rms_match(ggml_context * ctx0, ggml_tensor * src, ggml_tensor * ref, float eps) {
+    return ggml_mul(ctx0, src, ggml_div(ctx0,
+            hc_stream_rms(ctx0, ref, eps), hc_stream_rms(ctx0, src, eps)));
+}
+
 static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
     const int64_t n_embd = x->ne[0];
     const int64_t hc     = x->ne[1];
@@ -557,7 +569,45 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
-    for (int il = 0; il < n_layer; ++il) {
+    // Looped Qwen4: prelude once, the core block once per pass, coda once.
+    std::vector<std::pair<int, int>> layer_order; // (layer, pass)
+    const int n_passes   = hparams.loop_n_passes;
+    const int core_start = hparams.loop_core_start;
+    const int core_end   = hparams.loop_core_end;
+    if (n_passes < 2) {
+        for (int il = 0; il < n_layer; ++il) {
+            layer_order.emplace_back(il, 0);
+        }
+    } else {
+        for (int il = 0; il < core_start; ++il) {
+            layer_order.emplace_back(il, 0);
+        }
+        for (int p = 0; p < n_passes; ++p) {
+            for (int il = core_start; il < core_end; ++il) {
+                layer_order.emplace_back(il, p);
+            }
+        }
+        for (int il = core_end; il < n_layer; ++il) {
+            layer_order.emplace_back(il, 0);
+        }
+    }
+
+    // hyper-connection state across passes: the core entry anchor, pass 0's
+    // core exit (the LoopCD reference) and the previous pass's core exit
+    ggml_tensor * loop_anchor = nullptr;
+    ggml_tensor * loop_first  = nullptr;
+    ggml_tensor * loop_prev   = nullptr;
+
+    for (const auto & [il, pass] : layer_order) {
+        loop_pass = pass;
+        if (n_passes > 1 && il == core_start) {
+            if (pass == 0) {
+                loop_anchor = res_hc;
+            } else {
+                res_hc = build_loop_we(res_hc, loop_anchor, loop_prev, pass);
+                cb(res_hc, "loop_workspace_entry", il);
+            }
+        }
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
@@ -613,6 +663,27 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
+
+        if (n_passes > 1) {
+            const bool is_mixer = std::find(hparams.loop_mixer_layers.begin(),
+                    hparams.loop_mixer_layers.end(), il) != hparams.loop_mixer_layers.end();
+            if (pass > 0 && is_mixer) {
+                res_hc = build_loop_mixer(res_hc, loop_prev, il, pass);
+                cb(res_hc, "loop_mixer", il);
+            }
+            if (il == core_end - 1) {
+                if (pass == 0) {
+                    loop_first = res_hc;
+                } else if (hparams.loop_cd_omega != 0.0f) {
+                    // LoopCD-Hidden: pull this pass back toward the first one
+                    ggml_tensor * ref = hc_rms_match(ctx0, loop_first, res_hc, hparams.f_norm_rms_eps);
+                    res_hc = ggml_add(ctx0, res_hc, ggml_scale(ctx0,
+                            ggml_sub(ctx0, res_hc, ref), hparams.loop_cd_omega));
+                    cb(res_hc, "loop_cd", il);
+                }
+                loop_prev = res_hc;
+            }
+        }
     }
 
     // the MTP head reads the hc-wide residual, before the final mixer
@@ -1070,6 +1141,73 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     }
 
     return cur;
+}
+
+ggml_tensor * llama_model_qwen4exp::graph::build_loop_we(
+        ggml_tensor * cur, ggml_tensor * anchor, ggml_tensor * prev, int p) {
+    const auto & layer = model.layers[hparams.loop_core_start];
+    if (!layer.loop_we_a || !layer.loop_we_gs[p]) {
+        return cur;
+    }
+    const int64_t d   = hparams.n_embd;
+    const int64_t hc  = hparams.dsv4_hc_mult;
+    const int64_t nt  = cur->ne[1];
+    const float   eps = hparams.f_norm_rms_eps;
+
+    ggml_tensor * a3 = ggml_reshape_3d(ctx0, anchor, d, hc, nt);
+    ggml_tensor * s3 = ggml_reshape_3d(ctx0, prev,   d, hc, nt);
+
+    ggml_tensor * na = ggml_rms_norm(ctx0, a3, eps);
+    na = ggml_mul(ctx0, na, ggml_reshape_3d(ctx0, layer.loop_we_norm_a, d, hc, 1));
+    ggml_tensor * ns = ggml_rms_norm(ctx0, s3, eps);
+    ns = ggml_mul(ctx0, ns, ggml_reshape_3d(ctx0, layer.loop_we_norm_s, d, hc, 1));
+
+    // s_hat = ns * rms(anchor), per stream
+    ggml_tensor * s_hat = ggml_mul(ctx0, ns, hc_stream_rms(ctx0, a3, eps));
+
+    ggml_tensor * cat = ggml_concat(ctx0, ns, na, 0);            // [2d, hc, nt]
+    cat = ggml_reshape_2d(ctx0, cat, 2 * d * hc, nt);
+    ggml_tensor * delta = ggml_mul_mat(ctx0, layer.loop_we_a, cat); // [r, nt]
+    delta = ggml_mul_mat(ctx0, layer.loop_we_b, delta);            // [hc*d, nt]
+
+    // delta_s = rms_match(delta, anchor)
+    delta = hc_rms_match(ctx0, delta, anchor, eps);
+
+    ggml_tensor * gs = ggml_repeat(ctx0, layer.loop_we_gs[p], anchor);
+    ggml_tensor * gm = ggml_repeat(ctx0, layer.loop_we_gm[p], anchor);
+
+    s_hat = ggml_reshape_2d(ctx0, s_hat, d * hc, nt);
+    // out = af + gs_tanh * (s_hat - af) + gm_tanh * delta_s
+    return ggml_add(ctx0, anchor,
+            ggml_add(ctx0,
+                ggml_mul(ctx0, gs, ggml_sub(ctx0, s_hat, anchor)),
+                ggml_mul(ctx0, gm, delta)));
+}
+
+ggml_tensor * llama_model_qwen4exp::graph::build_loop_mixer(
+        ggml_tensor * cur, ggml_tensor * m_prev, int il, int p) {
+    const auto & layer = model.layers[il];
+    if (!layer.loop_mixer_a || !layer.loop_mixer_gamma[p]) {
+        return cur;
+    }
+    const int64_t d   = hparams.n_embd;
+    const int64_t hc  = hparams.dsv4_hc_mult;
+    const int64_t nt  = cur->ne[1];
+    const float   eps = hparams.f_norm_rms_eps;
+
+    ggml_tensor * u = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, m_prev, d, hc, nt), eps);
+    u = ggml_mul(ctx0, u, ggml_reshape_3d(ctx0, layer.loop_mixer_norm, d, hc, 1));
+    u = ggml_reshape_2d(ctx0, u, d * hc, nt);
+
+    ggml_tensor * delta = ggml_mul_mat(ctx0, layer.loop_mixer_a, u);  // [r, nt]
+    delta = ggml_mul_mat(ctx0, layer.loop_mixer_b, delta);            // [hc*d, nt]
+    delta = hc_rms_match(ctx0, delta, cur, eps);
+
+    ggml_tensor * g  = ggml_repeat(ctx0, layer.loop_mixer_gamma[p],  cur);
+    ggml_tensor * dk = ggml_repeat(ctx0, layer.loop_mixer_dkappa[p], cur);
+
+    // out = x * (1 + tanh(dkappa)) + tanh(gamma) * delta_s
+    return ggml_add(ctx0, ggml_mul(ctx0, cur, dk), ggml_mul(ctx0, g, delta));
 }
 
 // Which cache layer this pass of `il` reads. Pass 0 is the ordinary layer id;

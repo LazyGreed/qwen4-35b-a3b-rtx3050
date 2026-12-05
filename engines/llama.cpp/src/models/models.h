@@ -3181,6 +3181,11 @@ struct llama_model_qwen4exp : public llama_model_base {
         int loop_pass = 0;
         int loop_cache_il(int il) const;
 
+        // Hyper-connection passes: the workspace entry re-grounds the anchor,
+        // the mixer injects the previous pass's core exit.
+        ggml_tensor * build_loop_we(ggml_tensor * cur, ggml_tensor * anchor, ggml_tensor * prev, int p);
+        ggml_tensor * build_loop_mixer(ggml_tensor * cur, ggml_tensor * m_prev, int il, int p);
+
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,
