@@ -71,6 +71,9 @@ struct llama_hparams {
     uint32_t n_ctx_train; // context size the model was trained on
     uint32_t n_embd;
     uint32_t n_layer_all;
+    // Layers the KV/QSA/GDN caches are built for. Equal to n_layer_all except
+    // for looped models, where each loop pass gets its own cache cells.
+    uint32_t n_layer_cache_all = 0;
     uint32_t n_layer_nextn = 0;
     uint32_t n_layer_decision = 0; // trailing blocks that form the decision head
 
@@ -569,6 +572,17 @@ struct llama_hparams {
 
     // number of effective layers (excludes nextn layers)
     uint32_t n_layer() const;
+    uint32_t n_layer_cache() const { return n_layer_cache_all ? n_layer_cache_all : n_layer_all; }
+
+    // Cache-only layer ids above n_layer_all duplicate the looped core block.
+    // The mapping is the identity for ordinary (non-looped) layers.
+    uint32_t cache_layer_to_model(uint32_t il) const {
+        if (il < n_layer_all || loop_n_passes < 2) {
+            return il;
+        }
+        const uint32_t core = loop_core_end - loop_core_start;
+        return loop_core_start + (il - n_layer_all) % core;
+    }
 
     // note that this function uses different SWA parameters from those in the hparams
     // note: inlined on purpose for performance reasons

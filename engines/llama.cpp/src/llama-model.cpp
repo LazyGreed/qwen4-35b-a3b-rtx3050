@@ -1620,6 +1620,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
         hparams.act_cls = it->second;
     }
     ml.get_key(LLM_KV_BLOCK_COUNT,             hparams.n_layer_all);
+    hparams.n_layer_cache_all = hparams.n_layer_all;
     GGML_ASSERT(hparams.n_layer_all > 0 && hparams.n_layer_all <= LLAMA_MAX_LAYERS);
     ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,    hparams.n_layer_nextn,   false);
     GGML_ASSERT(hparams.n_layer_nextn <= hparams.n_layer_all);

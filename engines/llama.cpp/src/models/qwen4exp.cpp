@@ -66,6 +66,17 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
                                             ml.llm_kv(LLM_KV_LOOP_N_PASSES).c_str(),
                                             hparams.loop_core_start, hparams.loop_core_end));
         }
+        if (hparams.loop_n_passes > 3) {
+            throw std::runtime_error(format("%s: %u passes exceeds the trained maximum of 3",
+                                            ml.llm_kv(LLM_KV_LOOP_N_PASSES).c_str(), hparams.loop_n_passes));
+        }
+        // every pass gets its own KV/QSA/GDN cells, mapped to the core layer it repeats
+        hparams.n_layer_cache_all = hparams.n_layer_all +
+            (hparams.loop_n_passes - 1) * (hparams.loop_core_end - hparams.loop_core_start);
+        if (hparams.n_layer_cache_all > LLAMA_MAX_LAYERS) {
+            throw std::runtime_error(format("%s: %u cache layers exceeds LLAMA_MAX_LAYERS",
+                                            ml.llm_kv(LLM_KV_LOOP_N_PASSES).c_str(), hparams.n_layer_cache_all));
+        }
     }
 
     ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
