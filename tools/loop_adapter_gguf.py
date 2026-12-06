@@ -25,14 +25,6 @@ import numpy as np
 import gguf
 
 
-ADAPTER_NAME = {
-    "workspace_entry.norm_s.weight": ("blk.{cs}.loop_we.norm_s.weight", None),
-    "workspace_entry.norm_a.weight": ("blk.{cs}.loop_we.norm_a.weight", None),
-    "workspace_entry.entry_a_t":     ("blk.{cs}.loop_we.a.weight",      None),
-    "workspace_entry.entry_b_t":     ("blk.{cs}.loop_we.b.weight",      None),
-}
-
-
 def load_safetensors(path):
     with open(path, "rb") as f:
         n = struct.unpack("<Q", f.read(8))[0]
@@ -64,39 +56,47 @@ def pad_rank(m, rank, axis):
 
 
 def adapter_tensors(adapter_dir, cfg, passes, hc_lr):
-    """Map the exported adapter onto the tensor names the engine loads.
+    """Map the exported adapter onto the tensor names and layouts the engine loads.
 
-    Matrices are stored ggml-style: the contraction axis is ne[0], so the numpy
-    [k, r] / [r, n] arrays are transposed. Gate vectors stay 1-D; the loader
-    reshapes them to [n_embd, hc].
+    Matrices are stored ggml-style with the contraction axis as ne[0], so the
+    low-rank factors are transposed; the rank is zero-padded to the base
+    model's HC low rank (identical result). Norm and gate vectors are 1-D of
+    hc*hidden elements. Returns {name: (array in ne order, shape in row-major
+    order or None for 1-D)}.
     """
     tensors = load_safetensors(os.path.join(adapter_dir, "loop_adapter_mlx.safetensors"))
     cs = int(cfg["core_start"])
+    hc = int(cfg["hc_count"])
+    n  = hc * int(cfg["hidden_size"])
+
     out = {}
-    for src, dst in ADAPTER_NAME.items():
-        if src not in tensors:
-            continue
-        arr = tensors[src]
-        if arr.ndim == 2 and arr.shape[0] > arr.shape[1]:
-            arr = pad_rank(arr, hc_lr, axis=1)  # [k, r] -> [k, hc_lr]
-            arr = np.ascontiguousarray(arr.T)   # ne = (hc_lr, k)
-        elif arr.ndim == 2:
-            arr = pad_rank(arr, hc_lr, axis=0)  # [r, n] -> [hc_lr, n]
-        else:
-            arr = arr.reshape(-1)
-        out[dst[0].format(cs=cs)] = (arr, tensors[src].shape if tensors[src].ndim == 2 else None)
+
+    # ne[0] is the contraction axis and the fastest, so it must be the last
+    # numpy axis of the stored array: [k, r] and [r, n] both get transposed.
+    def factor_a(m):                       # [k, r] -> ne (k, hc_lr)
+        return np.ascontiguousarray(pad_rank(m, hc_lr, axis=1).T), None
+
+    def factor_b(m):                       # [r, n] -> ne (hc_lr, n)
+        return np.ascontiguousarray(pad_rank(m, hc_lr, axis=0).T), None
+
+    def vector(m):                         # [hc, d] or [hc*d] -> ne (hc*d,)
+        assert m.size == n, (m.shape, n)
+        return m.reshape(-1), None
+
+    out[f"blk.{cs}.loop_we.norm_s.weight"] = vector(tensors["workspace_entry.norm_s.weight"])
+    out[f"blk.{cs}.loop_we.norm_a.weight"] = vector(tensors["workspace_entry.norm_a.weight"])
+    out[f"blk.{cs}.loop_we.a.weight"]      = factor_a(tensors["workspace_entry.entry_a_t"])
+    out[f"blk.{cs}.loop_we.b.weight"]      = factor_b(tensors["workspace_entry.entry_b_t"])
     for p in range(1, passes):
-        out[f"blk.{cs}.loop_we.gs.p{p}"] = (tensors[f"pass.{p}.workspace_entry.gs_tanh"].reshape(-1), None)
-        out[f"blk.{cs}.loop_we.gm.p{p}"] = (tensors[f"pass.{p}.workspace_entry.gm_tanh"].reshape(-1), None)
+        out[f"blk.{cs}.loop_we.gs.p{p}"] = vector(tensors[f"pass.{p}.workspace_entry.gs_tanh"])
+        out[f"blk.{cs}.loop_we.gm.p{p}"] = vector(tensors[f"pass.{p}.workspace_entry.gm_tanh"])
     for il in cfg["mixer_layers"]:
-        out[f"blk.{il}.loop_mixer.norm.weight"] = (tensors[f"mixer.{il}.norm.weight"].reshape(-1), None)
-        a = np.ascontiguousarray(pad_rank(tensors[f"mixer.{il}.mix_a_t"], hc_lr, axis=1).T)
-        b = pad_rank(tensors[f"mixer.{il}.mix_b_t"], hc_lr, axis=0)
-        out[f"blk.{il}.loop_mixer.a"] = (a, tensors[f"mixer.{il}.mix_a_t"].shape)
-        out[f"blk.{il}.loop_mixer.b"] = (b, tensors[f"mixer.{il}.mix_b_t"].shape)
+        out[f"blk.{il}.loop_mixer.norm.weight"] = vector(tensors[f"mixer.{il}.norm.weight"])
+        out[f"blk.{il}.loop_mixer.a.weight"]    = factor_a(tensors[f"mixer.{il}.mix_a_t"])
+        out[f"blk.{il}.loop_mixer.b.weight"]    = factor_b(tensors[f"mixer.{il}.mix_b_t"])
         for p in range(1, passes):
-            out[f"blk.{il}.loop_mixer.gamma.p{p}"]  = (tensors[f"pass.{p}.mixer.{il}.gamma_tanh"].reshape(-1), None)
-            out[f"blk.{il}.loop_mixer.dkappa.p{p}"] = (tensors[f"pass.{p}.mixer.{il}.one_plus_dkappa_tanh"].reshape(-1), None)
+            out[f"blk.{il}.loop_mixer.gamma.p{p}"]  = vector(tensors[f"pass.{p}.mixer.{il}.gamma_tanh"])
+            out[f"blk.{il}.loop_mixer.dkappa.p{p}"] = vector(tensors[f"pass.{p}.mixer.{il}.one_plus_dkappa_tanh"])
     return out
 
 
@@ -138,6 +138,7 @@ def write_sidecar(args):
     w.add_float32(f"{arch}.loop.cd_omega", float(args.cd_omega))
     for name, (arr, raw_shape) in extra.items():
         w.add_tensor(name, np.ascontiguousarray(arr, dtype=np.float32), raw_shape=raw_shape)
+
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()

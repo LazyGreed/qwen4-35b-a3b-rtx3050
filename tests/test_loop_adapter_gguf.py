@@ -106,13 +106,13 @@ def test_adapter_layout(tmp):
         "workspace_entry.norm_a.weight": np.arange(d * hc, dtype=np.float32) + 1,
         "workspace_entry.entry_a_t":     np.arange(2 * d * hc * r, dtype=np.float32).reshape(2 * d * hc, r),
         "workspace_entry.entry_b_t":     np.arange(r * d * hc, dtype=np.float32).reshape(r, d * hc),
-        "pass.1.workspace_entry.gs_tanh": np.array([0.5, -0.25], dtype=np.float32),
-        "pass.1.workspace_entry.gm_tanh": np.array([0.125, 0.75], dtype=np.float32),
+        "pass.1.workspace_entry.gs_tanh": np.arange(d * hc, dtype=np.float32) * 0.1,
+        "pass.1.workspace_entry.gm_tanh": np.arange(d * hc, dtype=np.float32) * -0.1,
         "mixer.15.norm.weight":          np.arange(d * hc, dtype=np.float32),
         "mixer.15.mix_a_t":              np.arange(d * hc * r, dtype=np.float32).reshape(d * hc, r),
         "mixer.15.mix_b_t":              np.arange(r * d * hc, dtype=np.float32).reshape(r, d * hc),
-        "pass.1.mixer.15.gamma_tanh":    np.array([0.5, 0.5], dtype=np.float32),
-        "pass.1.mixer.15.one_plus_dkappa_tanh": np.array([1.5, 0.5], dtype=np.float32),
+        "pass.1.mixer.15.gamma_tanh":    np.arange(d * hc, dtype=np.float32) * 0.5,
+        "pass.1.mixer.15.one_plus_dkappa_tanh": 1.0 + np.arange(d * hc, dtype=np.float32) * 0.25,
     }
     header, off = {}, 0
     blobs = []
@@ -127,7 +127,7 @@ def test_adapter_layout(tmp):
         f.write(hb)
         for b in blobs:
             f.write(b)
-    cfg = {"core_start": 12, "core_end": 28, "mixer_layers": [15]}
+    cfg = {"core_start": 12, "core_end": 28, "mixer_layers": [15], "hc_count": hc, "hidden_size": d}
     with open(os.path.join(adir, "loop_adapter_mlx.json"), "w") as f:
         json.dump(cfg, f)
 
@@ -135,13 +135,17 @@ def test_adapter_layout(tmp):
     loaded = load_safetensors(os.path.join(adir, "loop_adapter_mlx.safetensors"))
 
     # [k, r] matrices are stored with ne = (hc_lr, k): padded then transposed
-    a = out["blk.12.loop_we.a.weight"][0]
+    # ne[0] is the fastest axis, so the stored array ends with the contraction axis
+    a, a_shape = out["blk.12.loop_we.a.weight"]
     want = pad_rank(loaded["workspace_entry.entry_a_t"], hc_lr, axis=1).T
-    assert a.shape == (hc_lr, 2 * d * hc), a.shape
-    assert np.array_equal(a, want), "loop_we.a layout"
-    # [r, n] matrices keep their orientation, padded along r
+    assert a.shape == (hc_lr, 2 * d * hc) and a_shape is None, (a.shape, a_shape)
+    assert a.flags["C_CONTIGUOUS"] and np.array_equal(a, want), "loop_we.a layout"
     b = out["blk.12.loop_we.b.weight"][0]
-    assert b.shape == (hc_lr, d * hc) and np.array_equal(b, pad_rank(loaded["workspace_entry.entry_b_t"], hc_lr, axis=0))
+    assert b.shape == (d * hc, hc_lr) and np.array_equal(b, pad_rank(loaded["workspace_entry.entry_b_t"], hc_lr, axis=0).T)
+    assert b.flags["C_CONTIGUOUS"]
+    # norm weights are [hc, d], flattened to hc*d, never padded to the rank
+    ns = out["blk.12.loop_we.norm_s.weight"][0]
+    assert ns.shape == (hc * d,) and np.array_equal(ns, loaded["workspace_entry.norm_s.weight"].reshape(-1))
     # gate vectors stay 1-D in ne order
     assert np.array_equal(out["blk.12.loop_we.gs.p1"][0], loaded["pass.1.workspace_entry.gs_tanh"])
     assert np.array_equal(out["blk.15.loop_mixer.dkappa.p1"][0], loaded["pass.1.mixer.15.one_plus_dkappa_tanh"])
