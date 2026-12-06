@@ -268,4 +268,5 @@ reproducible evidence (benchmark JSON) is committed here.
 - [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), the engine used here; Qwen4 support landed in [PR #33626](https://github.com/ggml-org/llama.cpp/pull/33626)
 - [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), the quantized weights
 - [Qwen4-35B-A3B](https://huggingface.co/Qwen), the model family
+- [Compact weight formats](docs/research-compact-formats.md), where to spend the bit budget across experts, PLE and KV
 - llama.cpp docs: [server](https://github.com/ggml-org/llama.cpp/tree/master/tools/server), [CUDA build](https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md#cuda)
