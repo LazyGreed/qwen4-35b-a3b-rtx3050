@@ -132,6 +132,19 @@ def storage():
     }
 
 
+def engine():
+    """The vendored llama.cpp engine: its CMake version and the commit this tree sits on."""
+    rel = "engines/llama.cpp"
+    cmake = read(os.path.join(ROOT, rel, "CMakeLists.txt")) or ""
+    parts = dict(re.findall(r"set\(LLAMA_VERSION_(MAJOR|MINOR|PATCH)\s+(\d+)\)", cmake))
+    return {
+        "path": rel,
+        "version": ".".join(parts[k] for k in ("MAJOR", "MINOR", "PATCH")) if len(parts) == 3 else None,
+        "commit": run(["git", "-C", ROOT, "rev-parse", "HEAD"]),
+        "dirty": bool(run(["git", "-C", ROOT, "status", "--porcelain", "--", rel])),
+    }
+
+
 def toolchain():
     return {
         "kernel": run(["uname", "-r"]),
@@ -141,7 +154,7 @@ def toolchain():
         "cmake": run(["cmake", "--version"]),
         "rustc": run(["rustc", "--version"]),
         "python": run(["python3", "--version"]),
-        "llama_cpp_pin": next((l.split("=")[1] for l in (read(os.path.join(ROOT, "scripts", "build.sh")) or "").splitlines() if l.startswith("PIN=")), None),
+        "llama_cpp_engine": engine(),
         "repo_head": run(["git", "-C", ROOT, "rev-parse", "HEAD"]),
         "repo_dirty": bool(run(["git", "-C", ROOT, "status", "--porcelain"])),
     }
