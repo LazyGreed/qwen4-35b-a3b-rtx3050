@@ -163,6 +163,8 @@ mod tests {
             per_layer: None,
             output: m(4, VOCAB, D),
             output_norm: vec![1.0; D],
+            streams: 1,
+            head_hyper: None,
             layers: vec![Layer {
                 mixer_norm: Some(vec![1.0; D]),
                 mixer: Mixer::Attention(attention),
@@ -177,6 +179,8 @@ mod tests {
                 }),
                 experts: None,
                 ffn_out_norm: None,
+                hyper_mixer: None,
+                hyper_ffn: None,
                 residual_scale: None,
                 output_scale: None,
             }],

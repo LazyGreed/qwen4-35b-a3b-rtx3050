@@ -37,6 +37,8 @@ pub(crate) const FAMILY: Family = Family::decoder(&["qwen35", "qwen35moe"], |l, 
         mtp,
         per_layer: None,
         network: None,
+        streams: 1,
+        head_hyper: None,
     })
 });
 
@@ -220,6 +222,8 @@ fn layer<'a>(
         ffn,
         experts,
         ffn_out_norm: None,
+        hyper_mixer: None,
+        hyper_ffn: None,
         residual_scale: None,
         output_scale: None,
     })

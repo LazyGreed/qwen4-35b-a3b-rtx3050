@@ -132,6 +132,8 @@ fn build<'a>(l: &Loader<'a>, b: &Basics) -> Result<Stack<'a>, LoadError> {
                 }),
                 experts: None,
                 ffn_out_norm: None,
+                hyper_mixer: None,
+                hyper_ffn: None,
                 residual_scale: None,
                 output_scale: None,
             })

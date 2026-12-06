@@ -123,6 +123,8 @@ pub(crate) fn build<'a>(
         mut mtp,
         per_layer,
         network,
+        streams,
+        head_hyper,
     } = build_layers(&l, &basics)?;
     l.refuse_weight_scales()?;
 
@@ -159,7 +161,10 @@ pub(crate) fn build<'a>(
     if let Some(f) = &folds {
         f.finish()?;
     }
-    let mut output_norm = l.vector(family.output_norm, d)?;
+    let mut output_norm = match family.output_norm {
+        Some(name) => l.vector(name, d)?,
+        None => Vec::new(),
+    };
     // scaling the final norm's weights divides the logits through the
     // linear output head
     if family.logit_scale {
@@ -181,6 +186,8 @@ pub(crate) fn build<'a>(
         #[cfg(any(feature = "cuda", feature = "vulkan"))]
         folded: folds.is_some(),
         output_norm,
+        streams,
+        head_hyper,
         logit_cap: Some(l.f32_or("final_logit_softcapping", 0.0)?).filter(|&c| c != 0.0),
         layers,
         per_layer,

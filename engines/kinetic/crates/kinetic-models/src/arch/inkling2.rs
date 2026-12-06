@@ -429,6 +429,8 @@ impl Params {
             ffn: None,
             experts: Some(experts),
             ffn_out_norm: None,
+            hyper_mixer: None,
+            hyper_ffn: None,
             residual_scale: None,
             output_scale: None,
         })

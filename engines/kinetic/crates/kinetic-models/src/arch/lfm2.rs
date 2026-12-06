@@ -10,7 +10,7 @@ use crate::model::Layer;
 use crate::LoadError;
 
 pub(crate) const FAMILY: Family = Family {
-    output_norm: "token_embd_norm.weight",
+    output_norm: Some("token_embd_norm.weight"),
     ..Family::decoder(&["lfm2", "lfm2moe"], |l, b| {
         Ok(layers(l, b.d, b.eps)?.into())
     })
@@ -88,6 +88,8 @@ pub(crate) fn layers<'a>(l: &Loader<'a>, d: usize, eps: f32) -> Result<Vec<Layer
                 ffn,
                 experts,
                 ffn_out_norm: None,
+                hyper_mixer: None,
+                hyper_ffn: None,
                 residual_scale: None,
                 output_scale: None,
             })

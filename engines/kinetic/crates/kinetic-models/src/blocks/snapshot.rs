@@ -18,6 +18,7 @@ impl MixerState {
                 .chain(s.convs.iter().map(|c| &c.past))
                 .map(|b| &b[..])
                 .collect(),
+            MixerState::Qsa(s) => s.buffers(),
         }
     }
 
@@ -33,6 +34,7 @@ impl MixerState {
                 .into_iter()
                 .chain(s.convs.iter_mut().map(|c| &mut c.past))
                 .collect(),
+            MixerState::Qsa(s) => s.buffers_mut(),
         }
     }
 }
@@ -57,6 +59,7 @@ impl Mixer<'_> {
             ],
             Mixer::Parallel(ms) => ms.iter().flat_map(|m| m.buffer_lens(pos)).collect(),
             Mixer::Relative(a) => a.buffer_lens(pos),
+            Mixer::Qsa(q) => q.buffer_lens(pos),
         }
     }
 
@@ -65,6 +68,7 @@ impl Mixer<'_> {
     pub fn needs_mark(&self) -> bool {
         match self {
             Mixer::Attention(a) => a.window.is_some(),
+            Mixer::Qsa(q) => q.attention.window.is_some(),
             Mixer::Parallel(ms) => ms.iter().any(Mixer::needs_mark),
             _ => true,
         }
@@ -76,6 +80,7 @@ impl Mixer<'_> {
     pub fn truncates_in_place(&self, pos: usize) -> bool {
         match self {
             Mixer::Attention(a) => a.window.is_none_or(|w| pos <= w),
+            Mixer::Qsa(q) => q.attention.window.is_none_or(|w| pos <= w),
             Mixer::Parallel(ms) => ms.iter().all(|m| m.truncates_in_place(pos)),
             Mixer::DeltaNet(_) | Mixer::ShortConv(_) | Mixer::Mamba2(_) | Mixer::Relative(_) => {
                 false
@@ -92,6 +97,7 @@ impl Mixer<'_> {
                 c.k.truncate(n);
                 c.v.truncate(n);
             }
+            (Mixer::Qsa(q), MixerState::Qsa(s)) => q.truncate(s, len),
             (Mixer::Parallel(ms), MixerState::Parallel(ss)) => {
                 ms.iter().zip(ss).for_each(|(m, s)| m.truncate(s, len))
             }

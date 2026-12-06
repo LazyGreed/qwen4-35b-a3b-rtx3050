@@ -135,6 +135,8 @@ fn build<'a>(l: &Loader<'a>, b: &Basics) -> Result<Stack<'a>, LoadError> {
                 None => None,
             },
             ffn_out_norm: Some(l.vector(&t("post_ffw_norm.weight"), d)?),
+            hyper_mixer: None,
+            hyper_ffn: None,
             residual_scale: None,
             output_scale: (width == 0).then_some(scale),
         });
@@ -170,6 +172,8 @@ fn build<'a>(l: &Loader<'a>, b: &Basics) -> Result<Stack<'a>, LoadError> {
         mtp: None,
         per_layer: Some(per_layer),
         network: None,
+        streams: 1,
+        head_hyper: None,
     })
 }
 

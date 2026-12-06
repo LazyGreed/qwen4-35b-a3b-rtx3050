@@ -4,7 +4,9 @@ use kinetic_cpu::{matmul, pool, rms_norm};
 use kinetic_quant::{dequantize_row, Matrix};
 
 use crate::arch::inkling2::Network;
-use crate::blocks::{end_lending, lend_kv, Folding, Mixer, MixerState, Moe, Part, SwiGlu, Tree};
+use crate::blocks::{
+    end_lending, lend_kv, Folding, Hyper, Mixer, MixerState, Moe, Part, SwiGlu, Tree,
+};
 use crate::convoy::{Convoy, Seat};
 use crate::head::Shortlist;
 use crate::per_layer::PerLayer;
@@ -21,6 +23,10 @@ pub(crate) struct Layer<'a> {
     pub ffn: Option<SwiGlu<'a>>,
     pub experts: Option<Moe<'a>>,
     pub ffn_out_norm: Option<Vec<f32>>,
+    /// Hyper-connection mixer in place of the mixer norm, over `hc` streams.
+    pub hyper_mixer: Option<Hyper<'a>>,
+    /// Hyper-connection mixer in place of the feed-forward norm.
+    pub hyper_ffn: Option<Hyper<'a>>,
     /// Multiplies the mixer and feed-forward outputs before they join the
     /// residual stream.
     pub residual_scale: Option<f32>,
@@ -77,6 +83,36 @@ impl Layer<'_> {
                     .for_each(|(x, y)| *x += y * scale)
             })
         };
+        if let Some(hc) = &self.hyper_mixer {
+            let hc_ffn = self
+                .hyper_ffn
+                .as_ref()
+                .expect("a hyper-connection layer mixes both blocks");
+            let mixed = hc.mix(x, eps);
+            let mut out = mix(&mixed.stream);
+            out.iter_mut().for_each(|v| *v *= scale);
+            norm(&mut out, &self.mixer_out_norm);
+            hc.combine(x, &out, &mixed.inject);
+
+            let mixed = hc_ffn.mix(x, eps);
+            let mut h = mixed.stream;
+            norm(&mut h, &self.ffn_norm);
+            let mut ffn = match &self.ffn {
+                Some(f) => f.forward(&h),
+                None => vec![0.0; h.len()],
+            };
+            if let Some(moe) = &self.experts {
+                moe.forward_layer(&h, &h, &mut ffn, eps);
+            }
+            ffn.iter_mut().for_each(|v| *v *= scale);
+            norm(&mut ffn, &self.ffn_out_norm);
+            hc_ffn.combine(x, &ffn, &mixed.inject);
+            if let Some(s) = self.output_scale {
+                x.iter_mut().for_each(|v| *v *= s);
+            }
+            return;
+        }
+
         let mut h = x.to_vec();
         norm(&mut h, &self.mixer_norm);
         let mut mixed = mix(&h);
@@ -131,6 +167,10 @@ pub struct Model<'a> {
     #[cfg(any(feature = "cuda", feature = "vulkan"))]
     pub(crate) folded: bool,
     pub(crate) output_norm: Vec<f32>,
+    /// Residual streams per token, 1 unless the model has hyper-connections.
+    pub(crate) streams: usize,
+    /// The final hyper-connection mixer, which is the output norm.
+    pub(crate) head_hyper: Option<Hyper<'a>>,
     /// Logits pass through `cap * tanh(logit / cap)`.
     pub(crate) logit_cap: Option<f32>,
     pub(crate) layers: Vec<Layer<'a>>,
@@ -402,7 +442,12 @@ impl Model<'_> {
             .per_layer
             .as_ref()
             .map_or_else(Vec::new, |p| p.inputs(tokens, &x, self.eps));
-        if grid.is_some() || tree.is_some() || !self.taps.is_empty() {
+        if self.streams > 1
+            || self.head_hyper.is_some()
+            || grid.is_some()
+            || tree.is_some()
+            || !self.taps.is_empty()
+        {
             return self.run_alone(state, x, &inputs, grid, tree, all_logits, top);
         }
         let lane = Lane {
@@ -551,8 +596,18 @@ impl Model<'_> {
         top: Option<usize>,
     ) -> Forward {
         let d = self.n_embd;
+        let n = x.len() / d;
         let pos0 = state.pos - state.rope_shift();
         let mut tapped = vec![Vec::new(); self.taps.len()];
+        if self.streams > 1 {
+            let mut wide = Vec::with_capacity(x.len() * self.streams);
+            for row in x.chunks_exact(d) {
+                for _ in 0..self.streams {
+                    wide.extend_from_slice(row);
+                }
+            }
+            x = wide;
+        }
         if let Some(network) = &self.network {
             assert!(grid.is_none(), "this model takes no images");
             x = network.forward(
@@ -578,9 +633,12 @@ impl Model<'_> {
             }
             end_lending(&mut state.layers);
         }
-        state.pos += x.len() / d;
+        state.pos += n;
 
-        self.norm_rows(&mut x, &self.output_norm);
+        match &self.head_hyper {
+            Some(head) => x = head.mix(&x, self.eps).stream,
+            None => self.norm_rows(&mut x, &self.output_norm),
+        }
         let rows = if all_logits {
             &x[..]
         } else {

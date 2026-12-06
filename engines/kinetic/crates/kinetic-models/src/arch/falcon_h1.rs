@@ -71,6 +71,8 @@ pub(crate) fn layers<'a>(l: &Loader<'a>, d: usize, eps: f32) -> Result<Vec<Layer
                 ffn: Some(l.swiglu(i, d, n_ff)?),
                 experts: None,
                 ffn_out_norm: None,
+                hyper_mixer: None,
+                hyper_ffn: None,
                 residual_scale: None,
                 output_scale: None,
             })

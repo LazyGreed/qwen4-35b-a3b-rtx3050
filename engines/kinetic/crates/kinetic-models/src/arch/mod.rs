@@ -22,6 +22,7 @@ pub(crate) mod transformer;
 
 use crate::arch::bert::Encoder;
 use crate::arch::inkling2::Network;
+use crate::blocks::Hyper;
 use crate::folds::Folds;
 use crate::loader::Loader;
 use crate::model::{Layer, Mtp};
@@ -31,6 +32,7 @@ use crate::LoadError;
 /// Every family Kinetic runs.
 pub(crate) const FAMILIES: &[Family] = &[
     qwen35::FAMILY,
+    qwen4::FAMILY,
     lfm3::FAMILY,
     lfm2::FAMILY,
     phi3::FAMILY,
@@ -55,8 +57,9 @@ pub(crate) fn family(arch: &str) -> Option<&'static Family> {
 pub(crate) struct Family {
     pub names: &'static [&'static str],
     pub body: Body,
-    /// Tensor holding the weights of the norm before the output head.
-    pub output_norm: &'static str,
+    /// Tensor holding the weights of the norm before the output head, when
+    /// the family does not mix that norm in from hyper-connections.
+    pub output_norm: Option<&'static str>,
     /// Embeddings are scaled by the square root of the width, as in Gemma.
     pub sqrt_embd_scale: bool,
     /// Logits are divided by the file's `logit_scale`, as in Granite.
@@ -69,7 +72,7 @@ impl Family {
         Family {
             names,
             body: Body::Decoder(layers),
-            output_norm: "output_norm.weight",
+            output_norm: Some("output_norm.weight"),
             sqrt_embd_scale: false,
             logit_scale: false,
         }
@@ -107,6 +110,10 @@ pub(crate) struct Stack<'a> {
     pub mtp: Option<Mtp<'a>>,
     pub per_layer: Option<PerLayer<'a>>,
     pub network: Option<Network<'a>>,
+    /// Residual streams per token, 1 unless the model has hyper-connections.
+    pub streams: usize,
+    /// The final hyper-connection mixer, which replaces the output norm.
+    pub head_hyper: Option<Hyper<'a>>,
 }
 
 impl<'a> From<Vec<Layer<'a>>> for Stack<'a> {
@@ -116,6 +123,8 @@ impl<'a> From<Vec<Layer<'a>>> for Stack<'a> {
             mtp: None,
             per_layer: None,
             network: None,
+            streams: 1,
+            head_hyper: None,
         }
     }
 }

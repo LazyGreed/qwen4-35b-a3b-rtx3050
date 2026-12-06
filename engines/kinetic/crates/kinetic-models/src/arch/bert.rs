@@ -74,7 +74,7 @@ struct Rotary {
 pub(crate) const FAMILY: Family = Family {
     names: &["bert", "nomic-bert"],
     body: Body::Encoder(load),
-    output_norm: "output_norm.weight",
+    output_norm: Some("output_norm.weight"),
     sqrt_embd_scale: false,
     logit_scale: false,
 };

@@ -7,17 +7,22 @@ mod delta_chunk;
 mod delta_net;
 mod depth;
 mod folding;
+mod hyper;
 mod mamba2;
 mod moe;
+mod qsa;
 mod relative;
 mod short_conv;
 mod snapshot;
 mod tree;
 
+#[cfg(test)]
+pub use attention::Keep;
 pub use attention::{Attention, Gate, KvCache, Rope, RopeLayout, SharedKv};
 pub use delta_net::{DeltaNet, DeltaNetState};
 pub use depth::{mix, Control};
 pub use folding::Folding;
+pub use hyper::Hyper;
 pub use mamba2::{Mamba2, Mamba2State};
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) use moe::scale_offsets;
@@ -26,6 +31,11 @@ pub(crate) use moe::Job;
 #[cfg(feature = "cuda")]
 pub(crate) use moe::{packed_dot, unpack, unpacked_dot, Pick, Unpacked};
 pub(crate) use moe::{ExpertNorms, Experts, Gating, Glu, Moe};
+#[cfg(test)]
+pub(crate) use qsa::select_blocks;
+#[cfg(test)]
+pub use qsa::IndexerCache;
+pub use qsa::{Indexer, Qsa, QsaState};
 pub use relative::{RelAttention, RelState};
 pub use short_conv::{ShortConv, ShortConvState};
 pub use tree::Tree;
@@ -46,6 +56,8 @@ pub enum Mixer<'a> {
     /// Attention by relative distance, whose layers run inside their
     /// model's network (Inkling 2).
     Relative(Box<RelAttention<'a>>),
+    /// Attention over the blocks a pooled indexer keeps (Qwen4 QSA).
+    Qsa(Box<Qsa<'a>>),
 }
 
 #[derive(Clone)]
@@ -56,6 +68,7 @@ pub enum MixerState {
     Mamba2(Mamba2State),
     Parallel(Vec<MixerState>),
     Relative(Box<RelState>),
+    Qsa(QsaState),
 }
 
 impl MixerState {
@@ -68,6 +81,7 @@ impl MixerState {
             MixerState::Mamba2(s) => s.checkpoint(),
             MixerState::Parallel(s) => s.iter_mut().for_each(MixerState::checkpoint),
             MixerState::Relative(s) => s.checkpoint(),
+            MixerState::Qsa(s) => s.checkpoint(),
         }
     }
 }
@@ -114,6 +128,7 @@ impl Mixer<'_> {
             Mixer::Mamba2(m) => MixerState::Mamba2(m.new_state()),
             Mixer::Parallel(ms) => MixerState::Parallel(ms.iter().map(Mixer::new_state).collect()),
             Mixer::Relative(a) => MixerState::Relative(Box::new(a.new_state())),
+            Mixer::Qsa(q) => MixerState::Qsa(q.new_state()),
         }
     }
 
@@ -130,6 +145,7 @@ impl Mixer<'_> {
             Mixer::Mamba2(m) => m.inner() * m.d_state + m.channels() * (m.conv_taps - 1),
             Mixer::Parallel(ms) => return ms.iter().map(|m| m.state_bytes(len)).sum(),
             Mixer::Relative(a) => a.state_floats(len),
+            Mixer::Qsa(q) => return q.state_bytes(len),
         };
         floats * size_of::<f32>()
     }
@@ -146,6 +162,7 @@ impl Mixer<'_> {
                 ms.iter().zip(ss).for_each(|(m, s)| m.rollback(s, rows))
             }
             (Mixer::Relative(a), MixerState::Relative(s)) => a.rollback(s, rows),
+            (Mixer::Qsa(q), MixerState::Qsa(s)) => q.rollback(s, rows),
             _ => unreachable!("state does not belong to this mixer"),
         }
     }
@@ -176,6 +193,7 @@ impl Mixer<'_> {
                 })
                 .expect("parallel mixers"),
             (Mixer::Relative(_), _) => unreachable!("relative attention runs in its network"),
+            (Mixer::Qsa(q), MixerState::Qsa(s)) => q.forward(h, pos0, grid, tree, s),
             _ => unreachable!("state does not belong to this mixer"),
         }
     }
@@ -200,7 +218,7 @@ impl Mixer<'_> {
                 let MixerState::Attention(c) = &mut *part.state else {
                     unreachable!("state does not belong to this mixer")
                 };
-                a.mix(p, n, part.pos0, None, None, c)
+                a.mix(p, n, part.pos0, None, None, c, None)
             }),
             Mixer::DeltaNet(d) => by_parts(h, parts, &d.out, d.project(h), |p, n, part| {
                 let MixerState::DeltaNet(s) = &mut *part.state else {
@@ -243,6 +261,20 @@ impl Mixer<'_> {
                 })
                 .expect("parallel mixers"),
             Mixer::Relative(_) => unreachable!("relative attention runs in its network"),
+            Mixer::Qsa(q) => {
+                let width = q.attention.q.cols;
+                let mut out = Vec::new();
+                let mut at = 0;
+                for part in parts {
+                    let rows = &h[at * width..(at + part.rows) * width];
+                    let MixerState::Qsa(s) = &mut *part.state else {
+                        unreachable!("state does not belong to this mixer")
+                    };
+                    out.extend(q.forward(rows, part.pos0, None, None, s));
+                    at += part.rows;
+                }
+                out
+            }
         }
     }
 }

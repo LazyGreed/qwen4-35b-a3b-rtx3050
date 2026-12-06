@@ -11,6 +11,7 @@ mod block;
 
 /// Rotary position embedding: only the first `dims` values of a head
 /// rotate, in pairs laid out as `layout` says.
+#[derive(Clone)]
 pub struct Rope {
     pub dims: usize,
     pub base: f32,
@@ -60,7 +61,7 @@ impl Rope {
             .collect()
     }
 
-    fn rotate(&self, x: &mut [f32], angles: &[(f32, f32)]) {
+    pub(crate) fn rotate(&self, x: &mut [f32], angles: &[(f32, f32)]) {
         let half = self.dims / 2;
         for (i, &(sin, cos)) in angles.iter().enumerate() {
             let (i, j) = match self.layout {
@@ -128,6 +129,22 @@ pub enum SharedKv {
     Lends,
     /// Uses those of the lending layer at this index.
     Borrows(usize),
+}
+
+/// Which positions a token may attend to: the blocks of `kpool` positions
+/// the indexer kept, plus the incomplete tail, which is always visible.
+pub struct Keep<'a> {
+    pub kpool: usize,
+    /// Complete blocks before the token's own.
+    pub n_full: usize,
+    pub selected: &'a [usize],
+}
+
+impl Keep<'_> {
+    pub fn visible(&self, pos: usize) -> bool {
+        let block = pos / self.kpool;
+        block >= self.n_full || self.selected.contains(&block)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -242,13 +259,13 @@ impl Attention<'_> {
         cache: &mut KvCache,
     ) -> Vec<f32> {
         let n = h.len() / self.q.cols;
-        let mixed = self.mix(self.project(h), n, pos0, grid, tree, cache);
+        let mixed = self.mix(self.project(h), n, pos0, grid, tree, cache, None);
         super::output(&self.o, &mixed)
     }
 
     /// The queries, keys and values of a batch, biases added, and the
     /// per-head gates when the model has them.
-    pub(super) fn project(&self, h: &[f32]) -> Vec<Vec<f32>> {
+    pub(crate) fn project(&self, h: &[f32]) -> Vec<Vec<f32>> {
         let n = h.len() / self.q.cols;
         let rotated;
         let h = match &self.folding {
@@ -303,7 +320,8 @@ impl Attention<'_> {
 
     /// [`Attention::forward`] from the projections of its `n` tokens, up to
     /// the input of the output projection.
-    pub(super) fn mix(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mix(
         &self,
         p: Vec<Vec<f32>>,
         n: usize,
@@ -311,8 +329,13 @@ impl Attention<'_> {
         grid: Option<&[[usize; 3]]>,
         tree: Option<&Tree>,
         cache: &mut KvCache,
+        keep: Option<&[Keep]>,
     ) -> Vec<f32> {
         assert!(grid.is_none() || tree.is_none(), "grid positions in a tree");
+        assert!(
+            keep.is_none() || self.window.is_none(),
+            "a block mask in a ring"
+        );
         let depth = |t: usize| tree.map_or(t, |tree| tree.depth(t));
         let hd = self.head_dim;
         let q_stride = self.q.rows;
@@ -354,6 +377,7 @@ impl Attention<'_> {
             pos0,
             window: self.window,
             paths: tree.map(|tree| (0..n).map(|t| tree.path(t)).collect()),
+            keep,
         };
         // Head-major, so that each task writes one contiguous run; every
         // head is padded to whole tasks.
@@ -458,7 +482,7 @@ impl Attention<'_> {
         scores.clear();
         scores.resize(queries.len() * width, 0.0);
 
-        let grouped = if queries.iter().all(|query| slots.shared(query.t)) {
+        let grouped = if slots.keep.is_none() && queries.iter().all(|query| slots.shared(query.t)) {
             queries.len() / 4 * 4
         } else {
             0
@@ -498,6 +522,16 @@ impl Attention<'_> {
                         slots.kv_dim,
                         [&mut scores[run.slot..run.slot + run.len]],
                     );
+                }
+            }
+            if let Some(keep) = slots.keep {
+                let mask = &keep[query.t];
+                for run in runs.iter() {
+                    for i in 0..run.len {
+                        if !mask.visible(slots.position(run, i)) {
+                            scores[run.slot + i] = f32::NEG_INFINITY;
+                        }
+                    }
                 }
             }
             scores.iter_mut().for_each(|s| *s *= scale);
@@ -559,6 +593,8 @@ struct Slots<'a> {
     window: Option<usize>,
     /// For a tree batch, every token's path of batch rows from the first.
     paths: Option<Vec<Vec<usize>>>,
+    /// Per token, the blocks it may attend to.
+    keep: Option<&'a [Keep<'a>]>,
 }
 
 /// Where the entry in a slot lives.
@@ -685,6 +721,15 @@ impl Slots<'_> {
                 Some(j) if j <= depth => on_path(j),
                 _ => Entry::Stored(s),
             },
+        }
+    }
+
+    /// The position of slot `i` of `run`.
+    fn position(&self, run: &Run, i: usize) -> usize {
+        if run.batch {
+            self.pos0 + run.row + i
+        } else {
+            run.row + i
         }
     }
 
