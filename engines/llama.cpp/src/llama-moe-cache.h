@@ -2,12 +2,153 @@
 
 #include "ggml-backend.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <vector>
 
 struct llama_model;
 struct llm_graph_context;
+
+// heuristics of the MoE expert prefetch, kept free of any model state so that they can be tested on their own
+namespace moe_prefetch {
+
+// byte budget of the prefetch: a cap per ubatch and a token bucket per second
+struct budget {
+    int64_t ubatch_cap  = 0;
+    int64_t second_cap  = 0;
+    int64_t ubatch_left = 0;
+    double  second_left = 0.0;
+    int64_t last_ms     = -1;
+
+    void configure(int64_t ubatch_bytes, int64_t second_bytes) {
+        ubatch_cap  = ubatch_bytes;
+        second_cap  = second_bytes;
+        ubatch_left = ubatch_bytes;
+        second_left = (double) second_bytes;
+        last_ms     = -1;
+    }
+
+    // add the bytes earned since the last call to the per-second bucket
+    void refill(int64_t now_ms) {
+        if (last_ms < 0) {
+            last_ms = now_ms;
+            return;
+        }
+        const int64_t dt = now_ms - last_ms;
+        if (dt <= 0) {
+            return;
+        }
+        second_left = std::min<double>((double) second_cap, second_left + (double) second_cap*dt/1000.0);
+        last_ms = now_ms;
+    }
+
+    void begin_ubatch(int64_t now_ms) {
+        refill(now_ms);
+        ubatch_left = ubatch_cap;
+    }
+
+    int64_t available() const {
+        return std::max<int64_t>(0, std::min<int64_t>(ubatch_left, (int64_t) second_left));
+    }
+
+    // spend up to want bytes, returns the bytes granted
+    int64_t take(int64_t want) {
+        const int64_t grant = std::min(std::max<int64_t>(want, 0), available());
+        ubatch_left -= grant;
+        second_left -= (double) grant;
+        return grant;
+    }
+};
+
+// one predicted expert and the bytes needed to warm it
+struct candidate {
+    int32_t expert;
+    float   confidence;
+    int64_t bytes;
+};
+
+// keep the most confident candidates that fit in budget, the others are dropped
+// returns the kept experts in confidence order (ties keep the input order)
+inline std::vector<int32_t> pick_within_budget(std::vector<candidate> cands, int64_t budget,
+        size_t * n_dropped = nullptr, int64_t * dropped_bytes = nullptr) {
+    std::stable_sort(cands.begin(), cands.end(), [](const candidate & a, const candidate & b) {
+        return a.confidence > b.confidence;
+    });
+    std::vector<int32_t> kept;
+    int64_t used_bytes = 0;
+    size_t  dropped    = 0;
+    int64_t dropped_b  = 0;
+    for (const candidate & c : cands) {
+        const int64_t bytes = std::max<int64_t>(c.bytes, 0);
+        if (used_bytes + bytes <= budget) {
+            kept.push_back(c.expert);
+            used_bytes += bytes;
+        } else {
+            dropped++;
+            dropped_b += bytes;
+        }
+    }
+    if (n_dropped != nullptr) {
+        *n_dropped = dropped;
+    }
+    if (dropped_bytes != nullptr) {
+        *dropped_bytes = dropped_b;
+    }
+    return kept;
+}
+
+// adaptive lookahead: a ring of per-layer hit counts, the depth grows while the predictions pay off
+struct depth_control {
+    static constexpr int ring = 32;
+
+    uint32_t prefetched[ring] = {};
+    uint32_t used[ring]       = {};
+    int head  = 0;
+    int count = 0;
+    int depth = 0;
+    int max_depth = 4;
+    float grow_above   = 0.5f;
+    float shrink_below = 0.2f;
+
+    void record(uint32_t n_prefetched, uint32_t n_used) {
+        prefetched[head] = n_prefetched;
+        used[head]       = n_used;
+        head = (head + 1) % ring;
+        if (count < ring) {
+            count++;
+        }
+    }
+
+    // used / prefetched over the ring, 1 if nothing was predicted yet
+    float hit_rate() const {
+        uint64_t pf = 0;
+        uint64_t us = 0;
+        for (int i = 0; i < count; ++i) {
+            pf += prefetched[i];
+            us += used[i];
+        }
+        return pf == 0 ? 1.0f : (float) ((double) us/(double) pf);
+    }
+
+    // needs a quarter of the ring of evidence before it moves
+    int update() {
+        if (count < ring/4) {
+            return depth;
+        }
+        const float rate = hit_rate();
+        // never below one while enabled: a disabled prefetch records no new evidence and could not recover
+        if (rate < shrink_below && depth > 1) {
+            depth--;
+        } else if (rate > grow_above && depth < max_depth) {
+            depth++;
+        }
+        return depth;
+    }
+};
+
+}
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
 struct llama_moe_cache_layer {

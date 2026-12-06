@@ -9,6 +9,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cinttypes>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -393,6 +396,8 @@ struct llama_moe_cache::impl {
     static constexpr int64_t prefetch_max_tokens = 4; // decode-sized ubatches only: a prefill would evict the pages it still reads
     static constexpr size_t  prefetch_max_bytes  = 64u << 20; // address range warmed per layer request, hard cap
     static constexpr size_t  prefetch_max_ranges = 4096;      // remembered ranges, bounds the memory of the worker
+    static constexpr int64_t prefetch_ubatch_bytes = 16u << 20; // warmed per ubatch, a pathological routing cannot storm the page cache
+    static constexpr int64_t prefetch_second_bytes = 128u << 20; // token bucket, leaves most of the disk bandwidth to the real reads
 
     int32_t n_expert_used;
 
@@ -413,19 +418,47 @@ struct llama_moe_cache::impl {
     // [n_layer] distinct experts selected in the last ubatch of each layer, sorted, for prefetch
     std::vector<std::vector<int32_t>> last_ids;
 
+    // prefetch accounting: the copy thread writes the hit counters, the worker the budget and staleness ones
+    struct pf_layer {
+        uint64_t requested = 0; // experts asked to be warmed
+        uint64_t used      = 0; // ... and selected by the next routing of the layer
+        uint64_t wasted    = 0;
+        std::vector<int32_t> predicted; // the request being evaluated
+    };
+    std::vector<pf_layer> pf_layers;
+    std::unique_ptr<std::atomic<uint64_t>[]> pf_map_gen; // [n_layer] bumped when the slot map of a layer changes
+    moe_prefetch::depth_control pf_depth;
+    moe_prefetch::budget        pf_budget; // worker only
+    std::atomic<uint64_t> pf_ubatch_seq{0}; // bumped by the copy thread at each ubatch, the worker resets its budget
+    int32_t pf_last_il = -1; // the layer indices grow within a ubatch, a wrap starts a new budget
+    std::atomic<uint64_t> pf_dropped{0}; // requests the budget refused
+    std::atomic<uint64_t> pf_stale{0};   // requests dropped because the address history no longer matched
+    std::atomic<uint64_t> pf_bytes{0};
+    std::atomic<uint64_t> pf_ranges{0};
+    std::atomic<uint64_t> pf_pages{0};
+
     float    cpu_share = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
     int32_t  n_zero    = 0; // zero slots per group
     int32_t  prefetch_depth = 0;
 
 #if defined(__linux__)
+    // a request to warm the experts of layer j, made from the routing of the last ubatch
+    struct pf_request {
+        uint64_t gen     = 0; // superseded by a newer request for the same layer
+        uint64_t token   = 0; // identity of the expert tensors and slot map when the request was made
+        uint64_t map_gen = 0; // slot map generation of the layer when the request was made
+        std::vector<moe_prefetch::candidate> experts; // confidence order
+    };
+
     // the prefetch worker: the copy callback only enqueues, the madvise calls run here
     // one request per layer, a newer request replaces the older one
     std::thread             pf_thread;
     std::mutex              pf_mutex;
     std::condition_variable pf_cv;
-    std::map<int32_t, std::vector<int32_t>> pf_pending;
+    std::map<int32_t, pf_request> pf_pending;
     std::vector<uint64_t>   pf_gen; // [n_layer] bumped on each enqueue
+    uint64_t                pf_ubatch_seen = 0; // worker only
     bool                    pf_stop = false;
 
     // worker only: the ranges already requested, skipped until evicted
@@ -448,6 +481,13 @@ struct llama_moe_cache::impl {
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             prefetch_depth(std::clamp(prefetch_depth, 0, 4)) {
         last_ids.resize(model.layers.size());
+        if (prefetch_depth > 0) {
+            pf_layers.resize(model.layers.size());
+            pf_map_gen.reset(new std::atomic<uint64_t>[model.layers.size()]());
+            pf_depth.max_depth = prefetch_depth;
+            pf_depth.depth     = prefetch_depth;
+            pf_budget.configure(prefetch_ubatch_bytes, prefetch_second_bytes);
+        }
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -978,6 +1018,10 @@ struct llama_moe_cache::impl {
         if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
+        if (prefetch_depth > 0 && !fills.empty()) {
+            // the cached set of this layer changed: a request made from the older slot map is no longer trustworthy
+            pf_map_gen[il].fetch_add(1, std::memory_order_relaxed);
+        }
         if (has_cpu) {
             int32_t * cpu_map = (int32_t *) l.cpu_map->data;
             for (int32_t e : l.cpu_experts) {
@@ -1031,6 +1075,21 @@ struct llama_moe_cache::impl {
                 hist.resize(max_history);
             }
             std::sort(hist.begin(), hist.end());
+
+            // score the request made for this layer from the routing of the last ubatch
+            pf_layer & p = pf_layers[il];
+            if (!p.predicted.empty()) {
+                uint32_t n_used = 0;
+                for (int32_t e : p.predicted) {
+                    n_used += std::binary_search(hist.begin(), hist.end(), e) ? 1 : 0;
+                }
+                p.used   += n_used;
+                p.wasted += p.predicted.size() - n_used;
+                p.requested += p.predicted.size();
+                pf_depth.record((uint32_t) p.predicted.size(), n_used);
+                p.predicted.clear();
+            }
+
             // decode only: during a long prefill the requests would storm the page cache
             if (n_tokens <= prefetch_max_tokens) {
                 prefetch_enqueue(il);
@@ -1040,13 +1099,59 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    static int64_t now_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    // the host mapping is still the one the request was made from: a reload or a freed buffer invalidates it
+    static bool range_valid(const ggml_tensor * w) {
+        if (w->data == nullptr || w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
+            return false;
+        }
+        if (ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            return false;
+        }
+        const char * base = (const char *) ggml_backend_buffer_get_base(w->buffer);
+        const char * last = base + ggml_backend_buffer_get_size(w->buffer);
+        const char * data = (const char *) w->data;
+        return data >= base && data + ggml_nbytes(w) <= last;
+    }
+
+    // identity of everything the prefetch of layer j relies on: the experts, their mapping and the slot map
+    uint64_t prefetch_token(int32_t j) const {
+        uint64_t h = 1469598103934665603ull; // FNV-1a
+        auto mix = [&](uint64_t v) {
+            h = (h ^ v)*1099511628211ull;
+        };
+        const layer & l = layers[j];
+        mix((uint64_t) l.ig);
+        if (l.ig >= 0) {
+            mix((uint64_t) (uintptr_t) groups[l.ig].lru.slot_map[j]);
+        }
+        for (const ggml_tensor * w : l.experts) {
+            mix((uint64_t) (uintptr_t) w->data);
+            mix((uint64_t) (uintptr_t) w->buffer);
+            mix((uint64_t) w->nb[2]);
+        }
+        return h;
+    }
+
     // warm the page cache of the experts that the next layers are likely to select
     // the routing of adjacent tokens is stable, so the last ubatch is a cheap predictor
     // the copy callback only enqueues here: the madvise calls run on the prefetch worker
     void prefetch_enqueue(int32_t il) {
 #if defined(__linux__)
-        const int32_t last = std::min<int32_t>(il + prefetch_depth, (int32_t) layers.size() - 1);
-        if (il >= last) {
+        // the layer indices grow within a ubatch: a wrap starts a new budget and re-tunes the depth
+        if (il <= pf_last_il) {
+            pf_ubatch_seq.fetch_add(1, std::memory_order_relaxed);
+            pf_depth.update();
+        }
+        pf_last_il = il;
+
+        const int32_t depth = std::min<int32_t>(pf_depth.depth, prefetch_depth);
+        const int32_t last  = std::min<int32_t>(il + depth, (int32_t) layers.size() - 1);
+        if (depth <= 0 || il >= last) {
             return;
         }
         std::lock_guard<std::mutex> lk(pf_mutex);
@@ -1058,19 +1163,29 @@ struct llama_moe_cache::impl {
             if (l.ig < 0 || last_ids[j].empty()) {
                 continue;
             }
-            // the slot map is read here, on the copy thread: the worker never touches it
+            // the slot map and the routing statistics are read here, on the copy thread: the worker never touches them
             const group & g = groups[l.ig];
             const int32_t * slots = g.lru.slot_map[j];
-            std::vector<int32_t> req;
-            req.reserve(last_ids[j].size());
+            pf_request req;
+            req.gen     = ++pf_gen[j];
+            req.token   = prefetch_token(j);
+            req.map_gen = pf_map_gen[j].load(std::memory_order_relaxed);
+            req.experts.reserve(last_ids[j].size());
             for (int32_t e : last_ids[j]) {
                 if (slots != nullptr && slots[e] < g.n_slots) {
                     continue; // already in the MoE cache
                 }
-                req.push_back(e);
+                req.experts.push_back({ e, g.lru.decayed_crf(j, g.lru.make_key(j, e)), 0 });
             }
-            pf_gen[j]++;
-            if (req.empty()) {
+            // the most likely experts first: the worker spends the budget in this order
+            std::stable_sort(req.experts.begin(), req.experts.end(), [](const moe_prefetch::candidate & a, const moe_prefetch::candidate & b) {
+                return a.confidence > b.confidence;
+            });
+            pf_layers[j].predicted.assign(req.experts.size(), 0);
+            for (size_t i = 0; i < req.experts.size(); ++i) {
+                pf_layers[j].predicted[i] = req.experts[i].expert;
+            }
+            if (req.experts.empty()) {
                 pf_pending.erase(j); // nothing left to warm, drop the older request
             } else {
                 pf_pending[j] = std::move(req); // newest request replaces the older one
@@ -1093,11 +1208,10 @@ struct llama_moe_cache::impl {
             // the next layer first: it is needed soonest
             auto it = pf_pending.begin();
             const int32_t j = it->first;
-            const uint64_t gen = pf_gen[j];
-            std::vector<int32_t> experts = std::move(it->second);
+            pf_request req = std::move(it->second);
             pf_pending.erase(it);
             lk.unlock();
-            prefetch_layer(j, experts, gen);
+            prefetch_layer(j, req);
         }
     }
 
@@ -1111,39 +1225,79 @@ struct llama_moe_cache::impl {
         }
     }
 
-    void prefetch_layer(int32_t j, const std::vector<int32_t> & experts, uint64_t gen) {
+    void prefetch_layer(int32_t j, const pf_request & req) {
         const layer & l = layers[j];
         if (l.ig < 0) {
             return;
         }
+        // revalidate the address history before touching any page: a reload or a context recreate
+        // changes the tensors, an eviction changes the slot map of the layer
+        if (prefetch_token(j) != req.token || pf_map_gen[j].load(std::memory_order_relaxed) != req.map_gen) {
+            pf_stale.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
         size_t budget = prefetch_max_bytes;
+        const uint64_t seq = pf_ubatch_seq.load(std::memory_order_relaxed);
+        if (seq != pf_ubatch_seen) {
+            pf_ubatch_seen = seq;
+            pf_budget.begin_ubatch(now_ms());
+        }
+        pf_budget.refill(now_ms());
         for (ggml_tensor * w : l.experts) {
             {
                 std::lock_guard<std::mutex> lk(pf_mutex);
-                if (pf_stop || pf_gen[j] != gen) {
+                if (pf_stop || pf_gen[j] != req.gen) {
                     return; // a newer request superseded this one
                 }
             }
             if (budget == 0) {
                 return;
             }
-            // a device tensor has no host pages to warm
-            if (w->data == nullptr || w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
-                continue;
+            if (!range_valid(w)) {
+                pf_stale.fetch_add(1, std::memory_order_relaxed);
+                continue; // a device tensor has no host pages to warm
             }
             const size_t expert_size = w->nb[2];
+
+            // page-aligned cost of each candidate, the budget keeps the most confident ones
+            std::vector<moe_prefetch::candidate> cands;
+            cands.reserve(req.experts.size());
+            for (const auto & c : req.experts) {
+                const uintptr_t addr = (uintptr_t) w->data + (size_t) c.expert*expert_size;
+                const uintptr_t s = addr & ~(page - 1);
+                const uintptr_t t = (addr + expert_size + page - 1) & ~(page - 1);
+                cands.push_back({ c.expert, c.confidence, (int64_t) (t - s) });
+            }
+            size_t  n_dropped = 0;
+            const int64_t avail = std::min<int64_t>((int64_t) budget, pf_budget.available());
+            std::vector<int32_t> kept = moe_prefetch::pick_within_budget(std::move(cands), avail, &n_dropped);
+            pf_dropped.fetch_add(n_dropped, std::memory_order_relaxed);
+            std::sort(kept.begin(), kept.end()); // expert order, to merge the adjacent ranges
+
             uintptr_t begin = 0;
             uintptr_t end   = 0;
             auto issue = [&](uintptr_t s, uintptr_t t) {
-                if (s >= t || t - s > budget || pf_done.count({ s, t })) {
+                if (s >= t) {
                     return;
+                }
+                if (pf_done.count({ s, t })) {
+                    return;
+                }
+                const int64_t want  = (int64_t) (t - s);
+                const int64_t grant = pf_budget.take(std::min<int64_t>(want, (int64_t) budget));
+                if (grant < want) {
+                    pf_dropped.fetch_add(1, std::memory_order_relaxed);
+                    return; // the budget ran out mid-range, the rest is dropped
                 }
                 posix_madvise((void *) s, t - s, POSIX_MADV_WILLNEED);
                 budget -= t - s;
+                pf_bytes.fetch_add(t - s, std::memory_order_relaxed);
+                pf_ranges.fetch_add(1, std::memory_order_relaxed);
+                pf_pages.fetch_add((t - s)/page, std::memory_order_relaxed);
                 prefetch_remember(s, t);
             };
-            for (int32_t e : experts) {
+            for (int32_t e : kept) {
                 const uintptr_t addr = (uintptr_t) w->data + (size_t) e*expert_size;
                 const uintptr_t s = addr & ~(page - 1);
                 const uintptr_t t = (addr + expert_size + page - 1) & ~(page - 1);
@@ -1173,6 +1327,32 @@ struct llama_moe_cache::impl {
         log("ubatch  > 8", stats_large);
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
+        }
+        // opt-in: LLAMA_MOE_PREFETCH_STATS=1 reports how much of the prefetch was actually used
+        if (prefetch_depth > 0 && getenv("LLAMA_MOE_PREFETCH_STATS") != nullptr) {
+            uint64_t requested = 0;
+            uint64_t used      = 0;
+            uint64_t wasted    = 0;
+            int32_t  best_layer = -1;
+            uint64_t best_used  = 0;
+            for (size_t il = 0; il < pf_layers.size(); ++il) {
+                const pf_layer & p = pf_layers[il];
+                requested += p.requested;
+                used      += p.used;
+                wasted    += p.wasted;
+                if (p.used > best_used) {
+                    best_used  = p.used;
+                    best_layer = (int32_t) il;
+                }
+            }
+            const double rate = requested > 0 ? 100.0*(double) used/(double) requested : 0.0;
+            LLAMA_LOG_INFO("llama_moe_cache: prefetch: requested = %" PRIu64 ", used = %" PRIu64 ", wasted = %" PRIu64
+                ", useful rate = %.2f%%, dropped = %" PRIu64 ", stale = %" PRIu64 ", warmed = %" PRIu64 " pages in %" PRIu64 " ranges, %.2f MiB, depth = %d (max %d), best layer = %d (%" PRIu64 " used)\n",
+                requested, used, wasted, rate,
+                pf_dropped.load(std::memory_order_relaxed), pf_stale.load(std::memory_order_relaxed),
+                pf_pages.load(std::memory_order_relaxed), pf_ranges.load(std::memory_order_relaxed),
+                pf_bytes.load(std::memory_order_relaxed)/1024.0/1024.0,
+                pf_depth.depth, prefetch_depth, best_layer, best_used);
         }
     }
 };
