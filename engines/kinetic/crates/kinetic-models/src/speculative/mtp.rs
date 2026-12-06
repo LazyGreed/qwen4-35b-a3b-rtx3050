@@ -102,7 +102,7 @@ impl<M: Predictor> Drafter<M> for MtpDrafter<M> {
     fn propose(&mut self, model: &M, context: &[u32], limit: usize) -> Vec<u32> {
         // The block's cache must cover every position, so it is fed even
         // when the lookup supplies the draft.
-        let d = model.n_embd();
+        let d = model.hidden_width();
         let n = self.pending.len() / d;
         if n == 0 {
             return Vec::new();

@@ -22,7 +22,7 @@ pub(crate) mod transformer;
 
 use crate::arch::bert::Encoder;
 use crate::arch::inkling2::Network;
-use crate::blocks::Hyper;
+use crate::blocks::{Engram, Hyper};
 use crate::folds::Folds;
 use crate::loader::Loader;
 use crate::model::{Layer, Mtp};
@@ -109,6 +109,8 @@ pub(crate) struct Stack<'a> {
     pub layers: Vec<Layer<'a>>,
     pub mtp: Option<Mtp<'a>>,
     pub per_layer: Option<PerLayer<'a>>,
+    /// The engram input, applied before its layer runs.
+    pub engram: Option<Engram<'a>>,
     pub network: Option<Network<'a>>,
     /// Residual streams per token, 1 unless the model has hyper-connections.
     pub streams: usize,
@@ -122,6 +124,7 @@ impl<'a> From<Vec<Layer<'a>>> for Stack<'a> {
             layers,
             mtp: None,
             per_layer: None,
+            engram: None,
             network: None,
             streams: 1,
             head_hyper: None,

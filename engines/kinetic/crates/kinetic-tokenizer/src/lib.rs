@@ -127,6 +127,8 @@ impl Tokenizer {
                 let pre = string(gguf, "tokenizer.ggml.pre")?;
                 let (pattern, ignore_merges, default_add_bos) = match pre {
                     "qwen35" => (pretokenize::QWEN35, false, false),
+                    // Qwen4 shares Qwen3.5's pattern but keeps whole tokens.
+                    "qwen4" => (pretokenize::QWEN35, true, false),
                     "qwen2" => (pretokenize::QWEN2, false, false),
                     "llama3" | "llama-v3" | "llama-bpe" | "lfm2" | "falcon-h1" => {
                         (pretokenize::LLAMA3, true, true)

@@ -67,6 +67,9 @@ impl CudaMixer {
                     "attention by relative distance does not run on CUDA yet".into(),
                 ))
             }
+            Mixer::Qsa(_) => {
+                return Err(LoadError("QSA attention does not run on CUDA yet".into()))
+            }
         })
     }
 

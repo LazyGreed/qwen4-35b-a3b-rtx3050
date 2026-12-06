@@ -275,3 +275,94 @@ impl Qsa<'_> {
         state.indexer.pooled.truncate(len / self.indexer.pool * hd);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use kinetic_quant::{Matrix, TensorType};
+
+    use super::*;
+    use crate::blocks::attention::{Gate, RopeLayout, SharedKv};
+    use crate::blocks::tree::Tree;
+
+    const D: usize = 4;
+    const HD: usize = 2;
+
+    fn matrix(v: &[f32], rows: usize, cols: usize) -> Matrix<'static> {
+        let data: &'static [u8] = Box::leak(
+            v.iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<u8>>()
+                .into_boxed_slice(),
+        );
+        Matrix::new(TensorType::F32, data, rows, cols)
+    }
+
+    fn qsa() -> Qsa<'static> {
+        let rope = Rope {
+            dims: HD,
+            base: 10_000.0,
+            factors: None,
+            layout: RopeLayout::Neox,
+            mscale: 1.0,
+        };
+        Qsa {
+            attention: Attention {
+                q: matrix(&[0.0; 2 * HD * D], 2 * HD, D),
+                k: matrix(&[0.0; HD * D], HD, D),
+                v: matrix(&[0.0; HD * D], HD, D),
+                o: matrix(&[0.0; D * HD], D, HD),
+                gate: Gate::None,
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
+                q_norm: None,
+                k_norm: None,
+                norm_after_rope: false,
+                n_head: 1,
+                n_head_kv: 1,
+                head_dim: HD,
+                rope: rope.clone(),
+                window: None,
+                scale: None,
+                v_norm: None,
+                shared_kv: SharedKv::No,
+                eps: 1e-6,
+                folding: None,
+            },
+            indexer: Indexer {
+                q: matrix(&[0.0; HD * D], HD, D),
+                k: matrix(&[0.0; HD * D], HD, D),
+                q_norm: vec![1.0; HD],
+                k_norm: vec![1.0; HD],
+                n_head: 1,
+                head_dim: HD,
+                pool: 2,
+                top_k: 2,
+                rope,
+                eps: 1e-6,
+            },
+        }
+    }
+
+    /// Images give tokens (time, row, column) positions and speculative
+    /// decoding branches the batch; QSA supports neither and says so
+    /// instead of attending over the wrong cells.
+    #[test]
+    #[should_panic(expected = "QSA takes no grid positions or tree batches")]
+    fn grid_positions_are_rejected() {
+        qsa().forward(
+            &[0.0; D],
+            0,
+            Some(&[[0, 0, 0]]),
+            None,
+            &mut QsaState::default(),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "QSA takes no grid positions or tree batches")]
+    fn tree_batches_are_rejected() {
+        let tree = Tree::new(&[None]);
+        qsa().forward(&[0.0; D], 0, None, Some(&tree), &mut QsaState::default());
+    }
+}

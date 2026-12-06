@@ -619,6 +619,7 @@ impl<'m> VulkanModel<'m> {
         Ok(Forward {
             logits: out.logits,
             hidden: out.hidden,
+            nextn: Vec::new(),
         })
     }
 
@@ -654,6 +655,7 @@ impl<'m> VulkanModel<'m> {
         Ok(Forward {
             logits,
             hidden: out.hidden,
+            nextn: Vec::new(),
         })
     }
 

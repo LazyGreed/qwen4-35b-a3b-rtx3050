@@ -5,9 +5,9 @@ Target: Qwen4-35B-A3B on an RTX 3050 Laptop (6 GB, SM 8.6), 20 GB RAM, NVMe.
 The engine is vendored in this repo at `engines/kinetic/` (Veloresearch/kinetic
 v0.1.1, Apache-2.0, `LICENSE` and `NOTICE` kept). All port work happens there.
 
-Status: the layer stack, QSA attention and hyper-connections are wired and the
-`qwen4exp` family is registered. The engram input, the prediction block and KV
-quantization are not ported yet.
+Status: the layer stack, QSA attention, hyper-connections, the engram input
+and the CPU prediction block are wired, the `qwen4exp` family is registered,
+and the real Qwen4 GGUF runs on the CPU. KV quantization is not ported yet.
 
 ## What Qwen4 needs, and where it goes
 
@@ -16,10 +16,11 @@ quantization are not ported yet.
 | 3 x Gated DeltaNet + 1 x QSA per stage | `arch/qwen4.rs` reusing `blocks::DeltaNet` | done |
 | QSA block indexer (pool = 4 tokens, top-k budget, tail visible) | `blocks/qsa.rs`, block mask in `blocks::attention` | done |
 | Hyper-connections (4 residual streams, low-rank mixer) | `blocks::Hyper`, `model::Layer`, final mixer in `model::Model` | done |
-| Engram input (`per_layer_token_embd`, n-gram hash, per-layer conv) | new `blocks/engram.rs`, `per_layer.rs` is Gemma-style PLE and does not fit | todo |
+| Engram input (`per_layer_token_embd`, n-gram hash, per-layer conv) | `blocks/engram.rs` (`per_layer.rs` is Gemma-style PLE and does not fit) | done |
 | MoE feed-forward (256 experts, 8 used) | `blocks::moe`, `arch::moe` | reuse |
-| MTP prediction block | `model::Mtp`, as in `qwen35.rs` | not ported (load fails clearly) |
-| 4-bit KV storage | `kinetic-cuda/src/attention.rs` | todo |
+| MTP prediction block | `model::Mtp`, as in `qwen35.rs` | done on the CPU (GPU backends reject it) |
+| Gated DeltaNet output gate (sigmoid) | `blocks::DeltaNetConfig::output_gate` | done |
+| 4-bit KV storage | `kinetic-cuda/src/attention.rs` (f16 and q8_0 exist) | todo |
 
 ## Slice 1
 
@@ -63,10 +64,22 @@ Choices worth knowing:
 
 - A token's own block is always part of the tail: `n_full = pos / pool`, not
   `(pos + 1) / pool`, so the current token is never masked out.
-- QSA rejects tree batches and grid positions (`tree` / `grid` are asserted
-  absent); speculative decoding needs a later slice.
-- Qwen4's GDN gates its output with sigmoid; `blocks::DeltaNet` uses its own
-  silu gate. The layer is wired, but that gate is a known semantic gap.
+- QSA rejects tree batches and grid positions with a `Shape` error (and a
+  test documents it), rather than silently attending over the wrong rows;
+  speculative decoding needs a later slice.
+- Qwen4's GDN gates its output with sigmoid. `DeltaNetConfig::output_gate`
+  selects it per architecture; the default stays silu for existing models.
+- The engram keeps its token window and convolution history in `State`, so
+  checkpoints, rollback and truncation restore it with the KV cache. EOS cuts
+  the n-gram window like llama.cpp; image rows (grid positions) are rejected
+  by QSA before they reach it.
+- Qwen4 stores the GDN query/key/value projection and its output gate in one
+  tensor, and beta with alpha in another. The loader takes the merged tensors
+  when present (`Matrix::rows` splits them) and the separate ones otherwise.
+- The prediction block runs on the CPU with its own HC mixers. `Forward`
+  carries the pre-head HC residual in `nextn`, and the drafter's hidden width
+  comes from `Target::hidden_width`, so chained drafts feed the block its own
+  residual. The CUDA and Vulkan prediction blocks reject multi-stream models.
 - A file with `nextn_predict_layers` fails with "prediction blocks are not
   ported yet" instead of loading the MTP block as an ordinary layer.
 
@@ -74,18 +87,26 @@ Choices worth knowing:
 
 `cd engines/kinetic && cargo test -p kinetic-models --lib qwen4`: 10 pass
 (block selection and mask, layer ordering, HC mix/combine/stream mean, pooled
-indexer cache). (6 other tests in that crate fail on the pristine upstream
-checkout too, in `blocks::attention` and `blocks::tree`; they are not caused by
-this work.) `cargo clippy -p kinetic-models --all-targets -- -D warnings` is
-clean.
+indexer cache). `cargo test -p kinetic-models --lib engram`: 4 pass (hand-computed
+n-gram hashes, EOS window, convolution taps, and an end-to-end gather/gate/norm
+row). (6 other tests in that crate fail on the pristine upstream checkout too,
+in `blocks::attention` and `blocks::tree`; they are not caused by this work.)
+`cargo clippy -p kinetic-models -- -D warnings` is clean.
+
+The real file `Qwen4-looped-T3.gguf` loads and answers on the CPU:
+
+```
+./target/debug/kinetic run -m /nixcord/data/qwen4/models/Qwen4-looped-T3.gguf --device cpu -n 8 --temp 0 -p "The capital of France is"
+The capital of France is **Paris**.
+[8 tokens at 0.0 tok/s; prompt 28 tokens at 0.2 tok/s on the CPU]
+```
 
 ## Next slices
 
-1. **Engram**: token n-grams hashed into `per_layer_token_embd`, one conv per
-   layer, added into the streams.
-2. **MTP**: the prediction block with its own HC mixers and head.
-3. **KV quantization** in `kinetic-cuda/src/attention.rs` (q8_0 first, then
-   4-bit), and the O_DIRECT engram reader.
+1. **KV quantization** in `kinetic-cuda/src/attention.rs` (q8_0 first, then
+   4-bit), plus q8_0 in the CPU `KvCache`, and the O_DIRECT engram reader.
+2. **MTP on the GPU backends**, which currently reject multi-stream
+   prediction blocks.
 
 ## Notes
 

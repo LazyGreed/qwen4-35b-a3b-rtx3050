@@ -257,6 +257,7 @@ fn whole_piece_tokens_skip_merges_for_lfm2() {
             .build()
     };
     assert_eq!(build("lfm2").encode("xyz", false), [256]);
+    assert_eq!(build("qwen4").encode("xyz", false), [256]);
     assert_eq!(
         build("qwen35").encode("xyz", false),
         [byte(b'x'), byte(b'y'), byte(b'z')]

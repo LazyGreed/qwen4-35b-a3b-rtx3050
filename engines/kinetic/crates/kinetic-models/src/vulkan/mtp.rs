@@ -28,6 +28,12 @@ pub(super) struct VulkanMtp {
 
 impl VulkanMtp {
     pub fn upload(gpu: &Gpu, m: &Mtp, ropes: &mut RopeTables) -> Result<VulkanMtp, LoadError> {
+        if m.streams > 1 {
+            return Err(LoadError(
+                "the prediction block of a multi-stream model is not supported on this backend"
+                    .into(),
+            ));
+        }
         Ok(VulkanMtp {
             eh_proj: gpu.matrix(&m.eh_proj)?,
             embd_norm: m.embd_norm.clone(),

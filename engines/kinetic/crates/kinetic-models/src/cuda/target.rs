@@ -20,7 +20,10 @@ impl Target for CudaModel<'_> {
 
     fn score(&self, state: &mut CudaState, tokens: &[u32], all_rows: bool) -> (Vec<u32>, Vec<f32>) {
         let ran = self.run_seated(state, tokens, all_rows, false);
-        (ran.greedy, ran.forward.hidden)
+        {
+            let (_, hidden) = ran.forward.split_mtp();
+            (ran.greedy, hidden)
+        }
     }
 
     fn logits(
@@ -30,7 +33,7 @@ impl Target for CudaModel<'_> {
         all_rows: bool,
     ) -> (Vec<f32>, Vec<f32>) {
         let ran = self.run_seated(state, tokens, all_rows, true);
-        (ran.forward.logits, ran.forward.hidden)
+        ran.forward.split_mtp()
     }
 
     fn greedy(&self, scores: &Vec<u32>, row: usize) -> u32 {

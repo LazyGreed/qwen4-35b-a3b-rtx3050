@@ -161,6 +161,7 @@ mod tests {
             folded: false,
             logit_cap: None,
             per_layer: None,
+            engram: None,
             output: m(4, VOCAB, D),
             output_norm: vec![1.0; D],
             streams: 1,

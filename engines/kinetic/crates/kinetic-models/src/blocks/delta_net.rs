@@ -13,6 +13,17 @@ use super::tree::Tree;
 /// Batches at least this long run the recurrence in chunked matrix form.
 const CHUNKED_MIN_TOKENS: usize = 32;
 
+/// The nonlinearity applied to the output gate before it multiplies the
+/// normalized recurrence output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputGate {
+    #[default]
+    Silu,
+    /// Qwen4's gated delta-rule layers use this instead of the SiLU of
+    /// Qwen3.5.
+    Sigmoid,
+}
+
 /// Gated delta-rule linear attention: a causal depthwise convolution over
 /// the projected queries, keys and values, then a per-head recurrent state
 /// updated by the delta rule.
@@ -36,6 +47,9 @@ pub struct DeltaNet<'a> {
     pub head_k_dim: usize,
     pub head_v_dim: usize,
     pub eps: f32,
+    /// The nonlinearity of the output gate, SiLU unless the family says
+    /// otherwise.
+    pub output_gate: OutputGate,
     /// Set when qkv, z and out were stored folded.
     pub folding: Option<Arc<Folding>>,
 }
@@ -69,6 +83,16 @@ impl DeltaNetState {
             decay: Vec::new(),
             b: Vec::new(),
         });
+    }
+}
+
+impl OutputGate {
+    /// The gate multiplier for the raw output projection `z`.
+    pub fn apply(self, z: f32) -> f32 {
+        match self {
+            OutputGate::Silu => silu(z),
+            OutputGate::Sigmoid => sigmoid(z),
+        }
     }
 }
 
@@ -229,7 +253,7 @@ impl DeltaNet<'_> {
                 rms_norm(o, &self.norm, self.eps);
                 o.iter_mut()
                     .zip(&z[t * vd + vh * dv..][..dv])
-                    .for_each(|(o, z)| *o *= silu(*z));
+                    .for_each(|(o, z)| *o *= self.output_gate.apply(*z));
             }
         });
 
@@ -352,6 +376,16 @@ fn scale_add(row: &mut [f32], k: &[f32], delta: f32, decay: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_gate_matches_hand_computed_values() {
+        // silu(2) = 2 / (1 + e^-2) = 1.7615942
+        assert_eq!(OutputGate::Silu.apply(0.0), 0.0);
+        assert!((OutputGate::Silu.apply(2.0) - 1.761_594_2).abs() < 1e-6);
+        // sigmoid(0) = 1/2, sigmoid(2) = 1 / (1 + e^-2) = 0.8807971
+        assert_eq!(OutputGate::Sigmoid.apply(0.0), 0.5);
+        assert!((OutputGate::Sigmoid.apply(2.0) - 0.880_797_1).abs() < 1e-6);
+    }
 
     #[test]
     fn head_update_matches_row_updates() {

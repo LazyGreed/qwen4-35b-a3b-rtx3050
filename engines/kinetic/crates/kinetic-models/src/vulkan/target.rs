@@ -38,7 +38,7 @@ impl Target for VulkanModel<'_> {
         all_rows: bool,
     ) -> (Vec<f32>, Vec<f32>) {
         let f = device(self.run(state, tokens, all_rows));
-        (f.logits, f.hidden)
+        f.split_mtp()
     }
 
     fn top_logits(
@@ -52,7 +52,7 @@ impl Target for VulkanModel<'_> {
             1 => device(self.run_top1(state, tokens, all_rows)),
             _ => device(self.run(state, tokens, all_rows)),
         };
-        (f.logits, f.hidden)
+        f.split_mtp()
     }
 
     fn greedy(&self, scores: &Vec<u32>, row: usize) -> u32 {

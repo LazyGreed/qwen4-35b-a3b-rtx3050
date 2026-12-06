@@ -7,16 +7,17 @@
 //! - [x] QSA block selection (top-k pooled blocks, tail always visible)
 //! - [x] layer stack: 3 Gated DeltaNet + 1 QSA per stage, hyper-connected
 //! - [x] QSA indexer cache and block mask in the attention block
-//! - [ ] engram input (`per_layer_token_embd`, n-gram hashing, per-layer conv)
-//! - [ ] prediction block (MTP)
+//! - [x] engram input (`per_layer_token_embd`, n-gram hashing, per-layer conv)
+//! - [x] prediction block (MTP) on the CPU
 //! - [ ] 4-bit KV storage
 
 use super::{moe, Basics, Family, Stack};
 use crate::blocks::{
-    Attention, DeltaNet, Gate, Hyper, Indexer, Mixer, Qsa, Rope, RopeLayout, SharedKv,
+    Attention, DeltaNet, Engram, EngramLayer, Gate, Hyper, Indexer, Mixer, OutputGate, Qsa, Rope,
+    RopeLayout, SharedKv,
 };
 use crate::loader::Loader;
-use crate::model::Layer;
+use crate::model::{Layer, Mtp};
 use crate::LoadError;
 
 pub(crate) const NAMES: &[&str] = &["qwen4exp", "qwen4"];
@@ -77,6 +78,15 @@ pub(crate) struct Hparams {
     pub heads_per_ngram: usize,
     pub ple_conv_kernel: usize,
     pub embd_per_layer: usize,
+    /// `ple.layers`: the layers the engram input applies to.
+    pub ple_layers: Vec<usize>,
+    /// `ple.eos_token_id` and `ple.image_token_id`.
+    pub ple_eos: u32,
+    pub ple_image: u32,
+    /// `ple.layer_multipliers`, `ple.head_offsets`, `ple.head_vocab_sizes`.
+    pub layer_multipliers: Vec<u64>,
+    pub head_offsets: Vec<u32>,
+    pub head_vocab_sizes: Vec<u32>,
 }
 
 impl Hparams {
@@ -99,6 +109,46 @@ impl Hparams {
                 .copied()
                 .unwrap_or(0),
             None => 0,
+        };
+        let ple_layers = match l.header().arch_key("ple.layers") {
+            Some(_) => {
+                let len = l.hparam("ple.layers")?.as_array().map_or(0, |a| a.len());
+                l.array("ple.layers", len, |v| v.as_u64().map(|n| n as usize))?
+            }
+            None => Vec::new(),
+        };
+        let (
+            ngram_size,
+            heads_per_ngram,
+            ple_conv_kernel,
+            embd_per_layer,
+            ple_eos,
+            ple_image,
+            layer_multipliers,
+            head_offsets,
+            head_vocab_sizes,
+        ) = if ple_layers.is_empty() {
+            (0, 0, 0, 0, 0, 0, Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let ngram_size = l.usize("ple.ngram_size")?;
+            let heads_per_ngram = l.usize("ple.heads_per_ngram")?;
+            let n_heads = (ngram_size - 1) * heads_per_ngram;
+            let ple_eos = l.usize("ple.eos_token_id")? as u32;
+            (
+                ngram_size,
+                heads_per_ngram,
+                l.usize("ple.conv_kernel")?,
+                l.usize("embedding_length_per_layer_input")?,
+                ple_eos,
+                l.usize_or("ple.image_token_id", ple_eos as usize)? as u32,
+                l.array("ple.layer_multipliers", ngram_size, |v| v.as_u64())?,
+                l.array("ple.head_offsets", n_heads, |v| {
+                    v.as_u64().map(|n| n as u32)
+                })?,
+                l.array("ple.head_vocab_sizes", n_heads, |v| {
+                    v.as_u64().map(|n| n as u32)
+                })?,
+            )
         };
         Ok(Hparams {
             n_layer,
@@ -125,21 +175,25 @@ impl Hparams {
             n_ff_exp,
             n_ff_shexp: l.usize_or("expert_shared_feed_forward_length", 0)?,
             interval: l.usize_or("full_attention_interval", 4)?,
-            ngram_size: l.usize_or("ple.ngram_size", 0)?,
-            heads_per_ngram: l.usize_or("ple.heads_per_ngram", 0)?,
-            ple_conv_kernel: l.usize_or("ple.conv_kernel", 0)?,
-            embd_per_layer: l.usize_or("embedding_length_per_layer", 0)?,
+            ngram_size,
+            heads_per_ngram,
+            ple_conv_kernel,
+            embd_per_layer,
+            ple_layers,
+            ple_eos,
+            ple_image,
+            layer_multipliers,
+            head_offsets,
+            head_vocab_sizes,
         })
     }
 
     /// Which layers are Gated DeltaNet rather than QSA.
     fn recurrent(&self, l: &Loader) -> Result<Vec<bool>, LoadError> {
         match l.header().arch_key("attention.recurrent_layers") {
-            Some(_) => Ok(l
-                .usizes("attention.recurrent_layers", self.n_layer)?
-                .into_iter()
-                .map(|r| r != 0)
-                .collect()),
+            Some(_) => Ok(l.array("attention.recurrent_layers", self.n_layer, |v| {
+                v.as_bool().or_else(|| v.as_u64().map(|n| n != 0))
+            })?),
             None => Ok((0..self.n_layer)
                 .map(|i| is_recurrent(i, self.n_layer, self.n_mtp, self.interval))
                 .collect()),
@@ -155,17 +209,41 @@ fn is_recurrent(i: usize, n_layer: usize, n_mtp: usize, interval: usize) -> bool
 
 fn build<'a>(l: &Loader<'a>, b: &Basics) -> Result<Stack<'a>, LoadError> {
     let hp = Hparams::read(l)?;
-    if hp.n_mtp > 0 {
-        return Err(LoadError(format!(
-            "{} prediction blocks are not ported yet",
-            hp.n_mtp
-        )));
-    }
+    let n_main = hp.n_layer - hp.n_mtp;
     let recurrent = hp.recurrent(l)?;
-    let layers = (0..hp.n_layer)
+    let engram = engram(l, &hp, b, &recurrent)?;
+    let layers = (0..n_main)
         .map(|i| layer(l, i, &hp, b, recurrent[i]))
         .collect::<Result<Vec<_>, _>>()?;
     let d = b.d;
+    let mtp = match hp.n_mtp {
+        0 => None,
+        1 => {
+            let i = n_main;
+            let t = |s: &str| format!("blk.{i}.nextn.{s}");
+            Some(Mtp {
+                eh_proj: l.matrix(&t("eh_proj.weight"), 2 * d, d)?,
+                embd_norm: l.vector(&t("enorm.weight"), d)?,
+                hidden_norm: l.vector(&t("hnorm.weight"), hp.hc * d)?,
+                layer: layer(l, i, &hp, b, recurrent[i])?,
+                head_norm: Vec::new(),
+                head_hyper: Some(Hyper {
+                    norm: l.vector(&t("hc_head_norm.weight"), hp.hc * d)?,
+                    down_inject: l.matrix(&t("hc_head_down.weight"), hp.hc * d, hp.hc_low_rank)?,
+                    up: l.matrix(&t("hc_head_up.weight"), hp.hc_low_rank, hp.hc * d)?,
+                    low_rank: hp.hc_low_rank,
+                    hc: hp.hc,
+                    inject: false,
+                }),
+                streams: hp.hc,
+            })
+        }
+        n => {
+            return Err(LoadError(format!(
+                "{n} prediction blocks are not supported"
+            )))
+        }
+    };
     let head_hyper = Hyper {
         norm: l.vector("output_hc_norm.weight", hp.hc * d)?,
         down_inject: l.matrix("output_hc_down.weight", hp.hc * d, hp.hc_low_rank)?,
@@ -176,8 +254,9 @@ fn build<'a>(l: &Loader<'a>, b: &Basics) -> Result<Stack<'a>, LoadError> {
     };
     Ok(Stack {
         layers,
-        mtp: None,
+        mtp,
         per_layer: None,
+        engram,
         network: None,
         streams: hp.hc,
         head_hyper: Some(head_hyper),
@@ -200,6 +279,70 @@ fn hyper<'a>(
         hc: hp.hc,
         inject: true,
     })
+}
+
+/// The engram input: the shared hashed table and the one layer that folds it
+/// into the streams.
+fn engram<'a>(
+    l: &Loader<'a>,
+    hp: &Hparams,
+    b: &Basics,
+    recurrent: &[bool],
+) -> Result<Option<Engram<'a>>, LoadError> {
+    let [i] = hp.ple_layers[..] else {
+        return match hp.ple_layers.len() {
+            0 => Ok(None),
+            n => Err(LoadError(format!(
+                "{n} engram layers are not supported, only one"
+            ))),
+        };
+    };
+    if !recurrent.get(i).copied().unwrap_or(false) {
+        return Err(LoadError(format!(
+            "engram layer {i} is not a linear attention layer"
+        )));
+    }
+    let (d, hc) = (b.d, hp.hc);
+    let t = |s: &str| format!("blk.{i}.{s}");
+    let table = l
+        .header()
+        .tensor("per_layer_token_embd.weight")
+        .ok_or_else(|| LoadError("missing tensor per_layer_token_embd.weight".into()))?;
+    let rows = *table
+        .dims
+        .get(1)
+        .ok_or_else(|| LoadError("per_layer_token_embd.weight is not 2-D".into()))?;
+    let table = l.matrix(
+        "per_layer_token_embd.weight",
+        hp.embd_per_layer,
+        rows as usize,
+    )?;
+    let mut probe = vec![0.0; hp.embd_per_layer];
+    kinetic_quant::dequantize_row(table.ty, table.data, 0, &mut probe)
+        .map_err(|e| LoadError(format!("per_layer_token_embd.weight: {e}")))?;
+    Ok(Some(Engram {
+        table,
+        n_heads: (hp.ngram_size - 1) * hp.heads_per_ngram,
+        head_dim: hp.embd_per_layer,
+        ngram: hp.ngram_size,
+        heads_per_ngram: hp.heads_per_ngram,
+        multipliers: hp.layer_multipliers.clone(),
+        offsets: hp.head_offsets.clone(),
+        vocab_sizes: hp.head_vocab_sizes.clone(),
+        eos: hp.ple_eos,
+        layer: i,
+        module: EngramLayer {
+            key: l.matrix(&t("ple_key.weight"), d, hc * d)?,
+            value: l.matrix(&t("ple_value.weight"), d, d)?,
+            norm_key: l.vector(&t("ple_norm_key.weight"), hc * d)?,
+            norm_query: l.vector(&t("ple_norm_query.weight"), hc * d)?,
+            norm_conv: l.vector(&t("ple_norm_conv.weight"), hc * d)?,
+            conv: l.vector(&t("ple_conv1d.weight"), hp.ple_conv_kernel * hc * d)?,
+            conv_kernel: hp.ple_conv_kernel,
+        },
+        hc,
+        d,
+    }))
 }
 
 fn layer<'a>(
@@ -310,11 +453,33 @@ fn delta_net<'a>(
     let (kd, vd) = (hp.ssm_state, hp.ssm_state);
     let (key_dim, value_dim) = (nk * kd, nv * vd);
     let channels = 2 * key_dim + value_dim;
+    // Qwen4 merges the qkv projection with the output gate, and beta with
+    // alpha, into one tensor each; older files keep them apart.
+    let (qkv, z) = match l.header().tensor(&t("attn_qkv_gate.weight")) {
+        Some(_) => {
+            let merged = l.matrix(&t("attn_qkv_gate.weight"), d, channels + value_dim)?;
+            (merged.rows(0, channels), merged.rows(channels, value_dim))
+        }
+        None => (
+            l.matrix(&t("attn_qkv.weight"), d, channels)?,
+            l.matrix(&t("attn_gate.weight"), d, value_dim)?,
+        ),
+    };
+    let (beta, alpha) = match l.header().tensor(&t("ssm_beta_alpha.weight")) {
+        Some(_) => {
+            let merged = l.matrix(&t("ssm_beta_alpha.weight"), d, 2 * nv)?;
+            (merged.rows(0, nv), merged.rows(nv, nv))
+        }
+        None => (
+            l.matrix(&t("ssm_beta.weight"), d, nv)?,
+            l.matrix(&t("ssm_alpha.weight"), d, nv)?,
+        ),
+    };
     Ok(DeltaNet {
-        qkv: l.matrix(&t("attn_qkv.weight"), d, channels)?,
-        z: l.matrix(&t("attn_gate.weight"), d, value_dim)?,
-        beta: l.matrix(&t("ssm_beta.weight"), d, nv)?,
-        alpha: l.matrix(&t("ssm_alpha.weight"), d, nv)?,
+        qkv,
+        z,
+        beta,
+        alpha,
         dt_bias: l.vector(&t("ssm_dt.bias"), nv)?,
         a: l.vector(&t("ssm_a"), nv)?,
         conv: l.vector(&t("ssm_conv1d.weight"), hp.ssm_conv * channels)?,
@@ -326,6 +491,7 @@ fn delta_net<'a>(
         head_k_dim: kd,
         head_v_dim: vd,
         eps: b.eps,
+        output_gate: OutputGate::Sigmoid,
         folding: None,
     })
 }
@@ -341,8 +507,9 @@ pub(crate) mod qsa {
 mod tests {
     use kinetic_quant::{Matrix, TensorType};
 
-    use super::{is_recurrent, qsa};
+    use super::{is_recurrent, qsa, Hparams};
     use crate::blocks::{Hyper, Indexer, IndexerCache, Rope, RopeLayout};
+    use crate::loader::Loader;
 
     fn bytes(v: &[f32]) -> Vec<u8> {
         v.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -350,6 +517,47 @@ mod tests {
 
     fn matrix(data: &[u8], rows: usize, cols: usize) -> Matrix<'_> {
         Matrix::new(TensorType::F32, data, rows, cols)
+    }
+
+    /// Reads only the header of a real file, never the weights: the whole
+    /// file is memory-mapped and nothing past the metadata is touched.
+    #[test]
+    #[ignore = "needs QWEN4_GGUF, a local Qwen4 GGUF file"]
+    fn real_header_reads() {
+        let path = std::env::var("QWEN4_GGUF").expect("QWEN4_GGUF");
+        let file = kinetic_gguf::GgufFile::open(path).expect("open");
+        let hp = Hparams::read(&Loader::new(&file)).expect("hparams");
+        println!(
+            "layers {} (mtp {}), hc {} x low-rank {}, heads {} / kv {} x {}, \
+             rope {} @ {}, compress {}, indexer {} x {} top-k {}, \
+             ssm rank {} group {} state {} inner {} conv {}, \
+             experts {} of {} (ff {}), engram ngram {} heads/gram {} conv {} width {}",
+            hp.n_layer,
+            hp.n_mtp,
+            hp.hc,
+            hp.hc_low_rank,
+            hp.n_head,
+            hp.n_head_kv,
+            hp.head_dim,
+            hp.rope_dims,
+            hp.rope_base,
+            hp.compress_ratio,
+            hp.indexer_n_head,
+            hp.indexer_head_dim,
+            hp.indexer_top_k,
+            hp.ssm_rank,
+            hp.ssm_group,
+            hp.ssm_state,
+            hp.ssm_inner,
+            hp.ssm_conv,
+            hp.n_expert_used,
+            hp.n_expert,
+            hp.n_ff_exp,
+            hp.ngram_size,
+            hp.heads_per_ngram,
+            hp.ple_conv_kernel,
+            hp.embd_per_layer,
+        );
     }
 
     #[test]

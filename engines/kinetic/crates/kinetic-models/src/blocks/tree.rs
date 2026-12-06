@@ -183,6 +183,7 @@ mod tests {
             head_k_dim: dk,
             head_v_dim: dv,
             eps: 1e-6,
+            output_gate: crate::blocks::OutputGate::Silu,
         }));
     }
 

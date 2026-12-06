@@ -11,6 +11,12 @@ pub trait Target {
 
     fn n_embd(&self) -> usize;
 
+    /// Width of the hidden states the target returns, which a prediction
+    /// block may read wider than the embeddings.
+    fn hidden_width(&self) -> usize {
+        self.n_embd()
+    }
+
     fn n_vocab(&self) -> usize;
 
     /// Runs `tokens` in order. Returns scores for every row with `all_rows`,
@@ -105,6 +111,10 @@ impl Target for Model<'_> {
         Model::n_embd(self)
     }
 
+    fn hidden_width(&self) -> usize {
+        self.mtp_width()
+    }
+
     fn n_vocab(&self) -> usize {
         Model::n_vocab(self)
     }
@@ -115,7 +125,7 @@ impl Target for Model<'_> {
 
     fn logits(&self, state: &mut State, tokens: &[u32], all_rows: bool) -> (Vec<f32>, Vec<f32>) {
         let f = self.run(state, tokens, all_rows);
-        (f.logits, f.hidden)
+        f.split_mtp()
     }
 
     fn top_logits(
@@ -126,7 +136,7 @@ impl Target for Model<'_> {
         top: usize,
     ) -> (Vec<f32>, Vec<f32>) {
         let f = self.run_top(state, tokens, all_rows, top);
-        (f.logits, f.hidden)
+        f.split_mtp()
     }
 
     fn score_tree(
@@ -136,7 +146,7 @@ impl Target for Model<'_> {
         parents: &[Option<usize>],
     ) -> Option<(Vec<f32>, Vec<f32>)> {
         let f = self.run_tree(state, tokens, parents);
-        Some((f.logits, f.hidden))
+        Some(f.split_mtp())
     }
 
     fn logits_tree(

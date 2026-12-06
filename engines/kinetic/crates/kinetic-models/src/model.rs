@@ -5,7 +5,8 @@ use kinetic_quant::{dequantize_row, Matrix};
 
 use crate::arch::inkling2::Network;
 use crate::blocks::{
-    end_lending, lend_kv, Folding, Hyper, Mixer, MixerState, Moe, Part, SwiGlu, Tree,
+    end_lending, lend_kv, Engram, EngramState, Folding, Hyper, Mixer, MixerState, Moe, Part,
+    SwiGlu, Tree,
 };
 use crate::convoy::{Convoy, Seat};
 use crate::head::Shortlist;
@@ -145,7 +146,12 @@ pub(crate) struct Mtp<'a> {
     pub embd_norm: Vec<f32>,
     pub hidden_norm: Vec<f32>,
     pub layer: Layer<'a>,
+    /// The head norm for one stream, empty when the head mixer is set.
     pub head_norm: Vec<f32>,
+    /// The head mixer of a multi-stream model, which replaces `head_norm`.
+    pub head_hyper: Option<Hyper<'a>>,
+    /// Residual streams the block runs on.
+    pub streams: usize,
 }
 
 /// Memory left to other programs when the experts are paged in.
@@ -175,6 +181,8 @@ pub struct Model<'a> {
     pub(crate) logit_cap: Option<f32>,
     pub(crate) layers: Vec<Layer<'a>>,
     pub(crate) per_layer: Option<PerLayer<'a>>,
+    /// The engram input, applied before its layer runs.
+    pub(crate) engram: Option<Engram<'a>>,
     pub(crate) mtp: Option<Mtp<'a>>,
     /// Runs the layers, for models whose layers do not run one after
     /// another on one residual stream.
@@ -208,6 +216,8 @@ pub struct State {
     pub(crate) pos: usize,
     checkpoint: Option<usize>,
     pub(crate) layers: Vec<MixerState>,
+    /// The engram input's token and convolution history.
+    pub(crate) engram: EngramState,
     /// Earlier lengths [`Model::truncate`] can return to, oldest first.
     pub(crate) marks: Vec<Mark>,
     /// For every image run with grid positions: the length after it, and
@@ -221,6 +231,7 @@ pub struct State {
 pub(crate) struct Mark {
     pub pos: usize,
     pub layers: Vec<Option<MixerState>>,
+    pub engram: EngramState,
 }
 
 impl State {
@@ -231,6 +242,7 @@ impl State {
             pos: 0,
             checkpoint: None,
             layers: Vec::new(),
+            engram: EngramState::default(),
             marks: Vec::new(),
             image_shifts: Vec::new(),
         }
@@ -269,6 +281,21 @@ impl State {
 pub struct Forward {
     pub logits: Vec<f32>,
     pub hidden: Vec<f32>,
+    /// The hidden state a prediction block reads, when it differs from
+    /// `hidden` (multi-stream models keep it before the head mixer).
+    pub(crate) nextn: Vec<f32>,
+}
+
+impl Forward {
+    /// Logits and the hidden state a prediction block reads.
+    pub(crate) fn split_mtp(self) -> (Vec<f32>, Vec<f32>) {
+        let Forward {
+            logits,
+            hidden,
+            nextn,
+        } = self;
+        (logits, if nextn.is_empty() { hidden } else { nextn })
+    }
 }
 
 /// The cache of a model's prediction block, one entry per position fed.
@@ -343,6 +370,7 @@ impl Model<'_> {
             pos: 0,
             checkpoint: None,
             layers: self.layers.iter().map(|l| l.mixer.new_state()).collect(),
+            engram: EngramState::default(),
             marks: Vec::new(),
             image_shifts: Vec::new(),
         }
@@ -444,11 +472,12 @@ impl Model<'_> {
             .map_or_else(Vec::new, |p| p.inputs(tokens, &x, self.eps));
         if self.streams > 1
             || self.head_hyper.is_some()
+            || self.engram.is_some()
             || grid.is_some()
             || tree.is_some()
             || !self.taps.is_empty()
         {
-            return self.run_alone(state, x, &inputs, grid, tree, all_logits, top);
+            return self.run_alone(state, x, &inputs, tokens, grid, tree, all_logits, top);
         }
         let lane = Lane {
             state: std::mem::replace(state, State::placeholder()),
@@ -468,7 +497,7 @@ impl Model<'_> {
         if let [lane] = &mut lanes[..] {
             let (x, all, top) = (std::mem::take(&mut lane.x), lane.all_logits, lane.top);
             let inputs = std::mem::take(&mut lane.inputs);
-            let forward = self.run_alone(&mut lane.state, x, &inputs, None, None, all, top);
+            let forward = self.run_alone(&mut lane.state, x, &inputs, &[], None, None, all, top);
             let lane = lanes.pop().expect("one lane");
             return vec![(lane.state, forward)];
         }
@@ -478,7 +507,7 @@ impl Model<'_> {
                 .map(|mut l| {
                     let (all, top) = (l.all_logits, l.top);
                     let forward =
-                        self.run_alone(&mut l.state, l.x, &l.inputs, None, None, all, top);
+                        self.run_alone(&mut l.state, l.x, &l.inputs, &[], None, None, all, top);
                     (l.state, forward)
                 })
                 .collect();
@@ -578,6 +607,7 @@ impl Model<'_> {
                 let forward = Forward {
                     logits,
                     hidden: mine.to_vec(),
+                    nextn: Vec::new(),
                 };
                 (l.state, forward)
             })
@@ -590,6 +620,7 @@ impl Model<'_> {
         state: &mut State,
         mut x: Vec<f32>,
         inputs: &[f32],
+        tokens: &[u32],
         grid: Option<&[[usize; 3]]>,
         tree: Option<&Tree>,
         all_logits: bool,
@@ -623,6 +654,11 @@ impl Model<'_> {
         } else {
             for (i, layer) in self.layers.iter().enumerate() {
                 tap(&self.taps, i, &x, &mut tapped);
+                if let Some(e) = &self.engram {
+                    if e.layer == i {
+                        e.apply(&mut x, tokens, state.pos, &mut state.engram, self.eps);
+                    }
+                }
                 if let Some(from) = layer.mixer.kv_source() {
                     lend_kv(&mut state.layers, from, i);
                 }
@@ -635,6 +671,11 @@ impl Model<'_> {
         }
         state.pos += n;
 
+        let nextn = if self.mtp.is_some() && self.streams > 1 {
+            x.clone()
+        } else {
+            Vec::new()
+        };
         match &self.head_hyper {
             Some(head) => x = head.mix(&x, self.eps).stream,
             None => self.norm_rows(&mut x, &self.output_norm),
@@ -658,7 +699,11 @@ impl Model<'_> {
                 })
                 .collect();
         }
-        Forward { logits, hidden: x }
+        Forward {
+            logits,
+            hidden: x,
+            nextn,
+        }
     }
 
     /// Marks the current length so a later [`Model::rollback`] can return to
@@ -666,6 +711,7 @@ impl Model<'_> {
     pub fn checkpoint(&self, state: &mut State) {
         state.checkpoint = Some(state.pos);
         state.layers.iter_mut().for_each(MixerState::checkpoint);
+        state.engram.checkpoint();
     }
 
     /// Keeps the first `keep` tokens run since the checkpoint and discards
@@ -690,6 +736,9 @@ impl Model<'_> {
         for (layer, ls) in self.layers.iter().zip(&mut state.layers) {
             layer.mixer.rollback(ls, rows);
         }
+        if let Some(e) = &self.engram {
+            state.engram.rollback(rows, e.history_rows());
+        }
         state.pos = start + rows.len();
         state.marks.retain(|m| m.pos <= state.pos);
         state.image_shifts.retain(|&(end, _)| end <= state.pos);
@@ -713,6 +762,7 @@ impl Model<'_> {
         state.marks.push(Mark {
             pos: state.pos,
             layers,
+            engram: state.engram.clone(),
         });
     }
 
@@ -727,7 +777,8 @@ impl Model<'_> {
     /// tokens and holds `marks`.
     pub(crate) fn reach_marks(&self, pos: usize, marks: &[Mark], len: usize) -> usize {
         let len = len.min(pos);
-        let in_place = self.layers.iter().all(|l| l.mixer.truncates_in_place(pos));
+        let in_place =
+            self.engram.is_none() && self.layers.iter().all(|l| l.mixer.truncates_in_place(pos));
         if len == pos || in_place {
             return len;
         }
@@ -758,6 +809,9 @@ impl Model<'_> {
                 Some(saved) => *ls = saved.clone(),
                 None => layer.mixer.truncate(ls, to),
             }
+        }
+        if let Some(m) = mark {
+            state.engram = state.marks[m].engram.clone();
         }
         state.marks.retain(|m| m.pos <= to);
         state.image_shifts.retain(|&(end, _)| end <= to);
@@ -794,27 +848,41 @@ impl Model<'_> {
     pub fn mtp_forward(&self, state: &mut MtpState, hidden: &[f32], tokens: &[u32]) -> Vec<f32> {
         let mtp = self.mtp.as_ref().expect("model has no prediction block");
         let d = self.n_embd;
-        assert_eq!(hidden.len(), tokens.len() * d);
+        let hc = mtp.streams;
+        let width = hc * d;
+        assert_eq!(hidden.len(), tokens.len() * width);
         let mut e = self.embed(tokens);
         self.norm_rows(&mut e, &mtp.embd_norm);
         let mut h = hidden.to_vec();
         self.norm_rows(&mut h, &mtp.hidden_norm);
-        let joined: Vec<f32> = e
-            .chunks_exact(d)
-            .zip(h.chunks_exact(d))
-            .flat_map(|(e, h)| e.iter().chain(h))
-            .copied()
-            .collect();
-        let mut x = vec![0.0; tokens.len() * d];
+        let mut joined = vec![0.0; tokens.len() * hc * 2 * d];
+        for (row, joined) in joined.chunks_exact_mut(hc * 2 * d).enumerate() {
+            for (stream, joined) in joined.chunks_exact_mut(2 * d).enumerate() {
+                joined[..d].copy_from_slice(&e[row * d..][..d]);
+                let h = &h[(row * hc + stream) * d..][..d];
+                joined[d..].copy_from_slice(h);
+            }
+        }
+        let mut x = vec![0.0; tokens.len() * width];
         matmul(&mtp.eh_proj, &joined, &mut x);
 
         mtp.layer
             .forward(&mut x, self.eps, state.len, None, None, &mut state.cache);
         state.len += tokens.len();
 
-        let mut last = x.split_off((tokens.len() - 1) * d);
-        rms_norm(&mut last, &mtp.head_norm, self.eps);
+        let mut last = x.split_off((tokens.len() - 1) * width);
+        if hc == 1 {
+            rms_norm(&mut last, &mtp.head_norm, self.eps);
+        }
         last
+    }
+
+    /// Width of the hidden states [`Model::mtp_forward`] reads and returns.
+    pub(crate) fn mtp_width(&self) -> usize {
+        match &self.mtp {
+            Some(m) => m.streams * self.n_embd,
+            None => self.n_embd,
+        }
     }
 
     /// Output-head logits for only the first `vocab` tokens. Byte-pair
@@ -822,7 +890,21 @@ impl Model<'_> {
     /// cheap, approximate head for drafts, which never need to be exact.
     pub fn draft_logits(&self, hidden: &[f32], vocab: usize) -> Vec<f32> {
         let head = self.output.top_rows(vocab);
-        let hidden = self.head_input(hidden);
+        let width = self.mtp_width();
+        assert_eq!(hidden.len() % width, 0);
+        let hidden: Vec<f32> = if width == self.n_embd {
+            self.head_input(hidden).into_owned()
+        } else {
+            let head = self
+                .mtp
+                .as_ref()
+                .and_then(|m| m.head_hyper.as_ref())
+                .expect("a multi-stream prediction block has a head mixer");
+            let mut x = hidden.to_vec();
+            let mixed = head.mix(&x, self.eps);
+            x = mixed.stream;
+            x
+        };
         let mut logits = vec![0.0; hidden.len() / self.n_embd * head.rows];
         matmul(&head, &hidden, &mut logits);
         logits

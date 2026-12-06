@@ -24,6 +24,11 @@ pub(super) struct VulkanDeltaNet {
 
 impl VulkanDeltaNet {
     pub fn upload(gpu: &Gpu, d: &DeltaNet) -> Result<Self, LoadError> {
+        if d.output_gate != crate::blocks::OutputGate::Silu {
+            return Err(LoadError(
+                "the delta-rule output gate is SiLU only on the Vulkan backend".into(),
+            ));
+        }
         let shape = DeltaShape {
             n_k_heads: d.n_k_heads,
             n_v_heads: d.n_v_heads,

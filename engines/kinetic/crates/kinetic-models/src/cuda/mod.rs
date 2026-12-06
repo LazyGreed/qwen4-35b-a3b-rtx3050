@@ -786,6 +786,7 @@ impl<'m> CudaModel<'m> {
         Ok(Forward {
             logits: out.logits,
             hidden: out.hidden,
+            nextn: Vec::new(),
         })
     }
 

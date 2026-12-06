@@ -164,6 +164,7 @@ impl CudaModel<'_> {
             forward: Forward {
                 logits: out.logits,
                 hidden: out.hidden,
+                nextn: Vec::new(),
             },
         })
     }
@@ -299,6 +300,7 @@ impl CudaModel<'_> {
                 forward: Forward {
                     logits: if r.logits { mine.to_vec() } else { Vec::new() },
                     hidden: h.to_vec(),
+                    nextn: Vec::new(),
                 },
             });
         }

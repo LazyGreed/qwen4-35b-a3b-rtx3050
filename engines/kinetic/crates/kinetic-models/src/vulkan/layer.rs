@@ -82,6 +82,7 @@ impl VulkanLayer {
             Mixer::Mamba2(_) | Mixer::Parallel(_) => {
                 return Err(unsupported("Mamba-2 and parallel token mixers"))
             }
+            Mixer::Qsa(_) => return Err(unsupported("QSA attention")),
         };
         if l.output_scale.is_some() {
             return Err(unsupported("layer output scales"));

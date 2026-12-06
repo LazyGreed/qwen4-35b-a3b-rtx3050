@@ -317,6 +317,7 @@ impl CudaModel<'_> {
         state.marks.push(Mark {
             pos: state.pos,
             layers,
+            engram: crate::blocks::EngramState::default(),
         });
         Ok(())
     }

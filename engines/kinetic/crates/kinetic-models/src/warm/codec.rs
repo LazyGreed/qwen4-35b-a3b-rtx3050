@@ -5,6 +5,7 @@
 use std::io::{self, Read, Write};
 
 use super::hash::Hasher;
+use crate::blocks::EngramState;
 use crate::blocks::{Mixer, MixerState};
 use crate::model::Mark;
 use crate::{Model, State};
@@ -139,6 +140,9 @@ impl<R: Read> Reader<R> {
 }
 
 pub fn write_state<W: Write>(w: &mut Writer<W>, state: &State) -> io::Result<()> {
+    if !state.engram.is_empty() {
+        return Err(invalid("engram state is not saved yet"));
+    }
     w.u64(state.pos as u64)?;
     for layer in &state.layers {
         write_buffers(w, layer)?;
@@ -162,6 +166,9 @@ fn write_buffers<W: Write>(w: &mut Writer<W>, state: &MixerState) -> io::Result<
 
 /// Reads a state written by [`write_state`] for the same model.
 pub fn read_state<R: Read>(r: &mut Reader<R>, model: &Model) -> io::Result<State> {
+    if model.engram.is_some() {
+        return Err(invalid("engram state is not saved yet"));
+    }
     let mut state = model.new_state();
     state.pos = r.len(MAX_TOKENS)?;
     for (layer, ls) in model.layers.iter().zip(&mut state.layers) {
@@ -187,7 +194,11 @@ pub fn read_state<R: Read>(r: &mut Reader<R>, model: &Model) -> io::Result<State
                 None
             });
         }
-        state.marks.push(Mark { pos, layers });
+        state.marks.push(Mark {
+            pos,
+            layers,
+            engram: EngramState::default(),
+        });
     }
     Ok(state)
 }

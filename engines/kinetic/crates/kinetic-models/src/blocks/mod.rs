@@ -6,6 +6,7 @@ mod conv_window;
 mod delta_chunk;
 mod delta_net;
 mod depth;
+mod engram;
 mod folding;
 mod hyper;
 mod mamba2;
@@ -19,8 +20,9 @@ mod tree;
 #[cfg(test)]
 pub use attention::Keep;
 pub use attention::{Attention, Gate, KvCache, Rope, RopeLayout, SharedKv};
-pub use delta_net::{DeltaNet, DeltaNetState};
+pub use delta_net::{DeltaNet, DeltaNetState, OutputGate};
 pub use depth::{mix, Control};
+pub use engram::{Engram, EngramLayer, EngramState};
 pub use folding::Folding;
 pub use hyper::Hyper;
 pub use mamba2::{Mamba2, Mamba2State};

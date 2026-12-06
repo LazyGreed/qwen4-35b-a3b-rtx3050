@@ -46,6 +46,23 @@ impl<'a> Matrix<'a> {
         }
     }
 
+    /// `len` rows from `start`.
+    pub fn rows(&self, start: usize, len: usize) -> Matrix<'a> {
+        assert!(
+            start + len <= self.rows,
+            "rows {start}..{} of {}",
+            start + len,
+            self.rows
+        );
+        let n = self.row_bytes();
+        Matrix {
+            ty: self.ty,
+            data: &self.data[start * n..(start + len) * n],
+            rows: len,
+            cols: self.cols,
+        }
+    }
+
     pub fn row(&self, r: usize) -> &'a [u8] {
         let n = self.row_bytes();
         &self.data[r * n..(r + 1) * n]

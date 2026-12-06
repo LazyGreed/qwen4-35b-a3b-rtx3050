@@ -26,6 +26,11 @@ pub(super) struct CudaDeltaNet {
 
 impl CudaDeltaNet {
     pub fn upload(gpu: &Gpu, d: &DeltaNet) -> Result<CudaDeltaNet, LoadError> {
+        if d.output_gate != crate::blocks::OutputGate::Silu {
+            return Err(LoadError(
+                "the delta-rule output gate is SiLU only on the CUDA backend".into(),
+            ));
+        }
         let matrix = |m| gpu.matrix(m).map_err(cuda_error);
         let vector = |v: &[f32]| gpu.vector(v).map_err(cuda_error);
         Ok(CudaDeltaNet {

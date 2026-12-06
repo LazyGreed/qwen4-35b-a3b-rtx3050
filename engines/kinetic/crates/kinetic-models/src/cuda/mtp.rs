@@ -23,6 +23,12 @@ pub(super) struct CudaMtp {
 
 impl CudaMtp {
     pub fn upload(gpu: &Gpu, m: &Mtp, eps: f32) -> Result<CudaMtp, LoadError> {
+        if m.streams > 1 {
+            return Err(LoadError(
+                "the prediction block of a multi-stream model is not supported on this backend"
+                    .into(),
+            ));
+        }
         let vector = |v: &[f32]| gpu.vector(v).map_err(cuda_error);
         Ok(CudaMtp {
             eh_proj: gpu.matrix(&m.eh_proj).map_err(cuda_error)?,
