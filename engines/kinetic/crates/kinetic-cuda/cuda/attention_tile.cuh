@@ -36,16 +36,21 @@ struct TileShared {
 };
 static_assert(TILE_VK * 256 <= TILE_D * (TILE_Q + TILE_K), "values fit the slices");
 
-// Values at..at + 8 of an f16 or q8_0 cache as f32.
-__device__ __forceinline__ void tile_load8(float (&x)[8], const void* cache, const __half* scale, size_t at) {
+// Values at..at + 8 of an f16, q8_0 or q4_0 cache as f32.
+__device__ __forceinline__ void tile_load8(float (&x)[8], const void* cache, const __half* scale, unsigned ty, size_t at) {
     float2 f[4];
-    if (!scale) {
-        AttnRow<8, false> r;
+    if (ty == 0) {
+        AttnRow<8, 0> r;
+        r.load(cache, scale, at);
+#pragma unroll
+        for (unsigned e = 0; e < 4; ++e) f[e] = r.pair(e);
+    } else if (ty == 1) {
+        AttnRow<8, 1> r;
         r.load(cache, scale, at);
 #pragma unroll
         for (unsigned e = 0; e < 4; ++e) f[e] = r.pair(e);
     } else {
-        AttnRow<8, true> r;
+        AttnRow<8, 2> r;
         r.load(cache, scale, at);
 #pragma unroll
         for (unsigned e = 0; e < 4; ++e) f[e] = r.pair(e);
@@ -110,7 +115,7 @@ __device__ __forceinline__ void attn_tile_impl(const AttnArgs& a, unsigned n, Ti
             for (unsigned i = tid; i < TILE_K * TILE_D / 8; i += TILE_THREADS) {
                 const unsigned k = i % TILE_K, d = 8 * (i / TILE_K);
                 float x[8];
-                tile_load8(x, a.k_cache, a.k_scale, slot(k0 + k) + d0 + d);
+                tile_load8(x, a.k_cache, a.k_scale, a.k_type, slot(k0 + k) + d0 + d);
 #pragma unroll
                 for (unsigned e = 0; e < 8; ++e) ks[(d + e) * TILE_K + k] = x[e];
             }
@@ -172,7 +177,7 @@ __device__ __forceinline__ void attn_tile_impl(const AttnArgs& a, unsigned n, Ti
             for (unsigned i = tid; i < TILE_VK * VD / 8; i += TILE_THREADS) {
                 const unsigned k = i / (VD / 8), col = 8 * (i % (VD / 8));
                 float x[8];
-                tile_load8(x, a.v_cache, a.v_scale, slot(k0 + kk + k) + v0 + col);
+                tile_load8(x, a.v_cache, a.v_scale, a.v_type, slot(k0 + kk + k) + v0 + col);
                 *reinterpret_cast<float4*>(&vs[k * VD + col]) = make_float4(x[0], x[1], x[2], x[3]);
                 *reinterpret_cast<float4*>(&vs[k * VD + col + 4]) = make_float4(x[4], x[5], x[6], x[7]);
             }
@@ -302,7 +307,7 @@ __device__ __forceinline__ void attn_tile_half_impl(const AttnArgs& a, unsigned 
             for (unsigned i = tid; i < TILE_K * TH_D / 8; i += TILE_THREADS) {
                 const unsigned k = i % TILE_K, d = 8 * (i / TILE_K);
                 float x[8];
-                tile_load8(x, a.k_cache, a.k_scale, slot(k0 + k) + d0 + d);
+                tile_load8(x, a.k_cache, a.k_scale, a.k_type, slot(k0 + k) + d0 + d);
 #pragma unroll
                 for (unsigned e = 0; e < 4; ++e) ks[(d / 2 + e) * TILE_K + k] = __floats2half2_rn(x[2 * e], x[2 * e + 1]);
             }
@@ -383,7 +388,7 @@ __device__ __forceinline__ void attn_tile_half_impl(const AttnArgs& a, unsigned 
             for (unsigned i = tid; i < TH_VK * VD / 8; i += TILE_THREADS) {
                 const unsigned k = i / (VD / 8), col = 8 * (i % (VD / 8));
                 float x[8];
-                tile_load8(x, a.v_cache, a.v_scale, slot(k0 + kk + k) + v0 + col);
+                tile_load8(x, a.v_cache, a.v_scale, a.v_type, slot(k0 + kk + k) + v0 + col);
                 __half2 hx[4];
 #pragma unroll
                 for (unsigned e = 0; e < 4; ++e) hx[e] = __floats2half2_rn(x[2 * e], x[2 * e + 1]);

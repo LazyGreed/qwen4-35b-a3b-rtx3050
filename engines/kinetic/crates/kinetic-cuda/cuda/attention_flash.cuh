@@ -46,17 +46,24 @@ __host__ __device__ constexpr unsigned flash_shared(unsigned hd) {
 }
 
 // Copies values at..at + 8 of a cache into shared memory as f16: f16 rows
-// asynchronously, q8_0 rows widened on the way.
-__device__ __forceinline__ void flash_load8(__half* dst, const void* cache, const __half* scale, size_t at) {
-    if (!scale) {
+// asynchronously, q8_0 and q4_0 rows widened on the way.
+__device__ __forceinline__ void flash_load8(__half* dst, const void* cache, const __half* scale, unsigned ty, size_t at) {
+    if (ty == 0) {
         cp_async16(dst, static_cast<const __half*>(cache) + at);
         return;
     }
-    AttnRow<8, true> r;
-    r.load(cache, scale, at);
     __half2 h[4];
+    if (ty == 1) {
+        AttnRow<8, 1> r;
+        r.load(cache, scale, at);
 #pragma unroll
-    for (unsigned e = 0; e < 4; ++e) h[e] = __float22half2_rn(r.pair(e));
+        for (unsigned e = 0; e < 4; ++e) h[e] = __float22half2_rn(r.pair(e));
+    } else {
+        AttnRow<8, 2> r;
+        r.load(cache, scale, at);
+#pragma unroll
+        for (unsigned e = 0; e < 4; ++e) h[e] = __float22half2_rn(r.pair(e));
+    }
     *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(h);
 }
 
@@ -88,11 +95,11 @@ __device__ __forceinline__ void attn_flash_impl(const AttnArgs& a, unsigned n) {
         };
         for (unsigned i = threadIdx.x; i < KV * HD / 8; i += FLASH_THREADS) {
             const unsigned row = i / (HD / 8), col = 8 * (i % (HD / 8));
-            flash_load8(&keys[buf][row][col], a.k_cache, a.k_scale, slot(row) + col);
+            flash_load8(&keys[buf][row][col], a.k_cache, a.k_scale, a.k_type, slot(row) + col);
         }
         for (unsigned i = threadIdx.x; i < KV * VD / 8; i += FLASH_THREADS) {
             const unsigned row = i / (VD / 8), col = 8 * (i % (VD / 8));
-            flash_load8(&values[buf][row][col], a.v_cache, a.v_scale, slot(row) + v0 + col);
+            flash_load8(&values[buf][row][col], a.v_cache, a.v_scale, a.v_type, slot(row) + v0 + col);
         }
         cp_async_commit();
     };

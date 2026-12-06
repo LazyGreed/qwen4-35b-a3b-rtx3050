@@ -21,7 +21,7 @@ q8_0 or q4_0; the GPU backends keep f16 or q8_0.
 | MoE feed-forward (256 experts, 8 used) | `blocks::moe`, `arch::moe` | reuse |
 | MTP prediction block | `model::Mtp`, as in `qwen35.rs` | done on the CPU (GPU backends reject it) |
 | Gated DeltaNet output gate (sigmoid) | `blocks::DeltaNetConfig::output_gate` | done |
-| Quantized KV storage | CPU `KvCache` (`f16`, `q8_0`, `q4_0`); CUDA attention (`f16`, `q8_0`) | CPU done, GPU 4-bit todo |
+| Quantized KV storage | CPU `KvCache` (`f16`, `q8_0`, `q4_0`); CUDA attention (`f16`, `q8_0`, `q4_0`) | done |
 
 ## Slice 1
 
@@ -108,8 +108,7 @@ The capital of France is **Paris**.
 
 ## Next slices
 
-1. **4-bit KV on the GPU backends** (`kinetic-cuda/src/attention.rs` has f16
-   and q8_0), and the O_DIRECT engram reader.
+1. **`O_DIRECT` engram reader** so 10.73 GiB of shard-2 engram rows bypass the Linux page cache and never evict MoE weights.
 2. **MTP on the GPU backends**, which currently reject multi-stream
    prediction blocks.
 
@@ -118,7 +117,7 @@ The capital of France is **Paris**.
 - The QSA layers keep full K/V (20 KiB/token at f16): the 4-token pool applies
   to the indexer keys only. A 256K context is 2.66 GiB in q8_0, so KV
   quantization is not optional on 6 GB of VRAM. `--cache-type-k` and
-  `--cache-type-v` select the CPU cache type as well as the CUDA one; q4_0 is
-  CPU only.
+  `--cache-type-v` select `f16`, `q8_0`, or `q4_0` (1.41 GiB at 256K) on both
+  CPU and CUDA.
 - Hyper-connections replace the layer norms, so a Qwen4 port that ignores them
   loads but computes the wrong model.

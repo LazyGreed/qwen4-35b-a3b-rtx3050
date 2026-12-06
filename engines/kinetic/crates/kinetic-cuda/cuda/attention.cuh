@@ -67,6 +67,9 @@ struct AttnArgs {
     const unsigned* grid;
     // RMS-normalizes each value head, without weights.
     unsigned v_norm;
+    // Storage type per cache: 0 = f16, 1 = q8_0, 2 = q4_0.
+    unsigned k_type;
+    unsigned v_type;
 };
 
 __device__ __forceinline__ unsigned attn_slot(const AttnArgs& a, unsigned pos) {
@@ -84,24 +87,36 @@ __device__ __forceinline__ unsigned attn_start(const AttnArgs& a, unsigned pos) 
 }
 
 // Stores element `at` of a cache. A q8_0 cache keeps a block of 32 values,
-// one warp's, as int8 multiples of an f16 scale: the largest magnitude over
-// 127.
-__device__ __forceinline__ void attn_store(void* cache, __half* scale, size_t at, float x) {
-    if (!scale) {
+// one warp's, as int8 multiples of an f16 scale (amax / 127). A q4_0 cache
+// keeps 32 symmetric 4-bit values in [-7, 7] biased by +8 (two nibbles per
+// byte) times an f16 scale (amax / 7).
+__device__ __forceinline__ void attn_store(void* cache, __half* scale, unsigned ty, size_t at, float x) {
+    if (ty == 0) {
         static_cast<__half*>(cache)[at] = __float2half(x);
         return;
     }
     float amax = fabsf(x);
 #pragma unroll
     for (unsigned o = WARP / 2; o > 0; o /= 2) amax = fmaxf(amax, __shfl_xor_sync(FULL_MASK, amax, o));
-    const float d = amax / 127.0f;
-    static_cast<int8_t*>(cache)[at] = static_cast<int8_t>(d != 0.0f ? __float2int_rn(x / d) : 0);
-    if (at % 32 == 0) scale[at / 32] = __float2half(d);
+    if (ty == 1) {
+        const float d = amax / 127.0f;
+        static_cast<int8_t*>(cache)[at] = static_cast<int8_t>(d != 0.0f ? __float2int_rn(x / d) : 0);
+        if (at % 32 == 0) scale[at / 32] = __float2half(d);
+    } else {
+        const float d = amax / 7.0f;
+        const int q = d != 0.0f ? max(-7, min(7, __float2int_rn(x / d))) : 0;
+        const unsigned nib = static_cast<unsigned>(q + 8);
+        const unsigned hi = __shfl_xor_sync(FULL_MASK, nib, 1);
+        if ((at & 1) == 0) {
+            static_cast<uint8_t*>(cache)[at / 2] = static_cast<uint8_t>(nib | (hi << 4));
+        }
+        if (at % 32 == 0) scale[at / 32] = __float2half(d);
+    }
 }
 
-// E consecutive values of a cache row as one lane loads them: f16, or q8_0
-// quants with the scale of their block.
-template <unsigned E, bool Q8>
+// E consecutive values of a cache row as one lane loads them: f16 (0), q8_0 (1),
+// or q4_0 (2) quants with the scale of their block.
+template <unsigned E, unsigned T>
 struct AttnRow {
     __half2 h[E / 2];
 
@@ -115,7 +130,7 @@ struct AttnRow {
 };
 
 template <unsigned E>
-struct AttnRow<E, true> {
+struct AttnRow<E, 1> {
     unsigned w[(E + 3) / 4];
     float d;
 
@@ -136,6 +151,35 @@ struct AttnRow<E, true> {
     __device__ __forceinline__ float2 pair(unsigned e) const {
         const unsigned word = w[e / 2] >> (16 * (e % 2));
         return make_float2(d * static_cast<int8_t>(word), d * static_cast<int8_t>(word >> 8));
+    }
+};
+
+template <unsigned E>
+struct AttnRow<E, 2> {
+    unsigned w[(E / 2 + 3) / 4];
+    float d;
+
+    __device__ __forceinline__ void load(const void* cache, const __half* scale, size_t at) {
+        const uint8_t* p = static_cast<const uint8_t*>(cache) + at / 2;
+        if constexpr (E == 2) {
+            w[0] = *p;
+        } else if constexpr (E == 4) {
+            w[0] = *reinterpret_cast<const unsigned short*>(p);
+        } else if constexpr (E == 8) {
+            w[0] = *reinterpret_cast<const unsigned*>(p);
+        } else {
+            const uint2 x = *reinterpret_cast<const uint2*>(p);
+            w[0] = x.x;
+            w[1] = x.y;
+        }
+        d = __half2float(scale[at / 32]);
+    }
+
+    __device__ __forceinline__ float2 pair(unsigned e) const {
+        const unsigned byte = (w[e / 4] >> (8 * (e % 4))) & 0xffu;
+        const int lo = static_cast<int>(byte & 0x0fu) - 8;
+        const int hi = static_cast<int>(byte >> 4) - 8;
+        return make_float2(d * static_cast<float>(lo), d * static_cast<float>(hi));
     }
 };
 
@@ -202,11 +246,11 @@ extern "C" __global__ void attn_prepare(AttnArgs a) {
         return;
     }
     const size_t at = static_cast<size_t>(attn_slot(a, pos)) * kv_dim + kvh * hd + i;
-    attn_store(a.k_cache, a.k_scale, at, v);
+    attn_store(a.k_cache, a.k_scale, a.k_type, at, v);
     float value = a.v[t * kv_dim + kvh * hd + i];
     if (a.v_bias) value += a.v_bias[kvh * hd + i];
     if (a.v_norm) value = attn_head_norm(a, value, 1.0f);
-    attn_store(a.v_cache, a.v_scale, at, value);
+    attn_store(a.v_cache, a.v_scale, a.v_type, at, value);
 }
 
 // Chunk `c` of token `t` for query heads h0..h0 + G, all on one warp. Stream
@@ -214,7 +258,7 @@ extern "C" __global__ void attn_prepare(AttnArgs a) {
 // own running max, weight sum and weighted values; the streams are merged in
 // order at the end. One step loads a position of every stream, so a warp has
 // ATTN_STREAMS rows in flight and its score reductions overlap.
-template <unsigned E, unsigned G, bool QK, bool QV>
+template <unsigned E, unsigned G, unsigned TK, unsigned TV>
 __device__ __forceinline__ void attn_chunk_one(const AttnArgs& a, unsigned t, unsigned h0, unsigned c) {
     constexpr unsigned HD = E * WARP, S = ATTN_STREAMS;
     const unsigned kvh = h0 / (a.n_head / a.n_head_kv);
@@ -241,8 +285,8 @@ __device__ __forceinline__ void attn_chunk_one(const AttnArgs& a, unsigned t, un
     }
     const size_t col = static_cast<size_t>(kvh) * HD + lane * E;
     for (unsigned p0 = lo; p0 < hi; p0 += S) {
-        AttnRow<E, QK> kh[S];
-        AttnRow<E, QV> vh[S];
+        AttnRow<E, TK> kh[S];
+        AttnRow<E, TV> vh[S];
 #pragma unroll
         for (unsigned w = 0; w < S; ++w) {
             const unsigned p = p0 + w < hi ? p0 + w : lo;
@@ -318,7 +362,7 @@ __device__ __forceinline__ void attn_chunk_one(const AttnArgs& a, unsigned t, un
 // of them, and each of its warps the chunks warp + ATTN_WARPS * y,
 // warp + ATTN_WARPS * (y + gridDim.y), ...; every head's arithmetic is the
 // same whatever G and the grid.
-template <unsigned E, unsigned G, bool QK, bool QV>
+template <unsigned E, unsigned G, unsigned TK, unsigned TV>
 __device__ __forceinline__ void attn_chunk_impl(const AttnArgs& a) {
     const unsigned blocks = a.n_head / G;
     const unsigned t = blockIdx.x / blocks, h0 = blockIdx.x % blocks * G;
@@ -327,27 +371,33 @@ __device__ __forceinline__ void attn_chunk_impl(const AttnArgs& a) {
     const unsigned first = attn_start(a, pos) / ATTN_CHUNK, last = pos / ATTN_CHUNK;
     for (unsigned c = blockIdx.y * ATTN_WARPS + threadIdx.x / WARP; first + c <= last;
          c += gridDim.y * ATTN_WARPS)
-        attn_chunk_one<E, G, QK, QV>(a, t, h0, c);
+        attn_chunk_one<E, G, TK, TV>(a, t, h0, c);
 }
 
-template <unsigned G, bool QK, bool QV>
+template <unsigned G, unsigned TK, unsigned TV>
 __device__ __forceinline__ void attn_chunk_dispatch(const AttnArgs& a) {
     switch (a.head_dim) {
-        case 64: attn_chunk_impl<2, G, QK, QV>(a); break;
-        case 128: attn_chunk_impl<4, G, QK, QV>(a); break;
-        case 256: attn_chunk_impl<8, G, QK, QV>(a); break;
-        default: attn_chunk_impl<16, G, QK, QV>(a); break;
+        case 64: attn_chunk_impl<2, G, TK, TV>(a); break;
+        case 128: attn_chunk_impl<4, G, TK, TV>(a); break;
+        case 256: attn_chunk_impl<8, G, TK, TV>(a); break;
+        default: attn_chunk_impl<16, G, TK, TV>(a); break;
     }
+}
+
+template <unsigned G, unsigned TK>
+__device__ __forceinline__ void attn_chunk_dispatch_v(const AttnArgs& a) {
+    if (a.v_type == 0) attn_chunk_dispatch<G, TK, 0>(a);
+    else if (a.v_type == 1) attn_chunk_dispatch<G, TK, 1>(a);
+    else attn_chunk_dispatch<G, TK, 2>(a);
 }
 
 // grid (tokens * n_head / G, up to max_chunks / ATTN_WARPS), block
 // 32 * ATTN_WARPS; G divides the query heads per KV head.
-#define ATTN_CHUNK_KERNEL(G)                                                         \
-    extern "C" __global__ void attn_chunk_##G(AttnArgs a) {                          \
-        if (a.k_scale && a.v_scale) attn_chunk_dispatch<G, true, true>(a);           \
-        else if (a.k_scale) attn_chunk_dispatch<G, true, false>(a);                  \
-        else if (a.v_scale) attn_chunk_dispatch<G, false, true>(a);                  \
-        else attn_chunk_dispatch<G, false, false>(a);                                \
+#define ATTN_CHUNK_KERNEL(G)                                            \
+    extern "C" __global__ void attn_chunk_##G(AttnArgs a) {             \
+        if (a.k_type == 0) attn_chunk_dispatch_v<G, 0>(a);              \
+        else if (a.k_type == 1) attn_chunk_dispatch_v<G, 1>(a);         \
+        else attn_chunk_dispatch_v<G, 2>(a);                            \
     }
 
 ATTN_CHUNK_KERNEL(1)

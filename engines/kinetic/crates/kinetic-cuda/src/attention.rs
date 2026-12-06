@@ -186,15 +186,23 @@ pub enum KvType {
     /// q8_0: blocks of 32 int8 values times an f16 scale, 34 bytes where f16
     /// takes 64. Attention then reads rounded values, so outputs change.
     Q8_0,
+    /// q4_0: blocks of 32 symmetric 4-bit values in [-7, 7] (packed two
+    /// nibbles per byte, biased by +8) times an f16 scale, 18 bytes where f16
+    /// takes 64.
+    Q4_0,
 }
 
-/// Values per q8_0 block; head sizes are multiples of it.
+/// Values per quantized KV block; head sizes are multiples of it.
 const Q8_BLOCK: usize = 32;
 
 enum Store {
     F16(DeviceBuffer<u16>),
     Q8_0 {
         quants: DeviceBuffer<i8>,
+        scales: DeviceBuffer<u16>,
+    },
+    Q4_0 {
+        quants: DeviceBuffer<u8>,
         scales: DeviceBuffer<u16>,
     },
 }
@@ -207,7 +215,19 @@ impl Store {
                 quants: DeviceBuffer::new(ctx, len)?,
                 scales: DeviceBuffer::new(ctx, len / Q8_BLOCK)?,
             },
+            KvType::Q4_0 => Store::Q4_0 {
+                quants: DeviceBuffer::new(ctx, len / 2)?,
+                scales: DeviceBuffer::new(ctx, len / Q8_BLOCK)?,
+            },
         })
+    }
+
+    fn kind(&self) -> u32 {
+        match self {
+            Store::F16(_) => 0,
+            Store::Q8_0 { .. } => 1,
+            Store::Q4_0 { .. } => 2,
+        }
     }
 
     /// The values and the scales, 0 for f16.
@@ -215,6 +235,7 @@ impl Store {
         match self {
             Store::F16(v) => (v.device_ptr(), 0),
             Store::Q8_0 { quants, scales } => (quants.device_ptr(), scales.device_ptr()),
+            Store::Q4_0 { quants, scales } => (quants.device_ptr(), scales.device_ptr()),
         }
     }
 
@@ -222,6 +243,7 @@ impl Store {
         match self {
             Store::F16(v) => 2 * v.len(),
             Store::Q8_0 { quants, scales } => quants.len() + 2 * scales.len(),
+            Store::Q4_0 { quants, scales } => quants.len() + 2 * scales.len(),
         }
     }
 
@@ -244,6 +266,25 @@ impl Store {
                     let d = f16::from_bits(d).to_f32();
                     for (o, &q) in out.iter_mut().zip(q) {
                         *o = d * f32::from(q);
+                    }
+                }
+            }
+            Store::Q4_0 { quants, scales } => {
+                let mut q = vec![0u8; out.len() / 2];
+                let mut d = vec![0u16; out.len() / Q8_BLOCK];
+                quants.copy_range_to(start / 2, &mut q)?;
+                scales.copy_range_to(start / Q8_BLOCK, &mut d)?;
+                for ((out, q), d) in out
+                    .chunks_mut(Q8_BLOCK)
+                    .zip(q.chunks(Q8_BLOCK / 2))
+                    .zip(d)
+                {
+                    let d = f16::from_bits(d).to_f32();
+                    for (pair, &byte) in out.chunks_mut(2).zip(q) {
+                        let lo = i32::from(byte & 0x0f) - 8;
+                        let hi = i32::from(byte >> 4) - 8;
+                        pair[0] = d * lo as f32;
+                        pair[1] = d * hi as f32;
                     }
                 }
             }
@@ -274,6 +315,31 @@ impl Store {
                     *d = f16::from_f32(scale).to_bits();
                 }
                 quants.copy_range_from(start, &q)?;
+                scales.copy_range_from(start / Q8_BLOCK, &d)
+            }
+            Store::Q4_0 { quants, scales } => {
+                let mut q = vec![0u8; x.len() / 2];
+                let mut d = vec![0u16; x.len() / Q8_BLOCK];
+                for ((x, q), d) in x
+                    .chunks(Q8_BLOCK)
+                    .zip(q.chunks_mut(Q8_BLOCK / 2))
+                    .zip(&mut d)
+                {
+                    let scale = x.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 7.0;
+                    for (byte, pair) in q.iter_mut().zip(x.chunks(2)) {
+                        let quant = |v: f32| -> u8 {
+                            if scale == 0.0 {
+                                8
+                            } else {
+                                let i = (v / scale).round_ties_even().clamp(-7.0, 7.0) as i32;
+                                (i + 8) as u8
+                            }
+                        };
+                        *byte = quant(pair[0]) | (quant(pair[1]) << 4);
+                    }
+                    *d = f16::from_f32(scale).to_bits();
+                }
+                quants.copy_range_from(start / 2, &q)?;
                 scales.copy_range_from(start / Q8_BLOCK, &d)
             }
         }
@@ -397,6 +463,8 @@ struct AttnArgs {
     v_scale: u64,
     grid: u64,
     v_norm: u32,
+    k_type: u32,
+    v_type: u32,
 }
 
 fn ptr(buf: Option<&DeviceBuffer<f32>>) -> u64 {
@@ -573,6 +641,8 @@ impl Kernels {
             v_scale,
             grid: batch.grid_ptr(),
             v_norm: s.v_norm.into(),
+            k_type: cache.k.kind(),
+            v_type: cache.v.kind(),
         };
         let (n, heads) = (n as u32, s.n_head as u32);
         let grid = |grid: [u32; 3], threads: u32| LaunchConfig {

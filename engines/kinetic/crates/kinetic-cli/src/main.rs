@@ -374,7 +374,7 @@ struct RuntimeArgs {
     #[arg(long, value_name = "N", default_value_t = 256, value_parser = cache_spacing)]
     cache_spacing: usize,
     /// How the KV cache stores keys; q8_0 and q4_0 take less memory than
-    /// f16 but round them, so outputs change (q4_0 is CPU only)
+    /// f16 but round them, so outputs change
     #[arg(long, value_enum, value_name = "TYPE", default_value_t = CacheType::F16)]
     cache_type_k: CacheType,
     /// How the KV cache stores values, as --cache-type-k
@@ -469,11 +469,11 @@ impl From<CacheType> for kinetic_models::KvType {
 
 #[cfg(feature = "cuda")]
 impl CacheType {
-    fn cuda(self) -> Option<kinetic_cuda::KvType> {
+    fn cuda(self) -> kinetic_cuda::KvType {
         match self {
-            CacheType::F16 => Some(kinetic_cuda::KvType::F16),
-            CacheType::Q8_0 => Some(kinetic_cuda::KvType::Q8_0),
-            CacheType::Q4_0 => None,
+            CacheType::F16 => kinetic_cuda::KvType::F16,
+            CacheType::Q8_0 => kinetic_cuda::KvType::Q8_0,
+            CacheType::Q4_0 => kinetic_cuda::KvType::Q4_0,
         }
     }
 }
@@ -1136,12 +1136,7 @@ fn cuda_backend<'a>(
     context: usize,
     parallel: Option<usize>,
 ) -> Option<std::result::Result<Placed<'a>, kinetic_models::LoadError>> {
-    let (Some(cache_k), Some(cache_v)) = (runtime.cache_type_k.cuda(), runtime.cache_type_v.cuda())
-    else {
-        return Some(Err(kinetic_models::LoadError(
-            "q4_0 KV caches run on the CPU only".into(),
-        )));
-    };
+    let (cache_k, cache_v) = (runtime.cache_type_k.cuda(), runtime.cache_type_v.cuda());
     let placement = kinetic_models::cuda::Placement {
         gpu_layers: runtime.gpu_layers,
         device_reserve: runtime.gpu_reserve.map(|m| m << 20),
