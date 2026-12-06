@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Launch Qwen4-35B-A3B as an OpenAI-compatible API server on this laptop.
+# Launch Qwen4-35B-A3B as an OpenAI-compatible API server on this laptop
+# (RTX 3050 Laptop 6 GB SM 8.6, i5-12450HX, 20 GB RAM).
 #
-# Usage: launch.sh [fast|balanced|quality] [extra llama-server args...]
+# Usage: launch.sh [fast|balanced|quality|256k] [extra llama-server args...]
 #
-# fast     : 7 expert layers in VRAM, 16K context, MTP speculative decoding
-# balanced : 5 expert layers in VRAM, 32K context, MTP speculative decoding
-# quality  : 3 expert layers in VRAM, 64K context, MTP speculative decoding
+# fast     : 6 expert layers in VRAM, 16K context, q8_0 KV, MTP speculative decoding
+# balanced : 4 expert layers in VRAM, 32K context, q8_0 KV, MTP speculative decoding
+# quality  : 2 expert layers in VRAM, 64K context, q8_0 KV, MTP speculative decoding
+# 256k     : 2 expert layers in VRAM, 256K context (262144), q4_0 KV (~5.58 GiB VRAM)
 #
 # Every flag below was checked against the vendored llama.cpp engine
 # (engines/llama.cpp, see build.sh). See README.md for the measurements behind the choices.
@@ -25,7 +27,6 @@ common=(
     --flash-attn on
     -t 8 -tb 8            # 4 P-cores + 4 E-cores, 8 threads beats 12
     -np 1                 # one slot: the model needs all the RAM it can get
-    -ctk q8_0 -ctv q8_0    # quantized KV, requires flash attention
     -ub 128               # small ubatch: fewer distinct experts per step
     --jinja
     --alias qwen4
@@ -33,11 +34,13 @@ common=(
 
 case "$PROFILE" in
   fast)
-    common+=( -ngl 99 -ncmoe 34 -c 16384 --spec-type draft-mtp --spec-draft-n-max 2 ) ;;
+    common+=( -ngl 99 -ncmoe 34 -c 16384 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2 ) ;;
   balanced)
-    common+=( -ngl 99 -ncmoe 36 -c 32768 --spec-type draft-mtp --spec-draft-n-max 2 ) ;;
+    common+=( -ngl 99 -ncmoe 36 -c 32768 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2 ) ;;
   quality)
-    common+=( -ngl 99 -ncmoe 38 -c 65536 --spec-type draft-mtp --spec-draft-n-max 2 ) ;;
+    common+=( -ngl 99 -ncmoe 38 -c 65536 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2 ) ;;
+  256k)
+    common+=( -ngl 99 -ncmoe 38 -c 262144 -ctk q4_0 -ctv q4_0 --no-warmup ) ;;
   *)
     echo "unknown profile: $PROFILE" >&2
     exit 1 ;;
