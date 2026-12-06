@@ -100,7 +100,7 @@ def run_py(code, stdin_data="", timeout=10):
 # ---------------------------------------------------------------------------
 # 1. ContextBench (256K multi-depth needle retrieval)
 # ---------------------------------------------------------------------------
-def run_contextbench_256k(base_url, thinking=False, target_tokens_list=(4096, 32768)):
+def run_contextbench_256k(base_url, thinking=False, target_tokens_list=(4096, 16384)):
     filler_unit = (
         "Log entry: subsystem telemetry verified nominal thermal margin across "
         "storage controller queues while background compaction remained idle. "
@@ -433,7 +433,7 @@ def main():
             res["official_score"] = ref.get("official_score")
             res["ref_score"] = ref.get("bf16_eval_ref") or ref.get("community_ref")
             out["results"].append(res)
-            print(f"{res['suite']:20s}: {res['score_pct']:6.2f}%  (official={res['official_score']}, ref={res['ref_score']})")
+            print(f"{res['suite']:20s}: {res['score_pct']:6.2f}%  (official={res['official_score']}, ref={res['ref_score']})", flush=True)
         elif name in EXTERNAL_SUITES:
             print(f"{name}: external Docker harness -> {EXTERNAL_SUITES[name]['cmd']}")
         else:

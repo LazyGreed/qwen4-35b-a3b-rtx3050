@@ -42,7 +42,7 @@ case "$PROFILE" in
   256k)
     common+=( -ngl 99 -ncmoe 38 -c 262144 -ctk q4_0 -ctv q4_0 --no-warmup ) ;;
   256k-mtp)
-    common+=( -ngl 99 -ncmoe 41 -c 262144 -ctk q4_0 -ctv q4_0 --spec-type draft-mtp --spec-draft-n-max 2 -ctkd q4_0 -ctvd q4_0 --no-warmup ) ;;
+    common+=( -ngl 99 -ncmoe 41 -c 262144 -ctk q4_0 -ctv q4_0 --spec-type draft-mtp --spec-draft-n-max 2 -ctkd q4_0 -ctvd q4_0 --moe-cache-mib 320 --moe-prefetch-depth 2 --no-warmup ) ;;
   *)
     echo "unknown profile: $PROFILE" >&2
     exit 1 ;;
