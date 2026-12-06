@@ -19,7 +19,6 @@ import time
 import urllib.request
 import zlib
 
-from datasets import load_dataset
 
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -116,14 +115,15 @@ def grade_stdin_tests(code, tests, timeout=5):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default="http://127.0.0.1:8080")
-    ap.add_argument("--version", default="release_v6")
+    ap.add_argument("--jsonl", default="/nixcord/data/qwen4/datasets/lcb_v6/test6.jsonl")
     ap.add_argument("--effort", default="high", choices=["low", "high", "xhigh"])
     ap.add_argument("--limit", type=int, default=0, help="0 = full dataset")
     ap.add_argument("--out", default="benchmarks/lcb_v6_gsq_256k_dflash2.jsonl")
     args = ap.parse_args()
 
-    print(f"Loading livecodebench/code_generation_lite ({args.version})...", flush=True)
-    ds = load_dataset("livecodebench/code_generation_lite", version_tag=args.version, split="test", trust_remote_code=True)
+    print(f"Loading {args.jsonl}...", flush=True)
+    with open(args.jsonl) as f:
+        ds = [json.loads(line) for line in f if line.strip()]
     total = len(ds) if args.limit <= 0 else min(args.limit, len(ds))
     print(f"Loaded {len(ds)} problems (evaluating {total})", flush=True)
 
