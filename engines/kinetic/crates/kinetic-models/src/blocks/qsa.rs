@@ -5,7 +5,8 @@
 use kinetic_cpu::{matmul, rms_norm};
 use kinetic_quant::Matrix;
 
-use super::attention::{Attention, Keep, KvCache, Rope};
+use super::attention::{Attention, Keep, KvCache, KvType, Rope};
+use super::snapshot::BufferMut;
 use super::tree::Tree;
 
 /// Indices of the `keep` best-scoring blocks, ascending. Ties go to the
@@ -193,14 +194,24 @@ impl QsaState {
         self.indexer.checkpoint();
     }
 
-    pub fn buffers(&self) -> Vec<&[f32]> {
+    pub fn buffers(&self) -> Vec<std::borrow::Cow<'_, [f32]>> {
         let IndexerCache { keys, pooled, .. } = &self.indexer;
-        vec![&self.attention.k, &self.attention.v, keys, pooled]
+        vec![
+            self.attention.k.values(),
+            self.attention.v.values(),
+            std::borrow::Cow::Borrowed(keys),
+            std::borrow::Cow::Borrowed(pooled),
+        ]
     }
 
-    pub fn buffers_mut(&mut self) -> Vec<&mut Vec<f32>> {
+    pub fn buffers_mut(&mut self) -> Vec<BufferMut<'_>> {
         let IndexerCache { keys, pooled, .. } = &mut self.indexer;
-        vec![&mut self.attention.k, &mut self.attention.v, keys, pooled]
+        vec![
+            BufferMut::Store(&mut self.attention.k),
+            BufferMut::Store(&mut self.attention.v),
+            BufferMut::F32(keys),
+            BufferMut::F32(pooled),
+        ]
     }
 }
 
@@ -219,13 +230,16 @@ impl Qsa<'_> {
         vec![kv, kv, hd * pos, hd * (pos / self.indexer.pool)]
     }
 
-    pub fn state_bytes(&self, len: usize) -> usize {
-        let kv = 2
-            * self.attention.n_head_kv
+    /// Bytes of the state of a sequence `len` tokens long with the
+    /// attention cache stored as `k` and `v`.
+    pub fn state_bytes_with(&self, len: usize, k: KvType, v: KvType) -> usize {
+        let values = self.attention.n_head_kv
             * self.attention.head_dim
             * self.attention.window.map_or(len, |w| w.min(len));
-        (kv + self.indexer.head_dim * len + self.indexer.head_dim * len / self.indexer.pool)
-            * size_of::<f32>()
+        k.bytes(values)
+            + v.bytes(values)
+            + (self.indexer.head_dim * len + self.indexer.head_dim * len / self.indexer.pool)
+                * size_of::<f32>()
     }
 
     pub fn forward(

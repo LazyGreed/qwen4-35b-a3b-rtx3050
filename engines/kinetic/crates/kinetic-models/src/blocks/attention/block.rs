@@ -37,13 +37,17 @@ impl Attention<'_> {
                 for (t, out) in out.chunks_exact_mut(hd).enumerate() {
                     let qt = &q[t * q_dim + head * hd..][..hd];
                     scores.clear();
-                    scores.extend(
-                        (0..stored).map(|j| dot(&cache.k[j * kv_dim + kv..][..hd], qt) * scale),
-                    );
+                    for j in 0..stored {
+                        let row = cache.k.row(j, kv_dim);
+                        scores.push(dot(&row[kv..][..hd], qt) * scale);
+                    }
                     scores.extend((0..n).map(|j| dot(&k[j * kv_dim + kv..][..hd], qt) * scale));
                     softmax(scores);
-                    if stored > 0 {
-                        axpy_rows(out, &scores[..stored], &cache.v[kv..], kv_dim);
+                    for (j, &w) in scores[..stored].iter().enumerate() {
+                        let row = cache.v.row(j, kv_dim);
+                        for (o, &v) in out.iter_mut().zip(&row[kv..][..hd]) {
+                            *o += w * v;
+                        }
                     }
                     axpy_rows(out, &scores[stored..], &v[kv..], kv_dim);
                 }

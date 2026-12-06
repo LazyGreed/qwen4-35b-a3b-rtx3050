@@ -220,13 +220,14 @@ context may fit with `-c 8192`. Models with recurrent layers (Qwen3.5,
 LFM2, LFM3, Granite 4.0 H, Falcon-H1) need much less cache per token than
 pure transformers.
 
-**A quantized cache holds about twice the context.** On CUDA,
-`--cache-type-k q8_0` and `--cache-type-v q8_0` (llama.cpp's `-ctk` and
-`-ctv`) store keys and values in blocks of 32 int8 values with one f16
-scale, 34 bytes where f16 takes 64. Every token stays in the cache, but its
-keys and values are rounded, so answers differ from the f16 cache's: close
-in quality, not identical, and never what the exactness checks compare
-against. It is off by default. The CPU and Vulkan paths ignore it.
+**A quantized cache holds more context.** `--cache-type-k q8_0` and
+`--cache-type-v q8_0` (llama.cpp's `-ctk` and `-ctv`) store keys and values
+in blocks of 32 int8 values with one f16 scale, 34 bytes where f16 takes
+64 on CUDA. The CPU cache also takes `q4_0`, blocks of 32 4-bit values,
+18 bytes per 32 values; CUDA does not. Every token stays in the cache, but
+its keys and values are rounded, so answers differ from the f16 cache's:
+close in quality, not identical, and never what the exactness checks
+compare against. It is off by default. The Vulkan path ignores it.
 
 **Warm Start keeps prompt states** in up to 1 GiB of RAM and 2 GiB on disk,
 under `--cache-dir` (by default `kinetic/warm` in `%LOCALAPPDATA%` on

@@ -25,7 +25,7 @@ mod file;
 use std::mem::ManuallyDrop;
 use std::path::Path;
 
-use kinetic_models::{Embedder, Pooling};
+use kinetic_models::{Embedder, KvType, Pooling};
 use kinetic_server::{Backend, CpuBackend, Engine, Prompt};
 use kinetic_tokenizer::Tokenizer;
 use serde_json::{json, Map, Value};
@@ -49,6 +49,10 @@ pub struct Options {
     pub context: Option<usize>,
     /// Whether a text model may run on the GPU when it fits there.
     pub gpu: bool,
+    /// How attention caches store keys, f16 by default.
+    pub cache_k: KvType,
+    /// How attention caches store values, f16 by default.
+    pub cache_v: KvType,
 }
 
 impl Default for Options {
@@ -56,6 +60,8 @@ impl Default for Options {
         Options {
             context: None,
             gpu: true,
+            cache_k: KvType::F16,
+            cache_v: KvType::F16,
         }
     }
 }
@@ -422,7 +428,9 @@ fn load(file: &'static ModelFile, name: &str, options: &Options) -> Result<Kind,
             tokenizer: Tokenizer::from_gguf(header)?,
         })));
     }
-    let model: &'static kinetic_models::Model = Box::leak(Box::new(kinetic_models::load(source)?));
+    let mut loaded = Box::new(kinetic_models::load(source)?);
+    loaded.set_kv_cache(options.cache_k, options.cache_v)?;
+    let model: &'static kinetic_models::Model = Box::leak(loaded);
     let trained = header
         .arch_key("context_length")
         .and_then(|v| v.as_u64())

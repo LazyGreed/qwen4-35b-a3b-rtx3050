@@ -63,14 +63,13 @@ const COOPMAT: &str = "coopmat";
 fn settings(kind: Device, runtime: &RuntimeArgs, context: usize) -> Map<String, Value> {
     let mut s = Map::new();
     s.insert("ctx-size".into(), context.into());
-    if kind == Device::Cuda {
-        for (flag, t) in [
-            ("cache-type-k", runtime.cache_type_k),
-            ("cache-type-v", runtime.cache_type_v),
-        ] {
-            if t != CacheType::F16 {
-                s.insert(flag.into(), flag_value(t));
-            }
+    let _ = kind;
+    for (flag, t) in [
+        ("cache-type-k", runtime.cache_type_k),
+        ("cache-type-v", runtime.cache_type_v),
+    ] {
+        if t != CacheType::F16 {
+            s.insert(flag.into(), flag_value(t));
         }
     }
     if let Some(n) = runtime.gpu_layers {

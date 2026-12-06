@@ -19,7 +19,8 @@ mod tree;
 
 #[cfg(test)]
 pub use attention::Keep;
-pub use attention::{Attention, Gate, KvCache, Rope, RopeLayout, SharedKv};
+pub(crate) use attention::KvStore;
+pub use attention::{Attention, Gate, KvCache, KvType, Rope, RopeLayout, SharedKv};
 pub use delta_net::{DeltaNet, DeltaNetState, OutputGate};
 pub use depth::{mix, Control};
 pub use engram::{Engram, EngramLayer, EngramState};
@@ -74,6 +75,17 @@ pub enum MixerState {
 }
 
 impl MixerState {
+    /// Stores attention keys and values as `k` and `v`.
+    pub fn set_kv_types(&mut self, k: KvType, v: KvType) {
+        match self {
+            MixerState::Attention(c) => c.set_types(k, v),
+            MixerState::Parallel(s) => s.iter_mut().for_each(|s| s.set_kv_types(k, v)),
+            MixerState::Relative(s) => s.kv.set_types(k, v),
+            MixerState::Qsa(s) => s.attention.set_types(k, v),
+            MixerState::DeltaNet(_) | MixerState::ShortConv(_) | MixerState::Mamba2(_) => {}
+        }
+    }
+
     /// Starts recording changes so [`Mixer::rollback`] can undo them.
     pub fn checkpoint(&mut self) {
         match self {
@@ -134,20 +146,43 @@ impl Mixer<'_> {
         }
     }
 
-    /// Bytes of the state of a sequence `len` tokens long.
-    pub fn state_bytes(&self, len: usize) -> usize {
-        let floats = match self {
-            Mixer::Attention(a) => {
-                2 * a.n_head_kv * a.head_dim * a.window.map_or(len, |w| w.min(len))
+    /// Whether every attention cache of this mixer can store `k` and `v`.
+    pub fn check_kv(&self, k: KvType, v: KvType) -> Result<(), crate::LoadError> {
+        let check = |kv_dim: usize| {
+            if k.fits(kv_dim) && v.fits(kv_dim) {
+                Ok(())
+            } else {
+                Err(crate::LoadError(format!(
+                    "a quantized KV cache needs a head width that is a multiple of {}",
+                    kinetic_quant::TensorType::Q8_0.block_len()
+                )))
             }
+        };
+        match self {
+            Mixer::Attention(a) => check(a.n_head_kv * a.head_dim),
+            Mixer::Parallel(ms) => ms.iter().try_for_each(|m| m.check_kv(k, v)),
+            Mixer::Relative(a) => check(a.n_head_kv * a.head_dim),
+            Mixer::Qsa(q) => check(q.attention.n_head_kv * q.attention.head_dim),
+            Mixer::DeltaNet(_) | Mixer::ShortConv(_) | Mixer::Mamba2(_) => Ok(()),
+        }
+    }
+
+    /// Bytes of the state of a sequence `len` tokens long with attention
+    /// caches stored as `k` and `v`.
+    pub fn state_bytes_with(&self, len: usize, k: KvType, v: KvType) -> usize {
+        let floats = match self {
             Mixer::DeltaNet(d) => {
                 d.n_v_heads * d.head_v_dim * d.head_k_dim + d.qkv.rows * (d.conv_taps - 1)
             }
             Mixer::ShortConv(s) => s.out_proj.cols * (s.taps - 1),
             Mixer::Mamba2(m) => m.inner() * m.d_state + m.channels() * (m.conv_taps - 1),
-            Mixer::Parallel(ms) => return ms.iter().map(|m| m.state_bytes(len)).sum(),
-            Mixer::Relative(a) => a.state_floats(len),
-            Mixer::Qsa(q) => return q.state_bytes(len),
+            Mixer::Parallel(ms) => return ms.iter().map(|m| m.state_bytes_with(len, k, v)).sum(),
+            Mixer::Relative(a) => return a.state_bytes_with(len, k, v),
+            Mixer::Qsa(q) => return q.state_bytes_with(len, k, v),
+            Mixer::Attention(a) => {
+                let values = a.n_head_kv * a.head_dim * a.window.map_or(len, |w| w.min(len));
+                return k.bytes(values) + v.bytes(values);
+            }
         };
         floats * size_of::<f32>()
     }

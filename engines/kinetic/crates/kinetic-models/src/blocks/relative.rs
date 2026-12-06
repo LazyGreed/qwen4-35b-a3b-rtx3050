@@ -6,12 +6,21 @@
 //! layer's feed-forward output, which keep their inputs in this layer's
 //! state.
 
+use std::mem::size_of;
+
 use kinetic_cpu::{dot, matmul, matmul_many, pool, rms_norm, sigmoid};
 use kinetic_quant::Matrix;
 
-use super::attention::KvCache;
+use super::attention::{KvCache, KvType};
 use super::conv_window::ConvWindow;
 use super::tree::Tree;
+
+/// A cached position and its keys and values.
+type CachedRow<'a> = (
+    usize,
+    std::borrow::Cow<'a, [f32]>,
+    std::borrow::Cow<'a, [f32]>,
+);
 
 pub struct RelAttention<'a> {
     /// RMS norms of the query, key and value inputs.
@@ -90,10 +99,13 @@ impl RelAttention<'_> {
         }
     }
 
-    /// Floats of the state of a sequence `len` tokens long.
-    pub fn state_floats(&self, len: usize) -> usize {
-        2 * self.kv_dim() * self.window.map_or(len, |w| w.min(len))
-            + self.conv_channels().iter().sum::<usize>() * (self.taps - 1)
+    /// Bytes of the state of a sequence `len` tokens long with the keys and
+    /// values stored as `k` and `v`.
+    pub fn state_bytes_with(&self, len: usize, k: KvType, v: KvType) -> usize {
+        let values = self.kv_dim() * self.window.map_or(len, |w| w.min(len));
+        k.bytes(values)
+            + v.bytes(values)
+            + self.conv_channels().iter().sum::<usize>() * (self.taps - 1) * size_of::<f32>()
     }
 
     /// Lengths of the buffers of a state after `pos` tokens, in the order
@@ -202,31 +214,29 @@ impl RelAttention<'_> {
             };
             let kv = head / group * hd;
             let path = tree.map_or_else(|| (0..=t).collect(), |tree| tree.path(t));
-            let keys: Vec<(usize, &[f32], &[f32])> = cached
+            let keys: Vec<CachedRow<'_>> = cached
                 .iter()
                 .enumerate()
-                .map(|(i, &p)| {
-                    (
-                        p,
-                        &s.kv.k[i * kv_dim..][..kv_dim],
-                        &s.kv.v[i * kv_dim..][..kv_dim],
-                    )
-                })
+                .map(|(i, &p)| (p, s.kv.k.row(i, kv_dim), s.kv.v.row(i, kv_dim)))
                 .chain(path.iter().map(|&j| {
                     let row = j * kv_dim..(j + 1) * kv_dim;
-                    (pos0 + depth(j), &k[row.clone()], &v[row])
+                    (
+                        pos0 + depth(j),
+                        std::borrow::Cow::Borrowed(&k[row.clone()]),
+                        std::borrow::Cow::Borrowed(&v[row]),
+                    )
                 }))
-                .filter(|&(p, _, _)| self.window.is_none_or(|w| pos - p < w))
+                .filter(|(p, _, _)| self.window.is_none_or(|w| pos - p < w))
                 .collect();
             // The sink is one more logit of zero: each bias already has the
             // query's sink logit taken off.
             let mut w: Vec<f32> = keys
                 .iter()
-                .map(|&(p, k, _)| dot(q, &k[kv..][..hd]) * scale + bias(pos - p))
+                .map(|(p, k, _)| dot(q, &k[kv..][..hd]) * scale + bias(pos - p))
                 .chain([0.0])
                 .collect();
             kinetic_cpu::softmax(&mut w);
-            for (&(_, _, v), w) in keys.iter().zip(&w) {
+            for ((_, _, v), w) in keys.iter().zip(&w) {
                 out.iter_mut()
                     .zip(&v[kv..][..hd])
                     .for_each(|(o, v)| *o += w * v);

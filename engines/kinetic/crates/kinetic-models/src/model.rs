@@ -5,12 +5,13 @@ use kinetic_quant::{dequantize_row, Matrix};
 
 use crate::arch::inkling2::Network;
 use crate::blocks::{
-    end_lending, lend_kv, Engram, EngramState, Folding, Hyper, Mixer, MixerState, Moe, Part,
-    SwiGlu, Tree,
+    end_lending, lend_kv, Engram, EngramState, Folding, Hyper, KvType, Mixer, MixerState, Moe,
+    Part, SwiGlu, Tree,
 };
 use crate::convoy::{Convoy, Seat};
 use crate::head::Shortlist;
 use crate::per_layer::PerLayer;
+use crate::LoadError;
 
 /// One decoder layer: a token mixer and a feed-forward network, each with
 /// optional normalization of its input and output, an optional scale, and
@@ -179,6 +180,9 @@ pub struct Model<'a> {
     pub(crate) head_hyper: Option<Hyper<'a>>,
     /// Logits pass through `cap * tanh(logit / cap)`.
     pub(crate) logit_cap: Option<f32>,
+    /// How new states store attention keys and values.
+    pub(crate) cache_k: KvType,
+    pub(crate) cache_v: KvType,
     pub(crate) layers: Vec<Layer<'a>>,
     pub(crate) per_layer: Option<PerLayer<'a>>,
     /// The engram input, applied before its layer runs.
@@ -361,19 +365,41 @@ impl Model<'_> {
 
     /// Bytes of the state of a sequence `len` tokens long.
     pub fn state_bytes(&self, len: usize) -> usize {
-        self.layers.iter().map(|l| l.mixer.state_bytes(len)).sum()
+        self.layers
+            .iter()
+            .map(|l| l.mixer.state_bytes_with(len, self.cache_k, self.cache_v))
+            .sum()
+    }
+
+    /// Stores new attention caches of this model as `k` and `v`. f16 is the
+    /// default; quantized types need head widths that are whole blocks.
+    pub fn set_kv_cache(&mut self, k: KvType, v: KvType) -> Result<(), LoadError> {
+        for layer in &self.layers {
+            layer.mixer.check_kv(k, v)?;
+        }
+        if let Some(mtp) = &self.mtp {
+            mtp.layer.mixer.check_kv(k, v)?;
+        }
+        self.cache_k = k;
+        self.cache_v = v;
+        Ok(())
     }
 
     /// An empty state for a new sequence.
     pub fn new_state(&self) -> State {
-        State {
+        let mut state = State {
             pos: 0,
             checkpoint: None,
             layers: self.layers.iter().map(|l| l.mixer.new_state()).collect(),
             engram: EngramState::default(),
             marks: Vec::new(),
             image_shifts: Vec::new(),
-        }
+        };
+        state
+            .layers
+            .iter_mut()
+            .for_each(|l| l.set_kv_types(self.cache_k, self.cache_v));
+        state
     }
 
     /// Runs one token and returns the logits for the next.

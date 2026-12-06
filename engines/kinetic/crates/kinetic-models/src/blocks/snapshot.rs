@@ -1,39 +1,65 @@
 //! What exact copies of a sequence need from each mixer: its state as plain
 //! buffers in a fixed order, and cutting attention caches back in place.
 
-use super::{Mixer, MixerState};
+use std::borrow::Cow;
+
+use super::{KvStore, Mixer, MixerState};
+
+/// A state buffer to fill in place: a plain vector, or a cache store that
+/// re-quantizes what is written to it.
+pub enum BufferMut<'a> {
+    F32(&'a mut Vec<f32>),
+    Store(&'a mut KvStore),
+}
+
+impl BufferMut<'_> {
+    /// Replaces the buffer with `values`.
+    pub fn set(&mut self, values: Vec<f32>) {
+        match self {
+            BufferMut::F32(v) => **v = values,
+            BufferMut::Store(s) => s.assign(&values),
+        }
+    }
+}
 
 impl MixerState {
     /// The buffers that make up the state, in a fixed order. An open
     /// checkpoint is not part of it.
-    pub fn buffers(&self) -> Vec<&[f32]> {
+    pub fn buffers(&self) -> Vec<Cow<'_, [f32]>> {
         match self {
-            MixerState::Attention(c) => vec![&c.k, &c.v],
-            MixerState::DeltaNet(s) => vec![&s.s, &s.conv.past],
-            MixerState::ShortConv(s) => vec![&s.window.past],
-            MixerState::Mamba2(s) => vec![&s.s, &s.conv.past],
+            MixerState::Attention(c) => vec![c.k.values(), c.v.values()],
+            MixerState::DeltaNet(s) => vec![Cow::Borrowed(&s.s), Cow::Borrowed(&s.conv.past)],
+            MixerState::ShortConv(s) => vec![Cow::Borrowed(&s.window.past)],
+            MixerState::Mamba2(s) => vec![Cow::Borrowed(&s.s), Cow::Borrowed(&s.conv.past)],
             MixerState::Parallel(s) => s.iter().flat_map(MixerState::buffers).collect(),
-            MixerState::Relative(s) => [&s.kv.k, &s.kv.v]
+            MixerState::Relative(s) => [s.kv.k.values(), s.kv.v.values()]
                 .into_iter()
-                .chain(s.convs.iter().map(|c| &c.past))
-                .map(|b| &b[..])
+                .chain(s.convs.iter().map(|c| Cow::Borrowed(&c.past[..])))
                 .collect(),
             MixerState::Qsa(s) => s.buffers(),
         }
     }
 
     /// The buffers of [`MixerState::buffers`], to fill in place.
-    pub fn buffers_mut(&mut self) -> Vec<&mut Vec<f32>> {
+    pub fn buffers_mut(&mut self) -> Vec<BufferMut<'_>> {
         match self {
-            MixerState::Attention(c) => vec![&mut c.k, &mut c.v],
-            MixerState::DeltaNet(s) => vec![&mut s.s, &mut s.conv.past],
-            MixerState::ShortConv(s) => vec![&mut s.window.past],
-            MixerState::Mamba2(s) => vec![&mut s.s, &mut s.conv.past],
+            MixerState::Attention(c) => {
+                vec![BufferMut::Store(&mut c.k), BufferMut::Store(&mut c.v)]
+            }
+            MixerState::DeltaNet(s) => {
+                vec![BufferMut::F32(&mut s.s), BufferMut::F32(&mut s.conv.past)]
+            }
+            MixerState::ShortConv(s) => vec![BufferMut::F32(&mut s.window.past)],
+            MixerState::Mamba2(s) => {
+                vec![BufferMut::F32(&mut s.s), BufferMut::F32(&mut s.conv.past)]
+            }
             MixerState::Parallel(s) => s.iter_mut().flat_map(MixerState::buffers_mut).collect(),
-            MixerState::Relative(s) => [&mut s.kv.k, &mut s.kv.v]
-                .into_iter()
-                .chain(s.convs.iter_mut().map(|c| &mut c.past))
-                .collect(),
+            MixerState::Relative(s) => {
+                [BufferMut::Store(&mut s.kv.k), BufferMut::Store(&mut s.kv.v)]
+                    .into_iter()
+                    .chain(s.convs.iter_mut().map(|c| BufferMut::F32(&mut c.past)))
+                    .collect()
+            }
             MixerState::Qsa(s) => s.buffers_mut(),
         }
     }

@@ -191,8 +191,8 @@ impl CudaModel<'_> {
             .zip(&mut host.layers[self.front..])
         {
             let bufs = layer.mixer.save(ls, state.pos)?;
-            for (dst, src) in hs.buffers_mut().into_iter().zip(bufs) {
-                *dst = src;
+            for (mut dst, src) in hs.buffers_mut().into_iter().zip(bufs) {
+                dst.set(src);
             }
         }
         host.marks = state.marks.clone();
@@ -220,7 +220,9 @@ impl CudaModel<'_> {
             .device_layers(&mut dev.work)
             .zip(&state.layers[self.front..])
         {
-            layer.mixer.load(ls, state.pos, &hs.buffers())?;
+            let buffers = hs.buffers();
+            let buffers: Vec<&[f32]> = buffers.iter().map(|b| &b[..]).collect();
+            layer.mixer.load(ls, state.pos, &buffers)?;
         }
         dev.marks = state.marks.clone();
         Ok(())
@@ -279,7 +281,9 @@ impl CudaModel<'_> {
         let saved = |i: usize| mark.and_then(|m| marks[m].layers[i].as_ref());
         for (i, (_, layer, ls)) in self.device_layers(&mut state.work).enumerate() {
             if let Some(s) = saved(self.front + i) {
-                layer.mixer.load(ls, to, &s.buffers())?;
+                let buffers = s.buffers();
+                let buffers: Vec<&[f32]> = buffers.iter().map(|b| &b[..]).collect();
+                layer.mixer.load(ls, to, &buffers)?;
             }
         }
         state.marks.retain(|m| m.pos <= to);
@@ -306,8 +310,8 @@ impl CudaModel<'_> {
                 true => {
                     let mut hs = host.mixer.new_state();
                     let bufs = layer.mixer.save(ls, state.pos)?;
-                    for (dst, src) in hs.buffers_mut().into_iter().zip(bufs) {
-                        *dst = src;
+                    for (mut dst, src) in hs.buffers_mut().into_iter().zip(bufs) {
+                        dst.set(src);
                     }
                     Some(hs)
                 }

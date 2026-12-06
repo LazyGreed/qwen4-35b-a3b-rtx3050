@@ -160,6 +160,8 @@ mod tests {
             #[cfg(any(feature = "cuda", feature = "vulkan"))]
             folded: false,
             logit_cap: None,
+            cache_k: crate::blocks::KvType::F16,
+            cache_v: crate::blocks::KvType::F16,
             per_layer: None,
             engram: None,
             output: m(4, VOCAB, D),

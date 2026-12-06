@@ -95,8 +95,8 @@ impl VulkanModel<'_> {
         host.pos = state.pos;
         let layers = self.slot_layers().zip(&state.layers).zip(&mut host.layers);
         for ((layer, s), hs) in layers {
-            for (dst, src) in hs.buffers_mut().into_iter().zip(layer.save(s, state.pos)?) {
-                *dst = src;
+            for (mut dst, src) in hs.buffers_mut().into_iter().zip(layer.save(s, state.pos)?) {
+                dst.set(src);
             }
         }
         host.marks = state.marks.clone();
@@ -118,7 +118,9 @@ impl VulkanModel<'_> {
         dev.checkpoint = None;
         let layers = self.slot_layers().zip(&mut dev.layers).zip(&state.layers);
         for ((layer, s), hs) in layers {
-            layer.load(s, state.pos, &hs.buffers())?;
+            let buffers = hs.buffers();
+            let buffers: Vec<&[f32]> = buffers.iter().map(|b| &b[..]).collect();
+            layer.load(s, state.pos, &buffers)?;
         }
         dev.marks = state.marks.clone();
         Ok(())
@@ -136,8 +138,10 @@ impl VulkanModel<'_> {
             layers.push(match host.mixer.needs_mark() {
                 true => {
                     let mut hs = host.mixer.new_state();
-                    for (dst, src) in hs.buffers_mut().into_iter().zip(layer.save(s, state.pos)?) {
-                        *dst = src;
+                    for (mut dst, src) in
+                        hs.buffers_mut().into_iter().zip(layer.save(s, state.pos)?)
+                    {
+                        dst.set(src);
                     }
                     Some(hs)
                 }

@@ -161,7 +161,7 @@ pub fn write_state<W: Write>(w: &mut Writer<W>, state: &State) -> io::Result<()>
 }
 
 fn write_buffers<W: Write>(w: &mut Writer<W>, state: &MixerState) -> io::Result<()> {
-    state.buffers().into_iter().try_for_each(|b| w.f32s(b))
+    state.buffers().into_iter().try_for_each(|b| w.f32s(&b))
 }
 
 /// Reads a state written by [`write_state`] for the same model.
@@ -209,8 +209,8 @@ fn read_buffers<R: Read>(
     state: &mut MixerState,
     pos: usize,
 ) -> io::Result<()> {
-    for (buf, len) in state.buffers_mut().into_iter().zip(mixer.buffer_lens(pos)) {
-        *buf = r.f32s(len)?;
+    for (mut buf, len) in state.buffers_mut().into_iter().zip(mixer.buffer_lens(pos)) {
+        buf.set(r.f32s(len)?);
     }
     Ok(())
 }

@@ -35,6 +35,7 @@ use kinetic_gguf::TensorSource;
 pub use arch::dspark::{Dspark, DsparkState};
 pub use arch::rope::{RopeScaling, ScalingKind};
 use arch::{Basics, Body, Stack};
+pub use blocks::KvType;
 pub use convoy::Seat;
 pub use embed::{Embedder, Pooling};
 use folds::Folds;
@@ -195,6 +196,8 @@ pub(crate) fn build<'a>(
         engram,
         mtp,
         network,
+        cache_k: blocks::KvType::F16,
+        cache_v: blocks::KvType::F16,
         grid_rope: file.header().arch_key("rope.dimension_sections").is_some(),
         taps: Vec::new(),
         shortlist: Default::default(),

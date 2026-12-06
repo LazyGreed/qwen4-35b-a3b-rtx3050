@@ -373,11 +373,11 @@ struct RuntimeArgs {
     /// takes more memory, and a GPU rounds it up to its prompt batch
     #[arg(long, value_name = "N", default_value_t = 256, value_parser = cache_spacing)]
     cache_spacing: usize,
-    /// How the CUDA cache stores keys; q8_0 takes about half the memory of
-    /// f16 but rounds them, so outputs change
+    /// How the KV cache stores keys; q8_0 and q4_0 take less memory than
+    /// f16 but round them, so outputs change (q4_0 is CPU only)
     #[arg(long, value_enum, value_name = "TYPE", default_value_t = CacheType::F16)]
     cache_type_k: CacheType,
-    /// How the CUDA cache stores values, as --cache-type-k
+    /// How the KV cache stores values, as --cache-type-k
     #[arg(long, value_enum, value_name = "TYPE", default_value_t = CacheType::F16)]
     cache_type_v: CacheType,
     /// Sign receipts with this Ed25519 secret key: 32 bytes or 64 hex digits
@@ -453,14 +453,27 @@ enum CacheType {
     F16,
     #[value(name = "q8_0")]
     Q8_0,
+    #[value(name = "q4_0")]
+    Q4_0,
+}
+
+impl From<CacheType> for kinetic_models::KvType {
+    fn from(t: CacheType) -> Self {
+        match t {
+            CacheType::F16 => kinetic_models::KvType::F16,
+            CacheType::Q8_0 => kinetic_models::KvType::Q8_0,
+            CacheType::Q4_0 => kinetic_models::KvType::Q4_0,
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]
-impl From<CacheType> for kinetic_cuda::KvType {
-    fn from(t: CacheType) -> Self {
-        match t {
-            CacheType::F16 => kinetic_cuda::KvType::F16,
-            CacheType::Q8_0 => kinetic_cuda::KvType::Q8_0,
+impl CacheType {
+    fn cuda(self) -> Option<kinetic_cuda::KvType> {
+        match self {
+            CacheType::F16 => Some(kinetic_cuda::KvType::F16),
+            CacheType::Q8_0 => Some(kinetic_cuda::KvType::Q8_0),
+            CacheType::Q4_0 => None,
         }
     }
 }
@@ -940,7 +953,8 @@ fn with_engine(
         Some(a) => a,
         None => file.source(),
     };
-    let model = kinetic_models::load_with(source, &scaling)?;
+    let mut model = kinetic_models::load_with(source, &scaling)?;
+    model.set_kv_cache(runtime.cache_type_k.into(), runtime.cache_type_v.into())?;
     if runtime.is_off(Tech::Shortlist) {
         model.disable_shortlist();
     }
@@ -1029,7 +1043,7 @@ fn gpu_context(model: &Model, header: &Gguf, runtime: &RuntimeArgs, wanted: usiz
     // state_bytes counts f32; the GPU keeps attention caches in --cache-type-*
     let share = |t: CacheType| match t {
         CacheType::F16 => 0.5,
-        CacheType::Q8_0 => 34.0 / 128.0,
+        CacheType::Q8_0 | CacheType::Q4_0 => 1.0,
     };
     let share = (share(runtime.cache_type_k) + share(runtime.cache_type_v)) / 2.0;
     let fixed = model.state_bytes(0) as u64;
@@ -1122,13 +1136,19 @@ fn cuda_backend<'a>(
     context: usize,
     parallel: Option<usize>,
 ) -> Option<std::result::Result<Placed<'a>, kinetic_models::LoadError>> {
+    let (Some(cache_k), Some(cache_v)) = (runtime.cache_type_k.cuda(), runtime.cache_type_v.cuda())
+    else {
+        return Some(Err(kinetic_models::LoadError(
+            "q4_0 KV caches run on the CPU only".into(),
+        )));
+    };
     let placement = kinetic_models::cuda::Placement {
         gpu_layers: runtime.gpu_layers,
         device_reserve: runtime.gpu_reserve.map(|m| m << 20),
         devices: runtime.gpus.clone(),
         eager: runtime.is_off(Tech::Torque),
-        cache_k: runtime.cache_type_k.into(),
-        cache_v: runtime.cache_type_v.into(),
+        cache_k,
+        cache_v,
         ..kinetic_models::cuda::Placement::default()
     };
     let gpu = match kinetic_server::CudaBackend::with_placement(model, context, placement) {

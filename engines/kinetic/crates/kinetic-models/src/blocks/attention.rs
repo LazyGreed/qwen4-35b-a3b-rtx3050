@@ -1,7 +1,7 @@
 use kinetic_cpu::{axpy_rows, dot_rows, matmul, matmul_many, pool, rms_norm, sigmoid, softmax};
 use std::sync::Arc;
 
-use kinetic_quant::Matrix;
+use kinetic_quant::{dequantize, quantize, Matrix, TensorType};
 
 use super::folding::Folding;
 use super::tree::{leading, Tree};
@@ -147,10 +147,249 @@ impl Keep<'_> {
     }
 }
 
+/// How a [`KvCache`] stores keys or values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvType {
+    /// f16 precision, kept as f32 values on the CPU so the default path is
+    /// exact and unchanged.
+    #[default]
+    F16,
+    /// q8_0: blocks of 32 int8 values times an f16 scale, 34 bytes per 32
+    /// values. Attention reads rounded values, so outputs change.
+    Q8_0,
+    /// q4_0: blocks of 32 4-bit values times an f16 scale, 18 bytes per 32
+    /// values.
+    Q4_0,
+}
+
+impl KvType {
+    /// The block type of a quantized cache, if this is one.
+    fn tensor(self) -> Option<TensorType> {
+        match self {
+            KvType::F16 => None,
+            KvType::Q8_0 => Some(TensorType::Q8_0),
+            KvType::Q4_0 => Some(TensorType::Q4_0),
+        }
+    }
+
+    /// Bytes to store `values` values.
+    pub(crate) fn bytes(self, values: usize) -> usize {
+        match self.tensor() {
+            None => values * std::mem::size_of::<f32>(),
+            Some(ty) => values / ty.block_len() * ty.block_bytes(),
+        }
+    }
+
+    /// Whether `kv_dim` values fit this type's blocks.
+    pub(crate) fn fits(self, kv_dim: usize) -> bool {
+        self.tensor()
+            .is_none_or(|ty| kv_dim.is_multiple_of(ty.block_len()))
+    }
+}
+
+/// The keys or values of a [`KvCache`], in blocks of [`KvType`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct KvStore {
+    ty: KvType,
+    data: StoreData,
+}
+
+impl Default for KvStore {
+    fn default() -> Self {
+        KvStore::with_type(KvType::F16)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum StoreData {
+    F32(Vec<f32>),
+    Quant(Vec<u8>),
+}
+
+impl KvStore {
+    fn with_type(ty: KvType) -> Self {
+        KvStore {
+            ty,
+            data: match ty {
+                KvType::F16 => StoreData::F32(Vec::new()),
+                KvType::Q8_0 | KvType::Q4_0 => StoreData::Quant(Vec::new()),
+            },
+        }
+    }
+
+    fn set_type(&mut self, ty: KvType) {
+        if self.ty == ty {
+            return;
+        }
+        assert!(self.is_empty(), "cache type changed with stored rows");
+        *self = KvStore::with_type(ty);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Values stored, not bytes.
+    pub(crate) fn len(&self) -> usize {
+        match &self.data {
+            StoreData::F32(v) => v.len(),
+            StoreData::Quant(v) => match self.ty.tensor() {
+                Some(ty) => v.len() / ty.block_bytes() * ty.block_len(),
+                None => 0,
+            },
+        }
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        match &mut self.data {
+            StoreData::F32(v) => v.truncate(len),
+            StoreData::Quant(v) => {
+                let ty = self
+                    .ty
+                    .tensor()
+                    .expect("a quantized store has a block type");
+                assert_eq!(len % ty.block_len(), 0, "a partial KV block");
+                v.truncate(len / ty.block_len() * ty.block_bytes());
+            }
+        }
+    }
+
+    /// Appends `values`.
+    fn push(&mut self, values: &[f32]) {
+        match &mut self.data {
+            StoreData::F32(v) => v.extend_from_slice(values),
+            StoreData::Quant(v) => {
+                let ty = self
+                    .ty
+                    .tensor()
+                    .expect("a quantized store has a block type");
+                assert_eq!(values.len() % ty.block_len(), 0, "a partial KV block");
+                let at = v.len();
+                v.resize(
+                    at + ty.bytes_for(values.len() as u64).expect("blocks") as usize,
+                    0,
+                );
+                assert!(quantize(ty, values, &mut v[at..]), "quantizable KV type");
+            }
+        }
+    }
+
+    /// Writes `values` at value `at`, which must be a block boundary.
+    fn overwrite(&mut self, at: usize, values: &[f32]) {
+        match &mut self.data {
+            StoreData::F32(v) => v[at..][..values.len()].copy_from_slice(values),
+            StoreData::Quant(v) => {
+                let ty = self
+                    .ty
+                    .tensor()
+                    .expect("a quantized store has a block type");
+                assert_eq!(at % ty.block_len(), 0, "a partial KV block");
+                assert_eq!(values.len() % ty.block_len(), 0, "a partial KV block");
+                let bytes = ty.bytes_for(values.len() as u64).expect("blocks") as usize;
+                let start = at / ty.block_len() * ty.block_bytes();
+                assert!(quantize(ty, values, &mut v[start..start + bytes]));
+            }
+        }
+    }
+
+    /// Reads `out.len()` values from `at`.
+    fn read(&self, at: usize, out: &mut [f32]) {
+        match &self.data {
+            StoreData::F32(v) => out.copy_from_slice(&v[at..][..out.len()]),
+            StoreData::Quant(v) => {
+                let ty = self
+                    .ty
+                    .tensor()
+                    .expect("a quantized store has a block type");
+                assert_eq!(at % ty.block_len(), 0, "a partial KV block");
+                assert_eq!(out.len() % ty.block_len(), 0, "a partial KV block");
+                let start = at / ty.block_len() * ty.block_bytes();
+                let bytes = out.len() / ty.block_len() * ty.block_bytes();
+                dequantize(ty, &v[start..start + bytes], out)
+                    .expect("a KV block type is dequantizable");
+            }
+        }
+    }
+
+    /// The values of one row of `kv_dim`.
+    pub(crate) fn row(&self, row: usize, kv_dim: usize) -> std::borrow::Cow<'_, [f32]> {
+        let at = row * kv_dim;
+        match &self.data {
+            StoreData::F32(v) => std::borrow::Cow::Borrowed(&v[at..][..kv_dim]),
+            StoreData::Quant(_) => {
+                let mut out = vec![0.0; kv_dim];
+                self.read(at, &mut out);
+                std::borrow::Cow::Owned(out)
+            }
+        }
+    }
+
+    /// A copy of `len` values from `at`, same type and blocks.
+    fn slice(&self, at: usize, len: usize) -> KvStore {
+        let data = match &self.data {
+            StoreData::F32(v) => StoreData::F32(v[at..][..len].to_vec()),
+            StoreData::Quant(v) => {
+                let ty = self
+                    .ty
+                    .tensor()
+                    .expect("a quantized store has a block type");
+                assert_eq!(at % ty.block_len(), 0, "a partial KV block");
+                assert_eq!(len % ty.block_len(), 0, "a partial KV block");
+                let start = at / ty.block_len() * ty.block_bytes();
+                let bytes = len / ty.block_len() * ty.block_bytes();
+                StoreData::Quant(v[start..start + bytes].to_vec())
+            }
+        };
+        KvStore { ty: self.ty, data }
+    }
+
+    /// Puts a [`KvStore::slice`] back at `at`.
+    fn put_slice(&mut self, at: usize, other: &KvStore) {
+        assert_eq!(self.ty, other.ty, "KV slices of different types");
+        match (&mut self.data, &other.data) {
+            (StoreData::F32(dst), StoreData::F32(src)) => {
+                dst[at..][..src.len()].copy_from_slice(src)
+            }
+            (StoreData::Quant(dst), StoreData::Quant(src)) => {
+                let ty = self
+                    .ty
+                    .tensor()
+                    .expect("a quantized store has a block type");
+                let start = at / ty.block_len() * ty.block_bytes();
+                dst[start..start + src.len()].copy_from_slice(src);
+            }
+            _ => unreachable!("KV slices of different types"),
+        }
+    }
+
+    /// Every value, decoded.
+    pub(crate) fn values(&self) -> std::borrow::Cow<'_, [f32]> {
+        match &self.data {
+            StoreData::F32(v) => std::borrow::Cow::Borrowed(v),
+            StoreData::Quant(_) => {
+                let mut out = vec![0.0; self.len()];
+                self.read(0, &mut out);
+                std::borrow::Cow::Owned(out)
+            }
+        }
+    }
+
+    /// Replaces the values with `values` of the same type.
+    pub(crate) fn assign(&mut self, values: &[f32]) {
+        match &mut self.data {
+            StoreData::F32(v) => *v = values.to_vec(),
+            StoreData::Quant(_) => {
+                *self = KvStore::with_type(self.ty);
+                self.push(values);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct KvCache {
-    pub(super) k: Vec<f32>,
-    pub(super) v: Vec<f32>,
+    pub(super) k: KvStore,
+    pub(super) v: KvStore,
     /// One entry per row stored since the last checkpoint.
     journal: Option<Vec<Stored>>,
     /// The keys and values of the batch in flight, lent by
@@ -171,10 +410,16 @@ struct Stored {
 #[derive(Clone)]
 enum Undo {
     Appended { len: usize },
-    Overwrote { at: usize, k: Vec<f32>, v: Vec<f32> },
+    Overwrote { at: usize, k: KvStore, v: KvStore },
 }
 
 impl KvCache {
+    /// Stores keys and values as `k` and `v`. Call it before the first row.
+    pub fn set_types(&mut self, k: KvType, v: KvType) {
+        self.k.set_type(k);
+        self.v.set_type(v);
+    }
+
     /// Starts recording changes so [`KvCache::rollback`] can undo them.
     pub fn checkpoint(&mut self) {
         self.journal = Some(Vec::new());
@@ -197,8 +442,8 @@ impl KvCache {
                     self.v.truncate(*len);
                 }
                 Undo::Overwrote { at, k, v } => {
-                    self.k[*at..][..k.len()].copy_from_slice(k);
-                    self.v[*at..][..v.len()].copy_from_slice(v);
+                    self.k.put_slice(*at, k);
+                    self.v.put_slice(*at, v);
                 }
             }
         }
@@ -217,17 +462,17 @@ impl KvCache {
                 let at = (pos % w) * kv_dim;
                 let undo = self.journal.is_some().then(|| Undo::Overwrote {
                     at,
-                    k: self.k[at..][..kv_dim].to_vec(),
-                    v: self.v[at..][..kv_dim].to_vec(),
+                    k: self.k.slice(at, kv_dim),
+                    v: self.v.slice(at, kv_dim),
                 });
-                self.k[at..][..kv_dim].copy_from_slice(k);
-                self.v[at..][..kv_dim].copy_from_slice(v);
+                self.k.overwrite(at, k);
+                self.v.overwrite(at, v);
                 undo
             }
             _ => {
                 let len = self.k.len();
-                self.k.extend_from_slice(k);
-                self.v.extend_from_slice(v);
+                self.k.push(k);
+                self.v.push(v);
                 Some(Undo::Appended { len })
             }
         };
@@ -478,7 +723,11 @@ impl Attention<'_> {
             .map(|query| slots.visible(query.t))
             .max()
             .expect("no queries");
-        let Scratch { scores, runs } = scratch;
+        let Scratch {
+            scores,
+            runs,
+            decoded,
+        } = scratch;
         scores.clear();
         scores.resize(queries.len() * width, 0.0);
 
@@ -496,7 +745,7 @@ impl Attention<'_> {
             for run in runs.iter().filter_map(|run| run.clip(0..common)) {
                 let span = run.slot..run.slot + run.len;
                 let out = out.each_mut().map(|o| &mut o[span.clone()]);
-                dot_rows(q, &slots.keys(&run)[kv..], slots.kv_dim, out);
+                dot_rows(q, &slots.keys(&run, decoded)[kv..], slots.kv_dim, out);
             }
             // Past the slots all four see, each token goes on alone.
             for (j, query) in group.iter().enumerate() {
@@ -504,7 +753,7 @@ impl Attention<'_> {
                 for run in runs.iter().filter_map(|run| run.clip(common..usize::MAX)) {
                     dot_rows(
                         [q[j]],
-                        &slots.keys(&run)[kv..],
+                        &slots.keys(&run, decoded)[kv..],
                         slots.kv_dim,
                         [&mut out[j][run.slot..run.slot + run.len]],
                     );
@@ -518,7 +767,7 @@ impl Attention<'_> {
                 for run in runs.iter() {
                     dot_rows(
                         [&query.q[..hd]],
-                        &slots.keys(run)[kv..],
+                        &slots.keys(run, decoded)[kv..],
                         slots.kv_dim,
                         [&mut scores[run.slot..run.slot + run.len]],
                     );
@@ -538,7 +787,7 @@ impl Attention<'_> {
             softmax(scores);
             for run in runs.iter() {
                 let w = &scores[run.slot..run.slot + run.len];
-                axpy_rows(out, w, &slots.values(run)[kv..], slots.kv_dim);
+                axpy_rows(out, w, &slots.values(run, decoded)[kv..], slots.kv_dim);
             }
             match (&self.gate, query.gate) {
                 (Gate::Interleaved, _) => out
@@ -568,6 +817,8 @@ struct Scratch {
     /// Per token, its score for every slot of the widest token's view.
     scores: Vec<f32>,
     runs: Vec<Run>,
+    /// One run's keys or values, decoded from a quantized cache.
+    decoded: Vec<f32>,
 }
 
 /// One head of one batch token: its normed and rotated query, followed by
@@ -733,16 +984,29 @@ impl Slots<'_> {
         }
     }
 
-    /// The keys from the first row of `run` on.
-    fn keys(&self, run: &Run) -> &[f32] {
-        let rows = if run.batch { self.k } else { &self.cache.k };
-        &rows[run.row * self.kv_dim..]
+    /// The keys from the first row of `run` on, decoded into `scratch` when
+    /// the cache is quantized.
+    fn keys<'b>(&'b self, run: &Run, scratch: &'b mut Vec<f32>) -> &'b [f32] {
+        if run.batch {
+            &self.k[run.row * self.kv_dim..]
+        } else {
+            scratch.clear();
+            scratch.resize(run.len * self.kv_dim, 0.0);
+            self.cache.k.read(run.row * self.kv_dim, scratch);
+            scratch
+        }
     }
 
     /// The values from the first row of `run` on.
-    fn values(&self, run: &Run) -> &[f32] {
-        let rows = if run.batch { self.v } else { &self.cache.v };
-        &rows[run.row * self.kv_dim..]
+    fn values<'b>(&'b self, run: &Run, scratch: &'b mut Vec<f32>) -> &'b [f32] {
+        if run.batch {
+            &self.v[run.row * self.kv_dim..]
+        } else {
+            scratch.clear();
+            scratch.resize(run.len * self.kv_dim, 0.0);
+            self.cache.v.read(run.row * self.kv_dim, scratch);
+            scratch
+        }
     }
 }
 
@@ -1094,5 +1358,132 @@ mod tests {
         }
         .apply(&mut x, 3);
         assert_eq!(&x[4..], &[5.0, 6.0]);
+    }
+
+    fn rms(v: &[f32]) -> f32 {
+        (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt()
+    }
+
+    /// Quantized stores keep values within their format's rounding.
+    #[test]
+    fn kv_quantization_round_trips_within_bounds() {
+        let mut seed = 31;
+        let x: Vec<f32> = (0..512)
+            .map(|i| {
+                let scale = 1.0 + (i % 9) as f32 * 0.4;
+                (random(1, &mut seed)[0] + (i as f32 / 512.0 - 0.5)) * scale
+            })
+            .collect();
+        let scale = rms(&x);
+        for (ty, limit) in [(KvType::Q8_0, 0.01), (KvType::Q4_0, 0.1)] {
+            let mut store = KvStore::with_type(ty);
+            store.push(&x);
+            let mut back = vec![0.0; x.len()];
+            store.read(0, &mut back);
+            let err: Vec<f32> = x.iter().zip(&back).map(|(a, b)| a - b).collect();
+            let relative = rms(&err) / scale;
+            assert!(
+                relative < limit,
+                "{ty:?} relative RMS error {relative} is over {limit}"
+            );
+        }
+    }
+
+    /// Rows appended one at a time read back the same across block
+    /// boundaries as they do one row at a time.
+    #[test]
+    fn kv_store_appends_and_reads_across_blocks() {
+        const KV: usize = 64;
+        const ROWS: usize = 5;
+        let mut seed = 41;
+        let x = random(ROWS * KV, &mut seed);
+        for ty in [KvType::Q8_0, KvType::Q4_0] {
+            let mut store = KvStore::with_type(ty);
+            for row in 0..ROWS {
+                store.push(&x[row * KV..][..KV]);
+            }
+            assert_eq!(store.len(), ROWS * KV);
+            let mut each = vec![0.0; ROWS * KV];
+            for row in 0..ROWS {
+                store.read(row * KV, &mut each[row * KV..][..KV]);
+            }
+            let mut across = vec![0.0; 3 * KV];
+            store.read(KV, &mut across);
+            assert_eq!(&across[..], &each[KV..][..3 * KV], "{ty:?}");
+            store.truncate(2 * KV);
+            assert_eq!(store.len(), 2 * KV);
+            let mut two = vec![0.0; 2 * KV];
+            store.read(0, &mut two);
+            assert_eq!(&two[..], &each[..2 * KV], "{ty:?}");
+        }
+    }
+
+    /// Attention over a quantized cache stays close to the f16 cache.
+    #[test]
+    fn kv_quantized_attention_stays_close_to_f16() {
+        const D: usize = 32;
+        const HEADS: usize = 2;
+        const KV_HEADS: usize = 1;
+        const HD: usize = 32;
+        let mut seed = 23;
+        let q_rows = HEADS * HD;
+        let kv_rows = KV_HEADS * HD;
+        let wq = bytes(&random(q_rows * D, &mut seed));
+        let wk = bytes(&random(kv_rows * D, &mut seed));
+        let wv = bytes(&random(kv_rows * D, &mut seed));
+        let wo = bytes(&random(D * HEADS * HD, &mut seed));
+        fn f32m(data: &[u8], rows: usize, cols: usize) -> Matrix<'_> {
+            Matrix::new(TensorType::F32, data, rows, cols)
+        }
+        let att = Attention {
+            folding: None,
+            q: f32m(&wq, q_rows, D),
+            k: f32m(&wk, kv_rows, D),
+            v: f32m(&wv, kv_rows, D),
+            o: f32m(&wo, D, HEADS * HD),
+            gate: Gate::None,
+            q_bias: None,
+            k_bias: None,
+            v_bias: None,
+            q_norm: Some(vec![1.0; HD]),
+            k_norm: Some(vec![1.0; HD]),
+            norm_after_rope: false,
+            n_head: HEADS,
+            n_head_kv: KV_HEADS,
+            head_dim: HD,
+            rope: Rope {
+                dims: HD,
+                base: 10000.0,
+                factors: None,
+                layout: RopeLayout::Neox,
+                mscale: 1.0,
+            },
+            window: None,
+            scale: None,
+            v_norm: None,
+            shared_kv: SharedKv::No,
+            eps: 1e-6,
+        };
+        let h = random(6 * D, &mut seed);
+        let mut exact = KvCache::default();
+        let mut want = Vec::new();
+        for t in 0..6 {
+            want.extend(att.forward(&h[t * D..][..D], t, None, None, &mut exact));
+        }
+        let scale = rms(&want);
+        for (ty, limit) in [(KvType::Q8_0, 0.02), (KvType::Q4_0, 0.12)] {
+            let mut cache = KvCache::default();
+            cache.set_types(ty, ty);
+            let mut got = Vec::new();
+            for t in 0..6 {
+                got.extend(att.forward(&h[t * D..][..D], t, None, None, &mut cache));
+            }
+            let err: Vec<f32> = want.iter().zip(&got).map(|(a, b)| a - b).collect();
+            let relative = rms(&err) / scale;
+            assert!(
+                relative < limit,
+                "{ty:?} attention relative RMS error {relative} is over {limit}"
+            );
+        }
     }
 }
