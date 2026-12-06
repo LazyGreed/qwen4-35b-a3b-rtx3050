@@ -7,7 +7,8 @@ v0.1.1, Apache-2.0, `LICENSE` and `NOTICE` kept). All port work happens there.
 
 Status: the layer stack, QSA attention, hyper-connections, the engram input
 and the CPU prediction block are wired, the `qwen4exp` family is registered,
-and the real Qwen4 GGUF runs on the CPU. KV quantization is not ported yet.
+and the real Qwen4 GGUF runs on the CPU. The CPU KV cache now stores f16,
+q8_0 or q4_0; the GPU backends keep f16 or q8_0.
 
 ## What Qwen4 needs, and where it goes
 
@@ -20,7 +21,7 @@ and the real Qwen4 GGUF runs on the CPU. KV quantization is not ported yet.
 | MoE feed-forward (256 experts, 8 used) | `blocks::moe`, `arch::moe` | reuse |
 | MTP prediction block | `model::Mtp`, as in `qwen35.rs` | done on the CPU (GPU backends reject it) |
 | Gated DeltaNet output gate (sigmoid) | `blocks::DeltaNetConfig::output_gate` | done |
-| 4-bit KV storage | `kinetic-cuda/src/attention.rs` (f16 and q8_0 exist) | todo |
+| Quantized KV storage | CPU `KvCache` (`f16`, `q8_0`, `q4_0`); CUDA attention (`f16`, `q8_0`) | CPU done, GPU 4-bit todo |
 
 ## Slice 1
 
@@ -89,9 +90,13 @@ Choices worth knowing:
 (block selection and mask, layer ordering, HC mix/combine/stream mean, pooled
 indexer cache). `cargo test -p kinetic-models --lib engram`: 4 pass (hand-computed
 n-gram hashes, EOS window, convolution taps, and an end-to-end gather/gate/norm
-row). (6 other tests in that crate fail on the pristine upstream checkout too,
-in `blocks::attention` and `blocks::tree`; they are not caused by this work.)
-`cargo clippy -p kinetic-models -- -D warnings` is clean.
+row). `cargo test -p kinetic-models --lib kv_`: 3 pass (quantized round-trip error
+bounds, appends and reads across block boundaries, and attention over a
+quantized cache against f16). Measured relative RMS against f16: q8_0 0.0053
+round-trip and 0.0055 in attention; q4_0 0.0837 round-trip and 0.0925 in
+attention. (6 other tests in that crate fail on the pristine upstream checkout
+too, in `blocks::attention` and `blocks::tree`; they are not caused by this
+work.) `cargo clippy -p kinetic-models -- -D warnings` is clean.
 
 The real file `Qwen4-looped-T3.gguf` loads and answers on the CPU:
 
@@ -103,8 +108,8 @@ The capital of France is **Paris**.
 
 ## Next slices
 
-1. **KV quantization** in `kinetic-cuda/src/attention.rs` (q8_0 first, then
-   4-bit), plus q8_0 in the CPU `KvCache`, and the O_DIRECT engram reader.
+1. **4-bit KV on the GPU backends** (`kinetic-cuda/src/attention.rs` has f16
+   and q8_0), and the O_DIRECT engram reader.
 2. **MTP on the GPU backends**, which currently reject multi-stream
    prediction blocks.
 
@@ -112,6 +117,8 @@ The capital of France is **Paris**.
 
 - The QSA layers keep full K/V (20 KiB/token at f16): the 4-token pool applies
   to the indexer keys only. A 256K context is 2.66 GiB in q8_0, so KV
-  quantization is not optional on 6 GB of VRAM.
+  quantization is not optional on 6 GB of VRAM. `--cache-type-k` and
+  `--cache-type-v` select the CPU cache type as well as the CUDA one; q4_0 is
+  CPU only.
 - Hyper-connections replace the layer norms, so a Qwen4 port that ignores them
   loads but computes the wrong model.
