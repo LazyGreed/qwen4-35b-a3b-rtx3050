@@ -28,7 +28,9 @@ llama_memory_recurrent::llama_memory_recurrent(
                  uint32_t   n_rs_seq,
                      bool   rs_replay,
     const layer_filter_cb & filter) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
-    const int32_t n_layer = hparams.n_layer();
+    // looped models repeat the core block per pass, and every pass keeps its
+    // own recurrent state, so the arrays cover the cache-only layers too
+    const int32_t n_layer = hparams.loop_n_passes > 1 ? hparams.n_layer_cache() : hparams.n_layer();
 
     head = 0;
     size = mem_size;
@@ -91,7 +93,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
         if (offload) {
-            auto * dev = model.dev_layer(i);
+            auto * dev = model.dev_layer(hparams.cache_layer_to_model(i));
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
@@ -980,7 +982,8 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
 
 void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
     const uint32_t s_trans = 0;
-    const uint32_t n_layer = hparams.n_layer();
+    // the per-pass states are part of the sequence state, so they travel too
+    const uint32_t n_layer = hparams.loop_n_passes > 1 ? hparams.n_layer_cache() : hparams.n_layer();
 
     io.write(&s_trans, sizeof(s_trans));
     io.write(&n_layer, sizeof(n_layer));
@@ -1211,7 +1214,8 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
     io.read(&s_trans, sizeof(s_trans));
     io.read(&n_layer, sizeof(n_layer));
 
-    if (n_layer != hparams.n_layer()) {
+    const uint32_t n_layer_expected = hparams.loop_n_passes > 1 ? hparams.n_layer_cache() : hparams.n_layer();
+    if (n_layer != n_layer_expected) {
         LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, hparams.n_layer());
         return false;
     }

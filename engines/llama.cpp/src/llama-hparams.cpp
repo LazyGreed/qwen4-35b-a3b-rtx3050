@@ -349,9 +349,23 @@ bool llama_hparams::has_kv(uint32_t il) const {
 }
 
 uint32_t llama_hparams::kv_source(uint32_t il) const {
+    const uint32_t cache_il = il;
     il = cache_layer_to_model(il);
     if (il < n_layer_cache()) {
-        return kv_source_impl[il];
+        const uint32_t src = kv_source_impl[il];
+        if (cache_il < n_layer_all) {
+            return src;
+        }
+        if (src == il) {
+            return cache_il;
+        }
+        // a repeated pass shares with the same pass of the source layer
+        const uint32_t core = loop_core_end - loop_core_start;
+        if (src >= loop_core_start && src < loop_core_end) {
+            const uint32_t pass = (cache_il - n_layer_all) / core;
+            return n_layer_all + pass*core + (src - loop_core_start);
+        }
+        return src;
     }
 
     GGML_ABORT("%s: il (%u) out of bounds (n_layer_all: %u)\n", __func__, il, n_layer_all);

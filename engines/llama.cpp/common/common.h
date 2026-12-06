@@ -611,6 +611,7 @@ struct common_params {
     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
     bool load_mtp          = false; // load MTP/NextN layers
+    std::string loop_adapter_path;  // sidecar GGUF with the loop adapter tensors and metadata
 
     bool single_turn       = false; // single turn chat conversation
 
@@ -619,6 +620,7 @@ struct common_params {
 
     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+    int32_t moe_prefetch_depth = 0;    // number of next MoE layers whose likely experts are prefetched into the page cache (decode only, experimental)
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

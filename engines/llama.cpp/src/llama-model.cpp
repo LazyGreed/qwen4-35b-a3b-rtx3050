@@ -2863,7 +2863,8 @@ void llama_model::print_info() const {
 }
 
 ggml_backend_dev_t llama_model::dev_layer(int il) const {
-    return pimpl->dev_layer.at(il).dev;
+    // a looped model's repeated pass layers live on their model layer's device
+    return pimpl->dev_layer.at(hparams.cache_layer_to_model(il)).dev;
 }
 
 ggml_backend_dev_t llama_model::dev_output() const {
@@ -3444,17 +3445,20 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         };
                     } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
                                arch == LLM_ARCH_ZONOS3) {
-                        filter_attn = [&](uint32_t il) {
-                            return il < hparams.n_layer() && !hparams.is_recr(il);
+                        // looped models keep a cache (and a recurrent state) per pass,
+                        // so the filters cover the cache-only layers too
+                        const uint32_t n_layer_mem = hparams.loop_n_passes > 1 ? hparams.n_layer_cache() : hparams.n_layer();
+                        filter_attn = [&, n_layer_mem](uint32_t il) {
+                            return il < n_layer_mem && !hparams.is_recr(il);
                         };
-                        filter_recr = [&](uint32_t il) {
-                            return il < hparams.n_layer() && hparams.is_recr(il);
+                        filter_recr = [&, n_layer_mem](uint32_t il) {
+                            return il < n_layer_mem && hparams.is_recr(il);
                         };
 
                         if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {
                             // QSA runs on the dense-attention layers only
-                            filter_idx = [&](uint32_t il) {
-                                return il < hparams.n_layer() && !hparams.is_recr(il);
+                            filter_idx = [&, n_layer_mem](uint32_t il) {
+                                return il < n_layer_mem && !hparams.is_recr(il);
                             };
                         }
 
@@ -3552,7 +3556,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
                             filter = [&](uint32_t il) { return il >= hparams.n_layer(); };
                         } else {
-                            filter = [&](uint32_t il) { return il <  hparams.n_layer(); };
+                            // a looped model keeps a KV cache per pass as well
+                            const uint32_t n_layer_kv = hparams.loop_n_passes > 1 ? hparams.n_layer_cache() : hparams.n_layer();
+                            filter = [&, n_layer_kv](uint32_t il) { return il <  n_layer_kv; };
                         }
                     }
 
@@ -3679,6 +3685,7 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
+        /*.loop_adapter_path           =*/ nullptr,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

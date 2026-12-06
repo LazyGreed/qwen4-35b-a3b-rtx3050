@@ -2782,6 +2782,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
+        {"--moe-prefetch-depth"}, "N",
+        string_format("prefetch the experts that the next N MoE layers are likely to need into the OS page cache during token generation, from the routing of the previous ubatch; decode only, experimental, at most 4 (default: %d, disabled)", params.moe_prefetch_depth),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 4) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_prefetch_depth = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_PREFETCH_DEPTH"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",
@@ -2937,6 +2947,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),
         [](common_params & params) {
             params.check_tensors = true;
+        }
+    ));
+    add_opt(common_arg(
+        {"--loop-adapter"}, "PATH",
+        "path to a sidecar GGUF holding the Looped Qwen4 adapter tensors and loop metadata",
+        [](common_params & params, const std::string & value) {
+            params.loop_adapter_path = value;
         }
     ));
     add_opt(common_arg(

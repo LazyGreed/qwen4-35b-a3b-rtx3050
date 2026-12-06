@@ -128,6 +128,12 @@ struct llama_model_loader {
 
     gguf_context_ptr metadata_ptr;
     struct gguf_context * metadata; // either metadata_ptr.get() or externally set
+
+    // optional sidecar GGUF with the loop adapter tensors and loop metadata
+    std::string loop_adapter_path;
+    gguf_context_ptr metadata_adapter_ptr;
+    struct gguf_context * metadata_adapter = nullptr;
+
     llama_model_set_tensor_data_t set_tensor_data;
     void * set_tensor_data_ud;
     std::vector<ggml_context_ptr> contexts;
@@ -185,7 +191,8 @@ struct llama_model_loader {
         bool no_alloc,
         bool load_mtp,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p);
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        const char * loop_adapter_path_p = nullptr);
 
     template<typename T>
     typename std::enable_if<std::is_integral<T>::value, bool>::type
@@ -209,6 +216,14 @@ struct llama_model_loader {
 
     template<typename T>
     bool get_key(enum llm_kv kid, T & result, bool required = true);
+
+    // read a key from the loop adapter GGUF only (never merged with the base model)
+    template<typename T>
+    bool get_adapter_key(const std::string & key, T & result);
+
+    bool has_loop_adapter() const {
+        return metadata_adapter != nullptr;
+    }
 
     template<typename T, size_t N_MAX>
     bool get_key_or_arr(const std::string & key, std::array<T, N_MAX> & result, uint32_t n, bool required = true);

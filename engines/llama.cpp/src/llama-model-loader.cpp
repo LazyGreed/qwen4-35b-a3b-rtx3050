@@ -273,10 +273,20 @@ namespace GGUFMeta {
     };
 }
 
+// loop.* keys may live in the adapter sidecar; everything else comes from the base model
+static const gguf_context * kv_ctx_for(const gguf_context * metadata, const gguf_context * metadata_adapter, const std::string & key) {
+    if (metadata_adapter != nullptr && key.find(".loop.") != std::string::npos &&
+            gguf_find_key(metadata_adapter, key.c_str()) >= 0) {
+        return metadata_adapter;
+    }
+    return metadata;
+}
+
     template<typename T>
     typename std::enable_if<std::is_integral<T>::value, bool>::type
     llama_model_loader::get_arr_n(const std::string & key, T & result, bool required) {
-        const int kid = gguf_find_key(metadata, key.c_str());
+        const gguf_context * ctx = kv_ctx_for(metadata, metadata_adapter, key);
+        const int kid = gguf_find_key(ctx, key.c_str());
 
         if (kid < 0) {
             if (required) {
@@ -286,7 +296,7 @@ namespace GGUFMeta {
         }
 
         struct GGUFMeta::ArrayInfo arr_info =
-            GGUFMeta::GKV<GGUFMeta::ArrayInfo>::get_kv(metadata, kid);
+            GGUFMeta::GKV<GGUFMeta::ArrayInfo>::get_kv(ctx, kid);
 
 
         result = arr_info.length;
@@ -305,7 +315,7 @@ namespace GGUFMeta {
 
     template<typename T>
     bool llama_model_loader::get_arr(const std::string & key, std::vector<T> & result, bool required) {
-        const gguf_context * ctx = metadata;
+        const gguf_context * ctx = kv_ctx_for(metadata, metadata_adapter, key);
         const int kid = gguf_find_key(ctx, key.c_str());
 
         if (kid < 0 || gguf_get_kv_type(ctx, kid) != GGUF_TYPE_ARRAY) {
@@ -351,7 +361,7 @@ namespace GGUFMeta {
 
     template<typename T, size_t N_MAX>
     bool llama_model_loader::get_arr(const std::string & key, std::array<T, N_MAX> & result, bool required) {
-        const gguf_context * ctx = metadata;
+        const gguf_context * ctx = kv_ctx_for(metadata, metadata_adapter, key);
         const int kid = gguf_find_key(ctx, key.c_str());
 
         if (kid < 0 || gguf_get_kv_type(ctx, kid) != GGUF_TYPE_ARRAY) {
@@ -427,13 +437,21 @@ namespace GGUFMeta {
         const struct llama_model_kv_override * override =
             it != kv_overrides.end() ? &it->second : nullptr;
 
-        const bool found = GGUFMeta::GKV<T>::set(metadata, key, result, override);
+        const bool found = GGUFMeta::GKV<T>::set(kv_ctx_for(metadata, metadata_adapter, key), key, result, override);
 
         if (required && !found) {
             throw std::runtime_error(format("key not found in model: %s", key.c_str()));
         }
 
         return found;
+    }
+
+    template<typename T>
+    bool llama_model_loader::get_adapter_key(const std::string & key, T & result) {
+        if (!metadata_adapter) {
+            return false;
+        }
+        return GGUFMeta::GKV<T>::set(metadata_adapter, key, result, nullptr);
     }
 
     template<typename T>
@@ -446,6 +464,12 @@ namespace GGUFMeta {
     template bool llama_model_loader::get_key<uint32_t>   (enum llm_kv kid, uint32_t & result,    bool required);
     template bool llama_model_loader::get_key<int32_t>    (enum llm_kv kid, int32_t & result,     bool required);
     template bool llama_model_loader::get_key<std::string>(enum llm_kv kid, std::string & result, bool required);
+
+    template bool llama_model_loader::get_adapter_key<bool>       (const std::string & key, bool & result);
+    template bool llama_model_loader::get_adapter_key<float>      (const std::string & key, float & result);
+    template bool llama_model_loader::get_adapter_key<uint32_t>   (const std::string & key, uint32_t & result);
+    template bool llama_model_loader::get_adapter_key<int32_t>    (const std::string & key, int32_t & result);
+    template bool llama_model_loader::get_adapter_key<std::string>(const std::string & key, std::string & result);
 
     template<>
     bool llama_model_loader::get_key(enum llm_kv kid, enum llama_pooling_type & result, bool required) {
@@ -462,7 +486,8 @@ namespace GGUFMeta {
     // get array of n <= N_MAX elements, or a single element repeated n times
     template<typename T, size_t N_MAX>
     bool llama_model_loader::get_key_or_arr(const std::string & key, std::array<T, N_MAX> & result, uint32_t n, bool required) {
-        const int kid = gguf_find_key(metadata, key.c_str());
+        const gguf_context * ctx = kv_ctx_for(metadata, metadata_adapter, key);
+        const int kid = gguf_find_key(ctx, key.c_str());
 
         if (kid < 0) {
             if (required) {
@@ -475,9 +500,9 @@ namespace GGUFMeta {
             throw std::runtime_error(format("n > N_MAX: %u > %u for key %s", n, (uint32_t) N_MAX, key.c_str()));
         }
 
-        if (gguf_get_kv_type(metadata, kid) == GGUF_TYPE_ARRAY) {
+        if (gguf_get_kv_type(ctx, kid) == GGUF_TYPE_ARRAY) {
             struct GGUFMeta::ArrayInfo arr_info =
-                GGUFMeta::GKV<GGUFMeta::ArrayInfo>::get_kv(metadata, kid);
+                GGUFMeta::GKV<GGUFMeta::ArrayInfo>::get_kv(ctx, kid);
 
             if (n != arr_info.length) {
                 throw std::runtime_error(format("key %s has wrong array length; expected %u, got %u", key.c_str(), n, (uint32_t) arr_info.length));
@@ -508,7 +533,8 @@ namespace GGUFMeta {
     bool llama_model_loader::get_key_or_arr(enum llm_kv kid, uint32_t & result, bool required) {
         const std::string key = llm_kv(kid);
 
-        const int id = gguf_find_key(metadata, key.c_str());
+        const gguf_context * ctx = kv_ctx_for(metadata, metadata_adapter, key);
+        const int id = gguf_find_key(ctx, key.c_str());
 
         if (id < 0) {
             if (required) {
@@ -518,7 +544,7 @@ namespace GGUFMeta {
         }
 
         // throw and error if type is an array
-        if (gguf_get_kv_type(metadata, id) == GGUF_TYPE_ARRAY) {
+        if (gguf_get_kv_type(ctx, id) == GGUF_TYPE_ARRAY) {
             if (required) {
                 throw std::runtime_error(format("expected scalar, found array for key: %s", key.c_str()));
             }
@@ -547,8 +573,11 @@ llama_model_loader::llama_model_loader(
         bool no_alloc,
         bool load_mtp,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
-        : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        const char * loop_adapter_path_p)
+        : metadata(meta),
+          loop_adapter_path(loop_adapter_path_p != nullptr ? loop_adapter_path_p : ""),
+          set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
     int trace = 0;
     if (getenv("LLAMA_TRACE")) {
         trace = atoi(getenv("LLAMA_TRACE"));
@@ -759,6 +788,69 @@ llama_model_loader::llama_model_loader(
         }
         if (files.size() > 1) {
             LLAMA_LOG_INFO("%s: additional %zu GGUFs metadata loaded.\n", __func__, files.size() - 1);
+        }
+
+        // optional loop adapter sidecar: tensors and loop.* metadata in a separate GGUF
+        if (!loop_adapter_path.empty()) {
+            struct ggml_context * ctx_adapter = NULL;
+            struct gguf_init_params adapter_params = {
+                /*.no_alloc = */ true,
+                /*.ctx      = */ &ctx_adapter,
+            };
+            gguf_context_ptr adapter_ptr { gguf_init_from_file(loop_adapter_path.c_str(), adapter_params) };
+            ggml_context_ptr ctx_adapter_ptr(ctx_adapter);
+            if (!adapter_ptr) {
+                throw std::runtime_error(format("%s: failed to load loop adapter GGUF from %s", __func__, loop_adapter_path.c_str()));
+            }
+
+            const int kid_arch = gguf_find_key(adapter_ptr.get(), "general.architecture");
+            if (kid_arch < 0 || gguf_get_kv_type(adapter_ptr.get(), kid_arch) != GGUF_TYPE_STRING) {
+                throw std::runtime_error(format("loop adapter %s: missing general.architecture", loop_adapter_path.c_str()));
+            }
+            const std::string adapter_arch = gguf_get_val_str(adapter_ptr.get(), kid_arch);
+            if (adapter_arch != arch_name) {
+                throw std::runtime_error(format("loop adapter %s: architecture is '%s', but the model is '%s'",
+                                                loop_adapter_path.c_str(), adapter_arch.c_str(), arch_name.c_str()));
+            }
+
+            const int kid_split = gguf_find_key(adapter_ptr.get(), llm_kv(LLM_KV_SPLIT_COUNT).c_str());
+            if (kid_split >= 0) {
+                uint64_t n_split_adapter = 1;
+                switch (gguf_get_kv_type(adapter_ptr.get(), kid_split)) {
+                    case GGUF_TYPE_UINT8:  n_split_adapter = gguf_get_val_u8 (adapter_ptr.get(), kid_split); break;
+                    case GGUF_TYPE_UINT16: n_split_adapter = gguf_get_val_u16(adapter_ptr.get(), kid_split); break;
+                    case GGUF_TYPE_UINT32: n_split_adapter = gguf_get_val_u32(adapter_ptr.get(), kid_split); break;
+                    case GGUF_TYPE_UINT64: n_split_adapter = gguf_get_val_u64(adapter_ptr.get(), kid_split); break;
+                    case GGUF_TYPE_INT8:   n_split_adapter = gguf_get_val_i8 (adapter_ptr.get(), kid_split); break;
+                    case GGUF_TYPE_INT16:  n_split_adapter = gguf_get_val_i16(adapter_ptr.get(), kid_split); break;
+                    case GGUF_TYPE_INT32:  n_split_adapter = gguf_get_val_i32(adapter_ptr.get(), kid_split); break;
+                    case GGUF_TYPE_INT64:  n_split_adapter = gguf_get_val_i64(adapter_ptr.get(), kid_split); break;
+                    default:
+                        throw std::runtime_error(format("loop adapter %s: %s must be an integer",
+                                                        loop_adapter_path.c_str(), llm_kv(LLM_KV_SPLIT_COUNT).c_str()));
+                }
+                if (n_split_adapter > 1) {
+                    throw std::runtime_error(format("loop adapter %s: split models are not supported (%s = %" PRIu64 ")",
+                                                    loop_adapter_path.c_str(), llm_kv(LLM_KV_SPLIT_COUNT).c_str(), n_split_adapter));
+                }
+            }
+
+            files.emplace_back(new llama_file(loop_adapter_path.c_str(), "rb", use_direct_io));
+            contexts.emplace_back(std::move(ctx_adapter_ptr));
+            metadata_adapter_ptr = std::move(adapter_ptr);
+            metadata_adapter = metadata_adapter_ptr.get();
+
+            const uint16_t adapter_idx = files.size() - 1;
+            for (ggml_tensor * cur = ggml_get_first_tensor(ctx_adapter); cur; cur = ggml_get_next_tensor(ctx_adapter, cur)) {
+                const std::string tensor_name = cur->name;
+                if (weights_map.find(tensor_name) != weights_map.end()) {
+                    throw std::runtime_error(format("invalid loop adapter: tensor '%s' is already in the model", tensor_name.c_str()));
+                }
+                n_elements += ggml_nelements(cur);
+                n_bytes    += ggml_nbytes(cur);
+                weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), adapter_idx, metadata_adapter, cur));
+            }
+            LLAMA_LOG_INFO("%s: loop adapter %s loaded (%lld tensors)\n", __func__, loop_adapter_path.c_str(), (long long) gguf_get_n_tensors(metadata_adapter));
         }
     } else if (file != nullptr) {
         struct ggml_context * ctx = NULL;
