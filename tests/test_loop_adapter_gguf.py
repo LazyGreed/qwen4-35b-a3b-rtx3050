@@ -14,6 +14,7 @@ Self-contained: builds its own fixtures, no model files needed.
 
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -215,6 +216,156 @@ def test_sidecar_writes_checkpoint_identity(tmp_path):
     print(f"  sidecar identity: {got}")
 
 
+SCRIPT = os.path.join(os.path.dirname(__file__), "..", "tools", "loop_adapter_gguf.py")
+
+
+def source_shards(root, alignment=64):
+    """Two GGUF shards of mixed tensor types; alignment declared only in the first."""
+    rng = np.random.default_rng(7)
+    f32 = rng.standard_normal((3, 4), dtype=np.float32)
+    f16 = rng.standard_normal((5, 2)).astype(np.float16)
+    q = gguf.quants.quantize(rng.standard_normal((2, 64)).astype(np.float32), gguf.GGMLQuantizationType.Q8_0)
+    paths = [os.path.join(root, "src-00001-of-00002.gguf"), os.path.join(root, "src-00002-of-00002.gguf")]
+
+    w = gguf.GGUFWriter(paths[0], "qwen4exp")
+    w.add_string("general.name", "tiny-src")
+    w.add_custom_alignment(alignment)
+    w.add_uint32("qwen4exp.block_count", 2)
+    w.add_uint32("qwen4exp.hyper_connection.low_rank", 8)
+    w.add_tensor("blk.0.attn_q.weight", f32)
+    w.add_tensor("blk.0.ffn_down.weight", f16)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+    w = gguf.GGUFWriter(paths[1], "qwen4exp")
+    w.add_string("general.name", "tiny-src")
+    w.add_tensor("blk.1.attn_q.weight", q, raw_shape=(2, q.shape[-1]), raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return paths
+
+
+def build_export(root, alignment=64, passes=2, hc_lr=8):
+    src_dir = os.path.join(root, "src")
+    os.makedirs(src_dir)
+    srcs = source_shards(src_dir, alignment)
+    adir, cfg, _ = adapter_fixture(root)
+    out = os.path.join(root, "out.gguf")
+    p = subprocess.run(
+        [sys.executable, SCRIPT, "--src", src_dir, "--adapter", adir,
+         "--passes", str(passes), "--out", out],
+        capture_output=True, text=True,
+    )
+    assert p.returncode == 0, p.stderr
+    return srcs, adir, cfg, out
+
+
+def adapter_expected(tensors, cfg, passes, hc_lr):
+    """The sidecar layout, rebuilt from safetensors without calling the converter."""
+    def pad(m, axis):
+        if m.shape[axis] == hc_lr:
+            return m
+        widths = [(0, 0)] * m.ndim
+        widths[axis] = (0, hc_lr - m.shape[axis])
+        return np.pad(m, widths)
+
+    def a(name):
+        return np.ascontiguousarray(pad(tensors[name], 1).T)
+
+    def b(name):
+        return np.ascontiguousarray(pad(tensors[name], 0).T)
+
+    def v(name):
+        return tensors[name].reshape(-1)
+
+    cs = int(cfg["core_start"])
+    exp = {
+        f"blk.{cs}.loop_we.norm_s.weight": v("workspace_entry.norm_s.weight"),
+        f"blk.{cs}.loop_we.norm_a.weight": v("workspace_entry.norm_a.weight"),
+        f"blk.{cs}.loop_we.a.weight":      a("workspace_entry.entry_a_t"),
+        f"blk.{cs}.loop_we.b.weight":      b("workspace_entry.entry_b_t"),
+    }
+    for p in range(1, passes):
+        exp[f"blk.{cs}.loop_we.gs.p{p}"] = v(f"pass.{p}.workspace_entry.gs_tanh")
+        exp[f"blk.{cs}.loop_we.gm.p{p}"] = v(f"pass.{p}.workspace_entry.gm_tanh")
+    for il in cfg["mixer_layers"]:
+        exp[f"blk.{il}.loop_mixer.norm.weight"] = v(f"mixer.{il}.norm.weight")
+        exp[f"blk.{il}.loop_mixer.a.weight"]    = a(f"mixer.{il}.mix_a_t")
+        exp[f"blk.{il}.loop_mixer.b.weight"]    = b(f"mixer.{il}.mix_b_t")
+        for p in range(1, passes):
+            exp[f"blk.{il}.loop_mixer.gamma.p{p}"]  = v(f"pass.{p}.mixer.{il}.gamma_tanh")
+            exp[f"blk.{il}.loop_mixer.dkappa.p{p}"] = v(f"pass.{p}.mixer.{il}.one_plus_dkappa_tanh")
+    return exp
+
+
+def expected_export(srcs, adir, cfg, passes, hc_lr):
+    exp = {}
+    for path in srcs:
+        for t in gguf.GGUFReader(path).tensors:
+            exp[t.name] = np.asarray(t.data)
+    st = load_safetensors(os.path.join(adir, "loop_adapter_mlx.safetensors"))
+    exp.update(adapter_expected(st, cfg, passes, hc_lr))
+    return exp
+
+
+def assert_tensors_exact(path, expected):
+    """Every tensor byte-for-byte, and every alignment gap zero-filled."""
+    r = gguf.GGUFReader(path)
+    got = {t.name: t for t in r.tensors}
+    assert set(got) == set(expected), (
+        f"tensor set differs: missing {sorted(set(expected) - set(got))}, extra {sorted(set(got) - set(expected))}")
+    for name in sorted(expected):
+        data = np.asarray(got[name].data)
+        want = expected[name]
+        assert data.dtype == want.dtype and data.shape == want.shape, \
+            f"{name}: {data.dtype}{data.shape} != {want.dtype}{want.shape}"
+        if data.tobytes() != want.tobytes():
+            bad = int(np.flatnonzero(np.frombuffer(data.tobytes(), np.uint8)
+                                    != np.frombuffer(want.tobytes(), np.uint8))[0])
+            raise AssertionError(
+                f"{name}: byte {bad} differs "
+                f"(0x{data.tobytes()[bad]:02x} != 0x{want.tobytes()[bad]:02x})")
+    raw = np.memmap(path, dtype=np.uint8, mode="r")
+    ordered = sorted(r.tensors, key=lambda t: t.data_offset)
+    for i, t in enumerate(ordered):
+        end = ordered[i + 1].data_offset if i + 1 < len(ordered) else raw.nbytes
+        assert not raw[t.data_offset + t.n_bytes:end].any(), f"{t.name}: nonzero alignment padding"
+    return len(expected)
+
+
+def test_export_byte_exact(tmp_path):
+    """Re-read the export and compare every tensor against independently read sources."""
+    tmp = str(tmp_path)
+    passes, hc_lr = 2, 8
+    srcs, adir, cfg, out = build_export(tmp, alignment=64, passes=passes, hc_lr=hc_lr)
+    r = gguf.GGUFReader(out)
+    assert r.alignment == 64, f"general.alignment {r.alignment} != 64"
+    expected = expected_export(srcs, adir, cfg, passes, hc_lr)
+    n = assert_tensors_exact(out, expected)
+    print(f"  export byte-exact: {n} tensors, alignment {r.alignment}")
+
+    bad = os.path.join(tmp, "bad.gguf")
+    shutil.copyfile(out, bad)
+    t = r.tensors[0]
+    off = t.data_offset + t.n_bytes // 2
+    with open(bad, "r+b") as f:
+        f.seek(off)
+        b = f.read(1)[0]
+        f.seek(off)
+        f.write(bytes([b ^ 0xFF]))
+    try:
+        assert_tensors_exact(bad, expected)
+    except AssertionError as e:
+        assert t.name in str(e), e
+        print(f"  corruption detected: {e}")
+    else:
+        raise AssertionError("corrupted tensor was accepted")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         print("loop_adapter_gguf tests")
@@ -224,6 +375,7 @@ def main():
         test_truncated_adapter_is_rejected(tmp)
         test_missing_adapter_config_is_rejected(tmp)
         test_sidecar_writes_checkpoint_identity(tmp)
+        test_export_byte_exact(tmp)
     print("all passed")
     return 0
 

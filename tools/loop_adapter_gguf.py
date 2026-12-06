@@ -246,13 +246,21 @@ def main():
     writer = gguf.GGUFWriter(args.out, arch, endianess=gguf.GGUFEndian.LITTLE)
     # every source field, in order, with its original type
     seen = set()
+    alignment = None
     for r in readers:
         for key, field in r.fields.items():
-            if key in seen or key in ("split.no", "split.count"):
+            if key in seen or key.startswith("GGUF.") or key in ("split.no", "split.count"):
                 continue
             seen.add(key)
+            if key == "general.alignment":
+                # copied as a plain key this would make the reader skip padding
+                # the writer never wrote; set it on the writer instead
+                alignment = int(field.contents())
+                continue
             sub = field.types[-1] if field.types[0] == gguf.GGUFValueType.ARRAY else None
             writer.add_key_value(key, field.contents(), vtype=field.types[0], sub_type=sub)
+    if alignment is not None:
+        writer.add_custom_alignment(alignment)
     writer.add_uint32(f"{arch}.loop.n_passes", args.passes)
     writer.add_uint32(f"{arch}.loop.core_start", int(cfg["core_start"]))
     writer.add_uint32(f"{arch}.loop.core_end", int(cfg["core_end"]))
