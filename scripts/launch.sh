@@ -7,8 +7,8 @@
 # balanced : 5 expert layers in VRAM, 32K context, MTP speculative decoding
 # quality  : 3 expert layers in VRAM, 64K context, MTP speculative decoding
 #
-# Every flag below was checked against the pinned llama.cpp build (b13005,
-# see build.sh). See README.md for the measurements behind the choices.
+# Every flag below was checked against the vendored llama.cpp engine
+# (engines/llama.cpp, see build.sh). See README.md for the measurements behind the choices.
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 BIN=$LLAMA_BUILD/bin/llama-server

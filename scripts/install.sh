@@ -4,7 +4,7 @@
 #
 #   git clone <this repo> qwen4 && cd qwen4 && scripts/install.sh
 #
-# Steps: check the machine, build llama.cpp, download the model, smoke-test the
+# Steps: check the machine, build the vendored llama.cpp, download the model, smoke-test the
 # API. Everything lands in $QWEN4_ROOT (default $HOME/qwen4).
 # Re-running is safe: each step is skipped when already done.
 set -euo pipefail
@@ -31,7 +31,7 @@ if [ "${free_gib:-0}" -lt 40 ]; then
     echo "  WARN only ${free_gib} GiB free at $QWEN4_ROOT, the model needs ~27 GiB" >&2
 fi
 
-echo "== build llama.cpp =="
+echo "== build vendored llama.cpp =="
 if [ -x "$LLAMA_BUILD/bin/llama-server" ]; then
     "$LLAMA_BUILD/bin/llama-server" --version | head -1 | sed 's/^/  /'
 else
