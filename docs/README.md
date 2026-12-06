@@ -2,13 +2,7 @@
 
 New here? Follow this reading path from top to bottom—every guide explains *why* each optimization matters in plain English before diving into code and measurements.
 
-```mermaid
-flowchart TD
-    A["1. Root README.md\nQuick Start, 256K Architecture & Speed Chart"] --> B["2. benchmarking.md\nHow We Measure Speed, VRAM, Swap & Quality"]
-    B --> C["3. g02-memory-pressure.md\n20 GB RAM, ZRAM & Page-Cache Behavior"]
-    C --> D["4. qwen4-port.md\nVendored llama.cpp & Kinetic CUDA Engine Status"]
-    D --> E["5. Deep-Dive Research\nCompact Formats, Looped T=3, Mubit & Strata"]
-```
+![Documentation Reading Path](assets/docs-map.svg)
 
 ## Guide Index
 

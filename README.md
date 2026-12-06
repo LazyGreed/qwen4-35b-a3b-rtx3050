@@ -23,26 +23,7 @@
 
 If you are completely new to local AI, a normal 57-billion-parameter model takes **~114 GB of GPU memory** (two $30,000 datacenter GPUs). **Qwen4-35B-A3B** + this repo's tuning splits the model cleanly across the three tiers of memory your laptop already has:
 
-```mermaid
-flowchart LR
-    subgraph GPU["🟢 RTX 3050 Laptop GPU — 5.63 / 5.83 GB Used (195 MiB Free)"]
-        A["Attention & GDN Layers\n(Fast core math)"]
-        B["256K KV Memory Cache\n(4-bit q4_0 = 1.41 GiB)"]
-        C["DFlash2 Q8_0 Drafter\n(412 MiB — guesses 3 tokens ahead)"]
-        D["Hot MoE Expert Cache\n(512 MiB — hottest experts pinned)"]
-    end
-
-    subgraph RAM["🔵 System RAM — 20 GB DDR5 (~13.5 GB Available)"]
-        E["GSQ-RCO-IQ3_XXS Experts\n(15.54 GB — only 8 of 256 active/token)"]
-    end
-
-    subgraph SSD["🟣 NVMe SSD — O_DIRECT Zero-RAM Streaming"]
-        F["20.5B N-Gram Memory Table\n(39 GiB BF16 — 16 tiny rows/token)"]
-    end
-
-    GPU <-->|"PCIe (cached misses only)"| RAM
-    RAM <-->|"O_DIRECT mmap (zero swap thrash)"| SSD
-```
+![How a 57B Frontier Model Fits on a 6 GB Laptop GPU](docs/assets/architecture-6gb.svg)
 
 **In plain English — the 4 tricks that make this fast:**
 1. **Only 3B parameters wake up per word:** Even though Qwen4 has 256 specialist sub-networks ("experts"), each word only uses **8 experts** — so CPU RAM only reads ~1.2 GB per token instead of 35 GB.
@@ -92,13 +73,7 @@ Open `http://127.0.0.1:8080` in your browser for the built-in chat UI, or point 
 
 All measurements below are **full `262,144`-token context** with `max_tokens=32768` on the exact same RTX 3050 6 GB laptop:
 
-```mermaid
-xychart-beta
-    title "Warm Decode Speed at Full 256K Context (RTX 3050 6 GB, tok/s — Higher is Better)"
-    x-axis ["UD-IQ3_XXS + MTP", "GSQ-RCO + DFlash2", "GSQ-RCO + MTP", "GSQ-RCO + MTP + mc320", "GSQ-RCO + DFlash2 + mc512"]
-    y-axis "Tokens / Second" 0 --> 28
-    bar [6.42, 15.59, 16.07, 21.64, 25.07]
-```
+![Warm Decode Speed at Full 256K Context on RTX 3050 6 GB](docs/assets/speed-256k.svg)
 
 | Stack (`-c 262144`, `q4_0` KV) | VRAM Used (Free) | Cold `tg` | Warm `tg` | Accept Rate | Speedup |
 | :--- | :--- | :---: | :---: | :---: | :---: |
