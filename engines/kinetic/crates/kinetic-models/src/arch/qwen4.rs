@@ -320,6 +320,10 @@ fn engram<'a>(
     let mut probe = vec![0.0; hp.embd_per_layer];
     kinetic_quant::dequantize_row(table.ty, table.data, 0, &mut probe)
         .map_err(|e| LoadError(format!("per_layer_token_embd.weight: {e}")))?;
+    let table = crate::blocks::EngramTable::open_direct_or_memory(
+        l.tensor_location("per_layer_token_embd.weight"),
+        table,
+    );
     Ok(Some(Engram {
         table,
         n_heads: (hp.ngram_size - 1) * hp.heads_per_ngram,

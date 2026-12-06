@@ -23,7 +23,7 @@ pub(crate) use attention::KvStore;
 pub use attention::{Attention, Gate, KvCache, KvType, Rope, RopeLayout, SharedKv};
 pub use delta_net::{DeltaNet, DeltaNetState, OutputGate};
 pub use depth::{mix, Control};
-pub use engram::{Engram, EngramLayer, EngramState};
+pub use engram::{Engram, EngramLayer, EngramState, EngramTable};
 pub use folding::Folding;
 pub use hyper::Hyper;
 pub use mamba2::{Mamba2, Mamba2State};

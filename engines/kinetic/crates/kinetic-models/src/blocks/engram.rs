@@ -2,8 +2,150 @@
 //! table, and one layer folds the gathered rows into the residual streams
 //! through a gated bottleneck and a dilated depthwise convolution.
 
+use std::path::Path;
+
 use kinetic_cpu::{matmul, rms_norm, sigmoid, silu};
-use kinetic_quant::{dequantize_row, Matrix};
+use kinetic_quant::{dequantize_row, Matrix, TensorType};
+
+/// Backing store for the shared engram embedding table: either the mapped
+/// GGUF slice or a Linux `O_DIRECT` file descriptor that bypasses the OS page
+/// cache so multi-gigabyte engram lookups never evict MoE weights from RAM.
+pub enum EngramTable<'a> {
+    Memory(Matrix<'a>),
+    #[cfg(target_os = "linux")]
+    Direct {
+        file: std::fs::File,
+        base_offset: u64,
+        ty: TensorType,
+        row_bytes: usize,
+        fallback: Matrix<'a>,
+    },
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C, align(4096))]
+struct AlignedPageBuf([u8; 8192]);
+
+impl<'a> EngramTable<'a> {
+    /// Opens an `O_DIRECT` reader when backed by a file on a filesystem that
+    /// supports direct I/O; otherwise falls back to the mapped `Matrix`.
+    pub fn open_direct_or_memory(
+        location: Option<(&Path, u64)>,
+        fallback: Matrix<'a>,
+    ) -> Self {
+        #[cfg(target_os = "linux")]
+        if let Some((path, base_offset)) = location {
+            let blen = fallback.ty.block_len();
+            if fallback.cols.is_multiple_of(blen) {
+                let row_bytes = fallback.cols / blen * fallback.ty.block_bytes();
+                if row_bytes > 0 && row_bytes <= 4096 {
+                    if let Some(direct) =
+                        Self::try_open_direct(path, base_offset, fallback, row_bytes)
+                    {
+                        return direct;
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = location;
+        EngramTable::Memory(fallback)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_open_direct(
+        path: &Path,
+        base_offset: u64,
+        fallback: Matrix<'a>,
+        row_bytes: usize,
+    ) -> Option<Self> {
+        use std::fs::OpenOptions;
+        use std::os::unix::fs::{FileExt, OpenOptionsExt};
+
+        // O_DIRECT on Linux x86_64/riscv/loongarch is 0x4000; on aarch64 it is 0x10000.
+        #[cfg(target_arch = "aarch64")]
+        const O_DIRECT: i32 = 0x10000;
+        #[cfg(not(target_arch = "aarch64"))]
+        const O_DIRECT: i32 = 0x4000;
+
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_DIRECT)
+            .open(path)
+            .ok()?;
+
+        // Probe a single aligned 4 KiB read to confirm the filesystem supports O_DIRECT
+        // (e.g. tmpfs rejects O_DIRECT with EINVAL).
+        let aligned = base_offset & !4095u64;
+        let mut buf = AlignedPageBuf([0u8; 8192]);
+        let n = file.read_at(&mut buf.0[..4096], aligned).ok()?;
+        let delta = (base_offset - aligned) as usize;
+        if n < delta + row_bytes.min(4096 - delta) {
+            return None;
+        }
+        Some(EngramTable::Direct {
+            file,
+            base_offset,
+            ty: fallback.ty,
+            row_bytes,
+            fallback,
+        })
+    }
+
+    /// True when reads bypass the OS page cache via `O_DIRECT`.
+    #[cfg(test)]
+    pub fn is_direct(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if matches!(self, EngramTable::Direct { .. }) {
+            return true;
+        }
+        false
+    }
+
+    /// Dequantizes row `row` into `dst`.
+    pub fn dequantize_row(&self, row: usize, dst: &mut [f32]) {
+        match self {
+            EngramTable::Memory(m) => {
+                dequantize_row(m.ty, m.data, row, dst)
+                    .expect("the engram table type was checked at load");
+            }
+            #[cfg(target_os = "linux")]
+            EngramTable::Direct {
+                file,
+                base_offset,
+                ty,
+                row_bytes,
+                fallback,
+            } => {
+                use std::os::unix::fs::FileExt;
+                let off = base_offset + (row as u64) * (*row_bytes as u64);
+                let aligned = off & !4095u64;
+                let delta = (off - aligned) as usize;
+                let read_len = (delta + *row_bytes + 4095) & !4095;
+                let mut buf = AlignedPageBuf([0u8; 8192]);
+                let mut got = 0usize;
+                while got < delta + *row_bytes {
+                    match file.read_at(&mut buf.0[got..read_len], aligned + got as u64) {
+                        Ok(0) => break,
+                        Ok(n) => got += n,
+                        Err(_) => {
+                            dequantize_row(fallback.ty, fallback.data, row, dst)
+                                .expect("the engram table type was checked at load");
+                            return;
+                        }
+                    }
+                }
+                if got >= delta + *row_bytes {
+                    dequantize_row(*ty, &buf.0[delta..delta + *row_bytes], 0, dst)
+                        .expect("the engram table type was checked at load");
+                } else {
+                    dequantize_row(fallback.ty, fallback.data, row, dst)
+                        .expect("the engram table type was checked at load");
+                }
+            }
+        }
+    }
+}
 
 /// One layer's weights for folding the engram rows into the streams.
 pub struct EngramLayer<'a> {
@@ -22,7 +164,7 @@ pub struct EngramLayer<'a> {
 /// The shared engram table and the layer that reads it.
 pub struct Engram<'a> {
     /// `head_dim` values per row, one row per hashed token id.
-    pub table: Matrix<'a>,
+    pub table: EngramTable<'a>,
     /// `(ngram - 1) * heads_per_ngram` rows are gathered per token.
     pub n_heads: usize,
     pub head_dim: usize,
@@ -225,8 +367,7 @@ impl Engram<'_> {
             let ctx = context(&state.tokens, start + t, self.ngram, self.eos);
             for (h, row) in self.rows(&ctx).into_iter().enumerate() {
                 let dst = &mut emb[(t * nh + h) * hd..][..hd];
-                dequantize_row(self.table.ty, self.table.data, row as usize, dst)
-                    .expect("the engram table type was checked at load");
+                self.table.dequantize_row(row as usize, dst);
             }
         }
 
@@ -318,7 +459,7 @@ mod tests {
     fn apply_gathers_hashes_and_folds_them_into_the_stream() {
         // one stream of two values, one head, a bigram window
         let engram = Engram {
-            table: matrix(&[1.0, 0.0, 0.0, 1.0], 2, 2),
+            table: EngramTable::Memory(matrix(&[1.0, 0.0, 0.0, 1.0], 2, 2)),
             n_heads: 1,
             head_dim: 2,
             ngram: 2,
@@ -378,5 +519,38 @@ mod tests {
         assert_eq!(context(&[1, 3, 4], 2, 3, EOS), [4, 3, 3]);
         // reaching past the start reads EOS
         assert_eq!(context(&[7, 8], 1, 4, EOS), [8, 7, 3, 3]);
+    }
+
+    #[test]
+    fn direct_table_matches_memory_table_bit_for_bit() {
+        // Build a 200-row F32 table (64 dims = 256 bytes/row = 51,200 bytes)
+        // starting at an unaligned base offset (128 bytes) so rows straddle
+        // 4 KiB sector boundaries.
+        let (rows, cols, base_off) = (200usize, 64usize, 128usize);
+        let mut raw = vec![0u8; base_off + rows * cols * 4];
+        for r in 0..rows {
+            for c in 0..cols {
+                let v = (r as f32) * 0.25 - (c as f32) * 0.125;
+                let off = base_off + (r * cols + c) * 4;
+                raw[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        // Write to a real disk path (not tmpfs) so O_DIRECT activates on Linux.
+        let path = std::env::current_dir()
+            .unwrap()
+            .join(format!(".engram_direct_test_{}.bin", std::process::id()));
+        std::fs::write(&path, &raw).unwrap();
+        let mem = Matrix::new(TensorType::F32, &raw[base_off..], rows, cols);
+        let table = EngramTable::open_direct_or_memory(Some((&path, base_off as u64)), mem);
+        #[cfg(target_os = "linux")]
+        assert!(table.is_direct(), "expected O_DIRECT on disk-backed test file");
+        for r in [0, 1, 15, 16, 17, 127, 199] {
+            let mut got = vec![0.0f32; cols];
+            let mut want = vec![0.0f32; cols];
+            table.dequantize_row(r, &mut got);
+            dequantize_row(TensorType::F32, &raw[base_off..], r, &mut want).unwrap();
+            assert_eq!(got, want, "row {r} mismatch");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

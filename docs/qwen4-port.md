@@ -108,8 +108,7 @@ The capital of France is **Paris**.
 
 ## Next slices
 
-1. **`O_DIRECT` engram reader** so 10.73 GiB of shard-2 engram rows bypass the Linux page cache and never evict MoE weights.
-2. **MTP on the GPU backends**, which currently reject multi-stream
+1. **MTP on the GPU backends**, which currently reject multi-stream
    prediction blocks.
 
 ## Notes

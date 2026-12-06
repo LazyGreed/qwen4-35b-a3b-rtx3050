@@ -26,6 +26,11 @@ impl<'a> Loader<'a> {
         self.file.header()
     }
 
+    pub fn tensor_location(&self, name: &str) -> Option<(&'a std::path::Path, u64)> {
+        let t = self.header().tensor(name)?;
+        self.file.tensor_location(t)
+    }
+
     pub fn hparam(&self, key: &str) -> Result<&'a Value, LoadError> {
         self.read.borrow_mut().insert(key.to_string());
         self.header()

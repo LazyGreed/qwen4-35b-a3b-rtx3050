@@ -227,6 +227,12 @@ pub trait TensorSource {
 
     /// The bytes of a tensor listed in [`TensorSource::header`].
     fn tensor_data(&self, tensor: &TensorInfo) -> &[u8];
+
+    /// Optional backing file path and byte offset for direct (`O_DIRECT`) reads
+    /// of large tables that should bypass the OS page cache.
+    fn tensor_location(&self, _tensor: &TensorInfo) -> Option<(&Path, u64)> {
+        None
+    }
 }
 
 impl TensorSource for GgufFile {
@@ -237,22 +243,32 @@ impl TensorSource for GgufFile {
     fn tensor_data(&self, tensor: &TensorInfo) -> &[u8] {
         GgufFile::tensor_data(self, tensor)
     }
+
+    fn tensor_location(&self, tensor: &TensorInfo) -> Option<(&Path, u64)> {
+        self.path.as_deref().map(|p| (p, tensor.offset))
+    }
 }
 
 /// A GGUF file mapped into memory.
 pub struct GgufFile {
     header: Gguf,
     map: Mmap,
+    path: Option<std::path::PathBuf>,
 }
 
 impl GgufFile {
     pub fn open(path: impl AsRef<Path>) -> Result<GgufFile, Error> {
+        let path = path.as_ref();
         let file = File::open(path)?;
         // SAFETY: the map is read-only. Another process truncating the file
         // while it is mapped is outside what any mmap-based loader can guard.
         let map = unsafe { Mmap::map(&file)? };
         let header = Gguf::parse(&map)?;
-        Ok(GgufFile { header, map })
+        Ok(GgufFile {
+            header,
+            map,
+            path: Some(path.to_path_buf()),
+        })
     }
 
     /// Reads the whole file into memory instead of mapping it, as
@@ -265,7 +281,11 @@ impl GgufFile {
         std::io::Read::read_exact(&mut file, &mut map[..len])?;
         let map = map.make_read_only()?;
         let header = Gguf::parse(&map[..len])?;
-        Ok(GgufFile { header, map })
+        Ok(GgufFile {
+            header,
+            map,
+            path: None,
+        })
     }
 
     /// Keeps the file's pages in RAM, so the system never swaps them out.
