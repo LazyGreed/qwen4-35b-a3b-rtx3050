@@ -2,7 +2,7 @@
 # Launch Qwen4-35B-A3B as an OpenAI-compatible API server on this laptop
 # (RTX 3050 Laptop 6 GB SM 8.6, i5-12450HX, 20 GB RAM).
 #
-# Usage: launch.sh [fast|balanced|quality|256k] [extra llama-server args...]
+# Usage: launch.sh [fast|balanced|quality|256k|256k-mtp] [extra llama-server args...]
 #
 # fast     : 6 expert layers in VRAM, 16K context, q8_0 KV, MTP speculative decoding
 # balanced : 4 expert layers in VRAM, 32K context, q8_0 KV, MTP speculative decoding
@@ -41,6 +41,8 @@ case "$PROFILE" in
     common+=( -ngl 99 -ncmoe 38 -c 65536 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2 ) ;;
   256k)
     common+=( -ngl 99 -ncmoe 38 -c 262144 -ctk q4_0 -ctv q4_0 --no-warmup ) ;;
+  256k-mtp)
+    common+=( -ngl 99 -ncmoe 41 -c 262144 -ctk q4_0 -ctv q4_0 --spec-type draft-mtp --spec-draft-n-max 2 -ctkd q4_0 -ctvd q4_0 --no-warmup ) ;;
   *)
     echo "unknown profile: $PROFILE" >&2
     exit 1 ;;

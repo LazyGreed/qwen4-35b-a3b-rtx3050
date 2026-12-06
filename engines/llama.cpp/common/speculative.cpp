@@ -3245,6 +3245,9 @@ common_speculative_init_result::common_speculative_init_result(
 
     if (spec_mtp) {
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        // MTP only evaluates small draft/catch-up batches; cap physical ubatch
+        // so its pp compute buffer fits alongside a 256K KV cache on 6 GB VRAM.
+        cparams.n_ubatch = std::min<uint32_t>(cparams.n_ubatch, 8);
     }
 
     // the draft context holds as many tokens per sequence as the target context
