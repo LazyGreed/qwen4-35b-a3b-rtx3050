@@ -10,12 +10,22 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
+#include <set>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -379,6 +389,10 @@ struct llama_moe_cache::impl {
     };
 
     static constexpr int64_t max_batch = 32;
+    static constexpr size_t  max_history = 64; // experts per layer kept for prefetch, bounds the madvise calls
+    static constexpr int64_t prefetch_max_tokens = 4; // decode-sized ubatches only: a prefill would evict the pages it still reads
+    static constexpr size_t  prefetch_max_bytes  = 64u << 20; // address range warmed per layer request, hard cap
+    static constexpr size_t  prefetch_max_ranges = 4096;      // remembered ranges, bounds the memory of the worker
 
     int32_t n_expert_used;
 
@@ -396,9 +410,28 @@ struct llama_moe_cache::impl {
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
 
+    // [n_layer] distinct experts selected in the last ubatch of each layer, sorted, for prefetch
+    std::vector<std::vector<int32_t>> last_ids;
+
     float    cpu_share = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
     int32_t  n_zero    = 0; // zero slots per group
+    int32_t  prefetch_depth = 0;
+
+#if defined(__linux__)
+    // the prefetch worker: the copy callback only enqueues, the madvise calls run here
+    // one request per layer, a newer request replaces the older one
+    std::thread             pf_thread;
+    std::mutex              pf_mutex;
+    std::condition_variable pf_cv;
+    std::map<int32_t, std::vector<int32_t>> pf_pending;
+    std::vector<uint64_t>   pf_gen; // [n_layer] bumped on each enqueue
+    bool                    pf_stop = false;
+
+    // worker only: the ranges already requested, skipped until evicted
+    std::set<std::pair<uintptr_t, uintptr_t>>   pf_done;
+    std::deque<std::pair<uintptr_t, uintptr_t>> pf_done_order;
+#endif
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
@@ -411,8 +444,10 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-            n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, int32_t prefetch_depth) :
+            n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
+            prefetch_depth(std::clamp(prefetch_depth, 0, 4)) {
+        last_ids.resize(model.layers.size());
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -727,6 +762,17 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+
+#if defined(__linux__)
+        if (prefetch_depth > 0) {
+            pf_gen.assign(layers.size(), 0);
+            pf_thread = std::thread(&impl::prefetch_main, this);
+        }
+#else
+        if (prefetch_depth > 0) {
+            LLAMA_LOG_WARN("%s: MoE prefetch is only implemented on Linux\n", __func__);
+        }
+#endif
     }
 
     // the device that caches layer il
@@ -773,6 +819,17 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+#if defined(__linux__)
+        if (pf_thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(pf_mutex);
+                pf_stop = true;
+                pf_pending.clear();
+            }
+            pf_cv.notify_all();
+            pf_thread.join();
+        }
+#endif
         log_stats();
         if (trace != nullptr) {
             fclose(trace);
@@ -967,8 +1024,141 @@ struct llama_moe_cache::impl {
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
 
+        if (prefetch_depth > 0) {
+            std::vector<int32_t> & hist = last_ids[il];
+            hist.assign(g.lru.uniq.begin(), g.lru.uniq.end());
+            if (hist.size() > max_history) {
+                hist.resize(max_history);
+            }
+            std::sort(hist.begin(), hist.end());
+            // decode only: during a long prefill the requests would storm the page cache
+            if (n_tokens <= prefetch_max_tokens) {
+                prefetch_enqueue(il);
+            }
+        }
+
         return true;
     }
+
+    // warm the page cache of the experts that the next layers are likely to select
+    // the routing of adjacent tokens is stable, so the last ubatch is a cheap predictor
+    // the copy callback only enqueues here: the madvise calls run on the prefetch worker
+    void prefetch_enqueue(int32_t il) {
+#if defined(__linux__)
+        const int32_t last = std::min<int32_t>(il + prefetch_depth, (int32_t) layers.size() - 1);
+        if (il >= last) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(pf_mutex);
+        if (pf_stop) {
+            return;
+        }
+        for (int32_t j = il + 1; j <= last; ++j) {
+            const layer & l = layers[j];
+            if (l.ig < 0 || last_ids[j].empty()) {
+                continue;
+            }
+            // the slot map is read here, on the copy thread: the worker never touches it
+            const group & g = groups[l.ig];
+            const int32_t * slots = g.lru.slot_map[j];
+            std::vector<int32_t> req;
+            req.reserve(last_ids[j].size());
+            for (int32_t e : last_ids[j]) {
+                if (slots != nullptr && slots[e] < g.n_slots) {
+                    continue; // already in the MoE cache
+                }
+                req.push_back(e);
+            }
+            pf_gen[j]++;
+            if (req.empty()) {
+                pf_pending.erase(j); // nothing left to warm, drop the older request
+            } else {
+                pf_pending[j] = std::move(req); // newest request replaces the older one
+            }
+        }
+        pf_cv.notify_one();
+#else
+        GGML_UNUSED(il);
+#endif
+    }
+
+#if defined(__linux__)
+    void prefetch_main() {
+        for (;;) {
+            std::unique_lock<std::mutex> lk(pf_mutex);
+            pf_cv.wait(lk, [&] { return pf_stop || !pf_pending.empty(); });
+            if (pf_stop) {
+                return;
+            }
+            // the next layer first: it is needed soonest
+            auto it = pf_pending.begin();
+            const int32_t j = it->first;
+            const uint64_t gen = pf_gen[j];
+            std::vector<int32_t> experts = std::move(it->second);
+            pf_pending.erase(it);
+            lk.unlock();
+            prefetch_layer(j, experts, gen);
+        }
+    }
+
+    void prefetch_remember(uintptr_t begin, uintptr_t end) {
+        if (pf_done.insert({ begin, end }).second) {
+            pf_done_order.emplace_back(begin, end);
+            if (pf_done_order.size() > prefetch_max_ranges) {
+                pf_done.erase(pf_done_order.front());
+                pf_done_order.pop_front();
+            }
+        }
+    }
+
+    void prefetch_layer(int32_t j, const std::vector<int32_t> & experts, uint64_t gen) {
+        const layer & l = layers[j];
+        if (l.ig < 0) {
+            return;
+        }
+        const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+        size_t budget = prefetch_max_bytes;
+        for (ggml_tensor * w : l.experts) {
+            {
+                std::lock_guard<std::mutex> lk(pf_mutex);
+                if (pf_stop || pf_gen[j] != gen) {
+                    return; // a newer request superseded this one
+                }
+            }
+            if (budget == 0) {
+                return;
+            }
+            // a device tensor has no host pages to warm
+            if (w->data == nullptr || w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
+                continue;
+            }
+            const size_t expert_size = w->nb[2];
+            uintptr_t begin = 0;
+            uintptr_t end   = 0;
+            auto issue = [&](uintptr_t s, uintptr_t t) {
+                if (s >= t || t - s > budget || pf_done.count({ s, t })) {
+                    return;
+                }
+                posix_madvise((void *) s, t - s, POSIX_MADV_WILLNEED);
+                budget -= t - s;
+                prefetch_remember(s, t);
+            };
+            for (int32_t e : experts) {
+                const uintptr_t addr = (uintptr_t) w->data + (size_t) e*expert_size;
+                const uintptr_t s = addr & ~(page - 1);
+                const uintptr_t t = (addr + expert_size + page - 1) & ~(page - 1);
+                if (s <= end) {
+                    end = std::max(end, t); // consecutive experts share pages
+                    continue;
+                }
+                issue(begin, end);
+                begin = s;
+                end   = t;
+            }
+            issue(begin, end);
+        }
+    }
+#endif
 
     void log_stats() const {
         auto log = [](const char * name, const stats & st) {
@@ -987,8 +1177,8 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, int32_t prefetch_depth) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, prefetch_depth)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
