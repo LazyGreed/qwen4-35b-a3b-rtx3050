@@ -792,6 +792,11 @@ llama_model_loader::llama_model_loader(
 
         // optional loop adapter sidecar: tensors and loop.* metadata in a separate GGUF
         if (!loop_adapter_path.empty()) {
+            // fingerprint the base checkpoint before the adapter tensors join the weights map
+            std::string base_name;
+            get_key(LLM_KV_GENERAL_NAME, base_name, false);
+            base_identity = format("%s|%zu|%" PRIu64, base_name.c_str(), weights_map.size(), n_elements);
+
             struct ggml_context * ctx_adapter = NULL;
             struct gguf_init_params adapter_params = {
                 /*.no_alloc = */ true,

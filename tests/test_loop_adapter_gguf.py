@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tools"))
 
 import gguf
 
-from loop_adapter_gguf import adapter_tensors, load_safetensors, pad_rank
+from loop_adapter_gguf import adapter_tensors, checkpoint_identity, load_safetensors, pad_rank, write_sidecar
 
 
 def roundtrip_kv(writer_kv, path):
@@ -39,7 +39,8 @@ def roundtrip_kv(writer_kv, path):
     return {k: r.get_field(k).contents() for k in r.fields if not k.startswith("GGUF.")}
 
 
-def test_metadata_roundtrip(tmp):
+def test_metadata_roundtrip(tmp_path):
+    tmp = str(tmp_path)
     V = gguf.GGUFValueType
     cases = [
         ("t.str",   "qwen4exp",            V.STRING,  None),
@@ -64,7 +65,8 @@ def test_metadata_roundtrip(tmp):
         print("  empty array rejected as expected")
 
 
-def test_quantized_shape_validation(tmp):
+def test_quantized_shape_validation(tmp_path):
+    tmp = str(tmp_path)
     """A Q8_0 row must be described in bytes; the block check must run."""
     rng = np.random.default_rng(0)
     ne0, ne1 = 64, 3                      # 64 elements = 2 blocks of 32
@@ -96,11 +98,10 @@ def test_quantized_shape_validation(tmp):
     print("  quantized byte-shape validation ok")
 
 
-def test_adapter_layout(tmp):
-    """The sidecar tensor equals the safetensors value, padded and transposed."""
-    adir = os.path.join(tmp, "adapter")
-    os.makedirs(adir)
-    hc_lr, r, d, hc = 8, 3, 4, 2
+def adapter_fixture(root, hc_lr=8, r=3, d=4, hc=2, drop=(), cfg_drop=()):
+    """Write a minimal adapter dir; returns (adir, cfg, tensors)."""
+    adir = os.path.join(root, "adapter")
+    os.makedirs(adir, exist_ok=True)
     tens = {
         "workspace_entry.norm_s.weight": np.arange(d * hc, dtype=np.float32),
         "workspace_entry.norm_a.weight": np.arange(d * hc, dtype=np.float32) + 1,
@@ -114,6 +115,8 @@ def test_adapter_layout(tmp):
         "pass.1.mixer.15.gamma_tanh":    np.arange(d * hc, dtype=np.float32) * 0.5,
         "pass.1.mixer.15.one_plus_dkappa_tanh": 1.0 + np.arange(d * hc, dtype=np.float32) * 0.25,
     }
+    for name in drop:
+        tens.pop(name)
     header, off = {}, 0
     blobs = []
     for name, arr in tens.items():
@@ -128,9 +131,18 @@ def test_adapter_layout(tmp):
         for b in blobs:
             f.write(b)
     cfg = {"core_start": 12, "core_end": 28, "mixer_layers": [15], "hc_count": hc, "hidden_size": d}
+    for key in cfg_drop:
+        cfg.pop(key)
     with open(os.path.join(adir, "loop_adapter_mlx.json"), "w") as f:
         json.dump(cfg, f)
+    return adir, cfg, tens
 
+
+def test_adapter_layout(tmp_path):
+    """The sidecar tensor equals the safetensors value, padded and transposed."""
+    tmp = str(tmp_path)
+    hc_lr, r, d, hc = 8, 3, 4, 2
+    adir, cfg, _ = adapter_fixture(tmp, hc_lr=hc_lr, r=r, d=d, hc=hc)
     out = adapter_tensors(adir, cfg, passes=2, hc_lr=hc_lr)
     loaded = load_safetensors(os.path.join(adir, "loop_adapter_mlx.safetensors"))
 
@@ -152,12 +164,66 @@ def test_adapter_layout(tmp):
     print(f"  adapter layout: {len(out)} tensors, rank padded {r}->{hc_lr}")
 
 
+def test_truncated_adapter_is_rejected(tmp_path):
+    """Dropping one pass tensor must be named, not silently skipped."""
+    adir, cfg, _ = adapter_fixture(str(tmp_path), drop=("pass.1.mixer.15.gamma_tanh",))
+    try:
+        adapter_tensors(adir, cfg, passes=2, hc_lr=8)
+    except SystemExit as e:
+        assert "pass.1.mixer.15.gamma_tanh" in str(e), e
+        print(f"  truncated adapter rejected: {e}")
+    else:
+        raise AssertionError("incomplete adapter was accepted")
+
+
+def test_missing_adapter_config_is_rejected(tmp_path):
+    adir, cfg, _ = adapter_fixture(str(tmp_path), cfg_drop=("mixer_layers",))
+    try:
+        adapter_tensors(adir, cfg, passes=2, hc_lr=8)
+    except SystemExit as e:
+        assert "mixer_layers" in str(e), e
+        print(f"  incomplete adapter config rejected: {e}")
+    else:
+        raise AssertionError("adapter config without mixer_layers was accepted")
+
+
+def test_sidecar_writes_checkpoint_identity(tmp_path):
+    """The sidecar binds to the base checkpoint fingerprint the engine checks."""
+    from types import SimpleNamespace
+    tmp = str(tmp_path)
+    base = os.path.join(tmp, "base.gguf")
+    w = gguf.GGUFWriter(base, "qwen4exp")
+    w.add_string("general.name", "tiny-base")
+    w.add_uint32("qwen4exp.block_count", 40)
+    w.add_uint32("qwen4exp.embedding_length", 4)
+    w.add_uint32("qwen4exp.hyper_connection.low_rank", 8)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+    adir, _, _ = adapter_fixture(tmp)
+    out = os.path.join(tmp, "sidecar.gguf")
+    args = SimpleNamespace(base=base, adapter=adir, passes=2, cd_omega=0.0, out=out)
+    write_sidecar(args)
+
+    r = gguf.GGUFReader(out)
+    got = str(bytes(r.get_field("qwen4exp.loop.base_identity").parts[-1]), "utf-8")
+    want = checkpoint_identity([base])
+    assert got == want, (got, want)
+    assert got.startswith("tiny-base|"), got
+    print(f"  sidecar identity: {got}")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         print("loop_adapter_gguf tests")
         test_metadata_roundtrip(tmp)
         test_quantized_shape_validation(tmp)
         test_adapter_layout(tmp)
+        test_truncated_adapter_is_rejected(tmp)
+        test_missing_adapter_config_is_rejected(tmp)
+        test_sidecar_writes_checkpoint_identity(tmp)
     print("all passed")
     return 0
 

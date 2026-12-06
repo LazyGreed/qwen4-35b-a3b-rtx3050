@@ -133,6 +133,8 @@ struct llama_model_loader {
     std::string loop_adapter_path;
     gguf_context_ptr metadata_adapter_ptr;
     struct gguf_context * metadata_adapter = nullptr;
+    // identity of the base checkpoint (name, tensor count, element count), used to bind a loop adapter
+    std::string base_identity;
 
     llama_model_set_tensor_data_t set_tensor_data;
     void * set_tensor_data_ud;
@@ -223,6 +225,10 @@ struct llama_model_loader {
 
     bool has_loop_adapter() const {
         return metadata_adapter != nullptr;
+    }
+
+    bool has_adapter_key(const std::string & key) const {
+        return metadata_adapter != nullptr && gguf_find_key(metadata_adapter, key.c_str()) >= 0;
     }
 
     template<typename T, size_t N_MAX>

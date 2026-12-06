@@ -86,6 +86,32 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         require_adapter_u32(ml.llm_kv(LLM_KV_EMBEDDING_LENGTH),         hparams.n_embd);
         require_adapter_u32(ml.llm_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK), hparams.hc_low_rank);
         require_adapter_str("general.architecture",                     ml.get_arch_name());
+
+        // a sidecar must carry every loop key itself: falling back to a base value would
+        // silently pair the adapter with metadata it was not exported against
+        for (const llm_kv kid : { LLM_KV_LOOP_N_PASSES, LLM_KV_LOOP_CORE_START, LLM_KV_LOOP_CORE_END,
+                                 LLM_KV_LOOP_MIXER_LAYERS, LLM_KV_LOOP_CD_OMEGA }) {
+            const std::string key = ml.llm_kv(kid);
+            if (!ml.has_adapter_key(key)) {
+                throw std::runtime_error(format("loop adapter: missing required key '%s'", key.c_str()));
+            }
+        }
+
+        uint32_t adapter_version = 0;
+        if (!ml.get_adapter_key(ml.llm_kv(LLM_KV_LOOP_ADAPTER_VERSION), adapter_version)) {
+            LLAMA_LOG_WARN("loop adapter: missing '%s', assuming version 1\n", ml.llm_kv(LLM_KV_LOOP_ADAPTER_VERSION).c_str());
+        } else if (adapter_version != 1) {
+            throw std::runtime_error(format("loop adapter: unsupported %s %u (this build reads version 1)",
+                                            ml.llm_kv(LLM_KV_LOOP_ADAPTER_VERSION).c_str(), adapter_version));
+        }
+
+        std::string adapter_identity;
+        if (!ml.get_adapter_key(ml.llm_kv(LLM_KV_LOOP_BASE_IDENTITY), adapter_identity)) {
+            LLAMA_LOG_WARN("loop adapter: missing '%s'; cannot verify that it was exported for this checkpoint\n",
+                    ml.llm_kv(LLM_KV_LOOP_BASE_IDENTITY).c_str());
+        } else {
+            llama_loop_adapter_check_identity(adapter_identity, ml.base_identity);
+        }
     }
 
     if (hparams.loop_n_passes > 1) {
@@ -98,6 +124,17 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         if (hparams.loop_n_passes > 3) {
             throw std::runtime_error(format("%s: %u passes exceeds the trained maximum of 3",
                                             ml.llm_kv(LLM_KV_LOOP_N_PASSES).c_str(), hparams.loop_n_passes));
+        }
+        for (size_t i = 0; i < hparams.loop_mixer_layers.size(); ++i) {
+            const uint32_t il = hparams.loop_mixer_layers[i];
+            if (il >= hparams.n_layer_all) {
+                throw std::runtime_error(format("loop mixer layer %u is out of range (block count %u)", il, hparams.n_layer_all));
+            }
+            for (size_t j = 0; j < i; ++j) {
+                if (hparams.loop_mixer_layers[j] == il) {
+                    throw std::runtime_error(format("loop mixer layer %u is listed twice", il));
+                }
+            }
         }
         // every pass gets its own KV/QSA/GDN cells, mapped to the core layer it repeats
         hparams.n_layer_cache_all = hparams.n_layer_all +
@@ -309,30 +346,30 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             }
         };
 
-        // Looped Qwen4 adapter (optional): the workspace entry lives once at
-        // loop_core_start, the four cross-pass mixers after their core layers.
-        if (hparams.loop_n_passes > 1 && il == hparams.loop_core_start) {
-            const auto opt = flags | TENSOR_NOT_REQUIRED;
-            layer.loop_we_norm_s = create_tensor(tn(LLM_TENSOR_LOOP_WE_NORM_S, "weight", il), { n_embd, hc }, opt | TENSOR_ALLOW_RESHAPE);
-            layer.loop_we_norm_a = create_tensor(tn(LLM_TENSOR_LOOP_WE_NORM_A, "weight", il), { n_embd, hc }, opt | TENSOR_ALLOW_RESHAPE);
-            layer.loop_we_a      = create_tensor(tn(LLM_TENSOR_LOOP_WE_A,      "weight", il), { 2 * hc_dim, hc_lr }, opt);
-            layer.loop_we_b      = create_tensor(tn(LLM_TENSOR_LOOP_WE_B,      "weight", il), { hc_lr, hc_dim }, opt);
+        // Looped Qwen4 adapter: the workspace entry lives once at loop_core_start,
+        // the four cross-pass mixers after their core layers. Once the model runs
+        // more than one pass every one of them is required: a missing tensor used
+        // to be skipped silently, which quietly turned the loop into a no-op.
+        if (hparams.loop_n_passes > 1 && (uint32_t) il == hparams.loop_core_start) {
+            layer.loop_we_norm_s = create_tensor(tn(LLM_TENSOR_LOOP_WE_NORM_S, "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
+            layer.loop_we_norm_a = create_tensor(tn(LLM_TENSOR_LOOP_WE_NORM_A, "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
+            layer.loop_we_a      = create_tensor(tn(LLM_TENSOR_LOOP_WE_A,      "weight", il), { 2 * hc_dim, hc_lr }, flags);
+            layer.loop_we_b      = create_tensor(tn(LLM_TENSOR_LOOP_WE_B,      "weight", il), { hc_lr, hc_dim }, flags);
             for (uint32_t p = 1; p < hparams.loop_n_passes; ++p) {
                 const std::string sfx = format("p%u", p);
-                layer.loop_we_gs[p] = create_tensor(tn(LLM_TENSOR_LOOP_WE_GS, sfx.c_str(), il), { n_embd, hc }, opt | TENSOR_ALLOW_RESHAPE);
-                layer.loop_we_gm[p] = create_tensor(tn(LLM_TENSOR_LOOP_WE_GM, sfx.c_str(), il), { n_embd, hc }, opt | TENSOR_ALLOW_RESHAPE);
+                layer.loop_we_gs[p] = create_tensor(tn(LLM_TENSOR_LOOP_WE_GS, sfx.c_str(), il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
+                layer.loop_we_gm[p] = create_tensor(tn(LLM_TENSOR_LOOP_WE_GM, sfx.c_str(), il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
             }
         }
         if (hparams.loop_n_passes > 1 &&
                 std::find(hparams.loop_mixer_layers.begin(), hparams.loop_mixer_layers.end(), il) != hparams.loop_mixer_layers.end()) {
-            const auto opt = flags | TENSOR_NOT_REQUIRED;
-            layer.loop_mixer_norm = create_tensor(tn(LLM_TENSOR_LOOP_MIXER_NORM, "weight", il), { n_embd, hc }, opt | TENSOR_ALLOW_RESHAPE);
-            layer.loop_mixer_a    = create_tensor(tn(LLM_TENSOR_LOOP_MIXER_A,    "weight", il), { hc_dim, hc_lr }, opt);
-            layer.loop_mixer_b    = create_tensor(tn(LLM_TENSOR_LOOP_MIXER_B,    "weight", il), { hc_lr, hc_dim }, opt);
+            layer.loop_mixer_norm = create_tensor(tn(LLM_TENSOR_LOOP_MIXER_NORM, "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
+            layer.loop_mixer_a    = create_tensor(tn(LLM_TENSOR_LOOP_MIXER_A,    "weight", il), { hc_dim, hc_lr }, flags);
+            layer.loop_mixer_b    = create_tensor(tn(LLM_TENSOR_LOOP_MIXER_B,    "weight", il), { hc_lr, hc_dim }, flags);
             for (uint32_t p = 1; p < hparams.loop_n_passes; ++p) {
                 const std::string sfx = format("p%u", p);
-                layer.loop_mixer_gamma[p]  = create_tensor(tn(LLM_TENSOR_LOOP_MIXER_GAMMA,  sfx.c_str(), il), { n_embd, hc }, opt | TENSOR_ALLOW_RESHAPE);
-                layer.loop_mixer_dkappa[p] = create_tensor(tn(LLM_TENSOR_LOOP_MIXER_DKAPPA, sfx.c_str(), il), { n_embd, hc }, opt | TENSOR_ALLOW_RESHAPE);
+                layer.loop_mixer_gamma[p]  = create_tensor(tn(LLM_TENSOR_LOOP_MIXER_GAMMA,  sfx.c_str(), il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
+                layer.loop_mixer_dkappa[p] = create_tensor(tn(LLM_TENSOR_LOOP_MIXER_DKAPPA, sfx.c_str(), il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
             }
         }
 
@@ -413,6 +450,29 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         nextn.hc_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_NORM, "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE);
         nextn.hc_head_down = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_DOWN, "weight", il), { hc_dim, hc_lr }, mtp_flags);
         nextn.hc_head_up   = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_UP,   "weight", il), { hc_lr, hc_dim }, mtp_flags);
+    }
+
+    // the loop ops are elementwise on F32; another type would silently round or misread
+    auto require_loop_f32 = [](const ggml_tensor * t) {
+        if (t != nullptr && t->type != GGML_TYPE_F32) {
+            throw std::runtime_error(format("loop tensor %s must be F32, got %s", t->name, ggml_type_name(t->type)));
+        }
+    };
+    for (int il = 0; il < n_layer_all; ++il) {
+        const auto & layer = layers[il];
+        require_loop_f32(layer.loop_we_norm_s);
+        require_loop_f32(layer.loop_we_norm_a);
+        require_loop_f32(layer.loop_we_a);
+        require_loop_f32(layer.loop_we_b);
+        require_loop_f32(layer.loop_mixer_norm);
+        require_loop_f32(layer.loop_mixer_a);
+        require_loop_f32(layer.loop_mixer_b);
+        for (size_t p = 1; p < layer.loop_we_gs.size(); ++p) {
+            require_loop_f32(layer.loop_we_gs[p]);
+            require_loop_f32(layer.loop_we_gm[p]);
+            require_loop_f32(layer.loop_mixer_gamma[p]);
+            require_loop_f32(layer.loop_mixer_dkappa[p]);
+        }
     }
 }
 
@@ -1179,7 +1239,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_loop_we(
         ggml_tensor * cur, ggml_tensor * anchor, ggml_tensor * prev, int p) {
     const auto & layer = model.layers[hparams.loop_core_start];
     if (!layer.loop_we_a || !layer.loop_we_gs[p]) {
-        return cur;
+        throw std::runtime_error(format("loop workspace entry pass %d is missing its tensors", p));
     }
     const int64_t d   = hparams.n_embd;
     const int64_t hc  = hparams.dsv4_hc_mult;
@@ -1216,7 +1276,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_loop_mixer(
         ggml_tensor * cur, ggml_tensor * m_prev, int il, int p) {
     const auto & layer = model.layers[il];
     if (!layer.loop_mixer_a || !layer.loop_mixer_gamma[p]) {
-        return cur;
+        throw std::runtime_error(format("loop mixer layer %d pass %d is missing its tensors", il, p));
     }
     const int64_t d   = hparams.n_embd;
     const int64_t hc  = hparams.dsv4_hc_mult;
@@ -1624,6 +1684,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         int64_t              state_cols,
         int64_t              channels,
         int                  il) {
+    if (conv_states_all == nullptr) {
+        throw std::runtime_error(format("conv state is missing for layer %d", il));
+    }
     if (cparams.rs_replay) {
         return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il);
     }
@@ -1726,7 +1789,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
     // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
-    ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),
+    ggml_tensor * ple_conv_state = inp->mctx->get_p_l(il);
+    if (ple_conv_state == nullptr) {
+        throw std::runtime_error(format("PLE conv state is missing for layer %d", il));
+    }
+    ggml_tensor * padded = build_conv_state_at(inp, ple_conv_state,
             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
             hist, hc_dim, il);
 

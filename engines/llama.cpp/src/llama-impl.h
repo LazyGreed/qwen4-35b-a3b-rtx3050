@@ -77,6 +77,18 @@ static inline ggml_tensor * llama_mul_mat_hadamard(
 // Prefetch the host pages needed to gather these rows.
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows);
 
+// false when data[0..n) holds a NaN or Inf; bad_idx receives the first offending index
+bool llama_logits_are_finite(const float * data, size_t n, size_t * bad_idx);
+
+// throws with the offending output row and index when the logits are not finite
+void llama_check_logits_finite(const float * data, int64_t n, int32_t i);
+
+// throws when a loop adapter was exported for another base checkpoint
+void llama_loop_adapter_check_identity(const std::string & adapter_identity, const std::string & base_identity);
+
+// logs and returns false when a saved state does not match this model's layer count
+bool llama_state_check_layer_count(uint32_t n_layer, uint32_t n_layer_expected, const char * func);
+
 struct time_meas {
     time_meas(int64_t & t_acc, bool disable = false);
     ~time_meas();

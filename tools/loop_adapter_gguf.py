@@ -45,14 +45,37 @@ def load_safetensors(path):
     return out
 
 
-def pad_rank(m, rank, axis):
+def pad_rank(m, rank, axis, name="adapter tensor"):
     """Zero-pad the rank axis to the engine's HC low rank (the maths is unchanged)."""
     if m.shape[axis] == rank:
         return m
-    assert m.shape[axis] < rank, (m.shape, rank)
+    if m.shape[axis] > rank:
+        raise SystemExit(f"{name}: rank {m.shape[axis]} exceeds the base model's hyper-connection low rank {rank}")
     pad = [(0, 0)] * m.ndim
     pad[axis] = (0, rank - m.shape[axis])
     return np.pad(m, pad)
+
+
+def checkpoint_identity(paths):
+    """Fingerprint a base checkpoint from its GGUF metadata (must match the engine).
+
+    The engine builds the same string from general.name, the tensor count and the
+    tensor element count, so an adapter exported against another checkpoint is
+    rejected even when its architecture and dimensions happen to match.
+    """
+    name = ""
+    n_tensors = 0
+    n_elements = 0
+    for path in paths:
+        r = gguf.GGUFReader(path)
+        if not name:
+            f = r.get_field("general.name")
+            if f is not None:
+                name = str(bytes(f.parts[-1]), "utf-8")
+        n_tensors += len(r.tensors)
+        for t in r.tensors:
+            n_elements += int(np.prod(t.shape))
+    return f"{name}|{n_tensors}|{n_elements}"
 
 
 def adapter_tensors(adapter_dir, cfg, passes, hc_lr):
@@ -64,39 +87,62 @@ def adapter_tensors(adapter_dir, cfg, passes, hc_lr):
     hc*hidden elements. Returns {name: (array in ne order, shape in row-major
     order or None for 1-D)}.
     """
+    for key in ("core_start", "core_end", "mixer_layers", "hc_count", "hidden_size"):
+        if key not in cfg:
+            raise SystemExit(f"adapter config loop_adapter_mlx.json is missing required key '{key}'")
+
     tensors = load_safetensors(os.path.join(adapter_dir, "loop_adapter_mlx.safetensors"))
     cs = int(cfg["core_start"])
     hc = int(cfg["hc_count"])
     n  = hc * int(cfg["hidden_size"])
 
+    # Every tensor the engine will require for these passes and mixers must be
+    # present: a partial adapter used to load and silently disable part of the loop.
+    required = [
+        "workspace_entry.norm_s.weight",
+        "workspace_entry.norm_a.weight",
+        "workspace_entry.entry_a_t",
+        "workspace_entry.entry_b_t",
+    ]
+    for p in range(1, passes):
+        required += [f"pass.{p}.workspace_entry.gs_tanh", f"pass.{p}.workspace_entry.gm_tanh"]
+    for il in cfg["mixer_layers"]:
+        required += [f"mixer.{il}.norm.weight", f"mixer.{il}.mix_a_t", f"mixer.{il}.mix_b_t"]
+        for p in range(1, passes):
+            required += [f"pass.{p}.mixer.{il}.gamma_tanh", f"pass.{p}.mixer.{il}.one_plus_dkappa_tanh"]
+    missing = [name for name in required if name not in tensors]
+    if missing:
+        raise SystemExit(f"adapter is missing required tensor(s): {', '.join(missing)}")
+
     out = {}
 
     # ne[0] is the contraction axis and the fastest, so it must be the last
     # numpy axis of the stored array: [k, r] and [r, n] both get transposed.
-    def factor_a(m):                       # [k, r] -> ne (k, hc_lr)
-        return np.ascontiguousarray(pad_rank(m, hc_lr, axis=1).T), None
+    def factor_a(m, name):                 # [k, r] -> ne (k, hc_lr)
+        return np.ascontiguousarray(pad_rank(m, hc_lr, axis=1, name=name).T), None
 
-    def factor_b(m):                       # [r, n] -> ne (hc_lr, n)
-        return np.ascontiguousarray(pad_rank(m, hc_lr, axis=0).T), None
+    def factor_b(m, name):                 # [r, n] -> ne (hc_lr, n)
+        return np.ascontiguousarray(pad_rank(m, hc_lr, axis=0, name=name).T), None
 
-    def vector(m):                         # [hc, d] or [hc*d] -> ne (hc*d,)
-        assert m.size == n, (m.shape, n)
+    def vector(m, name):                   # [hc, d] or [hc*d] -> ne (hc*d,)
+        if m.size != n:
+            raise SystemExit(f"adapter tensor '{name}' has {m.size} elements, expected {n} (hc_count * hidden_size)")
         return m.reshape(-1), None
 
-    out[f"blk.{cs}.loop_we.norm_s.weight"] = vector(tensors["workspace_entry.norm_s.weight"])
-    out[f"blk.{cs}.loop_we.norm_a.weight"] = vector(tensors["workspace_entry.norm_a.weight"])
-    out[f"blk.{cs}.loop_we.a.weight"]      = factor_a(tensors["workspace_entry.entry_a_t"])
-    out[f"blk.{cs}.loop_we.b.weight"]      = factor_b(tensors["workspace_entry.entry_b_t"])
+    out[f"blk.{cs}.loop_we.norm_s.weight"] = vector(tensors["workspace_entry.norm_s.weight"], "workspace_entry.norm_s.weight")
+    out[f"blk.{cs}.loop_we.norm_a.weight"] = vector(tensors["workspace_entry.norm_a.weight"], "workspace_entry.norm_a.weight")
+    out[f"blk.{cs}.loop_we.a.weight"]      = factor_a(tensors["workspace_entry.entry_a_t"], "workspace_entry.entry_a_t")
+    out[f"blk.{cs}.loop_we.b.weight"]      = factor_b(tensors["workspace_entry.entry_b_t"], "workspace_entry.entry_b_t")
     for p in range(1, passes):
-        out[f"blk.{cs}.loop_we.gs.p{p}"] = vector(tensors[f"pass.{p}.workspace_entry.gs_tanh"])
-        out[f"blk.{cs}.loop_we.gm.p{p}"] = vector(tensors[f"pass.{p}.workspace_entry.gm_tanh"])
+        out[f"blk.{cs}.loop_we.gs.p{p}"] = vector(tensors[f"pass.{p}.workspace_entry.gs_tanh"], f"pass.{p}.workspace_entry.gs_tanh")
+        out[f"blk.{cs}.loop_we.gm.p{p}"] = vector(tensors[f"pass.{p}.workspace_entry.gm_tanh"], f"pass.{p}.workspace_entry.gm_tanh")
     for il in cfg["mixer_layers"]:
-        out[f"blk.{il}.loop_mixer.norm.weight"] = vector(tensors[f"mixer.{il}.norm.weight"])
-        out[f"blk.{il}.loop_mixer.a.weight"]    = factor_a(tensors[f"mixer.{il}.mix_a_t"])
-        out[f"blk.{il}.loop_mixer.b.weight"]    = factor_b(tensors[f"mixer.{il}.mix_b_t"])
+        out[f"blk.{il}.loop_mixer.norm.weight"] = vector(tensors[f"mixer.{il}.norm.weight"], f"mixer.{il}.norm.weight")
+        out[f"blk.{il}.loop_mixer.a.weight"]    = factor_a(tensors[f"mixer.{il}.mix_a_t"], f"mixer.{il}.mix_a_t")
+        out[f"blk.{il}.loop_mixer.b.weight"]    = factor_b(tensors[f"mixer.{il}.mix_b_t"], f"mixer.{il}.mix_b_t")
         for p in range(1, passes):
-            out[f"blk.{il}.loop_mixer.gamma.p{p}"]  = vector(tensors[f"pass.{p}.mixer.{il}.gamma_tanh"])
-            out[f"blk.{il}.loop_mixer.dkappa.p{p}"] = vector(tensors[f"pass.{p}.mixer.{il}.one_plus_dkappa_tanh"])
+            out[f"blk.{il}.loop_mixer.gamma.p{p}"]  = vector(tensors[f"pass.{p}.mixer.{il}.gamma_tanh"], f"pass.{p}.mixer.{il}.gamma_tanh")
+            out[f"blk.{il}.loop_mixer.dkappa.p{p}"] = vector(tensors[f"pass.{p}.mixer.{il}.one_plus_dkappa_tanh"], f"pass.{p}.mixer.{il}.one_plus_dkappa_tanh")
     return out
 
 
@@ -105,7 +151,10 @@ BINDING_KEYS = ("block_count", "embedding_length", "hyper_connection.low_rank")
 
 
 def write_sidecar(args):
-    base = sorted(glob.glob(os.path.join(args.base, "*.gguf")))[0] if os.path.isdir(args.base) else args.base
+    base_paths = sorted(glob.glob(os.path.join(args.base, "*.gguf"))) if os.path.isdir(args.base) else [args.base]
+    if not base_paths:
+        raise SystemExit(f"no GGUF in {args.base}")
+    base = base_paths[0]
     r = gguf.GGUFReader(base)
     arch = str(bytes(r.get_field("general.architecture").parts[-1]), "utf-8")
 
@@ -125,6 +174,7 @@ def write_sidecar(args):
     w = gguf.GGUFWriter(args.out, arch, endianess=gguf.GGUFEndian.LITTLE)
     w.add_string("general.name", os.path.basename(args.adapter) + "-loop-adapter")
     w.add_uint32(f"{arch}.loop.adapter_version", 1)
+    w.add_string(f"{arch}.loop.base_identity", checkpoint_identity(base_paths))
     for key in BINDING_KEYS:
         v = value(key)
         if isinstance(v, int):

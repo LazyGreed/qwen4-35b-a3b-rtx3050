@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <climits>
+#include <cmath>
 #include <cstdarg>
 #include <cstring>
 #include <vector>
@@ -18,6 +19,40 @@ struct llama_logger_state {
 };
 
 static llama_logger_state g_logger_state;
+
+bool llama_logits_are_finite(const float * data, size_t n, size_t * bad_idx) {
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(data[i])) {
+            if (bad_idx != nullptr) {
+                *bad_idx = i;
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+void llama_check_logits_finite(const float * data, int64_t n, int32_t i) {
+    size_t bad = 0;
+    if (data != nullptr && n > 0 && !llama_logits_are_finite(data, (size_t) n, &bad)) {
+        throw std::runtime_error(format("logits for output %d contain a non-finite value at index %zu", i, bad));
+    }
+}
+
+void llama_loop_adapter_check_identity(const std::string & adapter_identity, const std::string & base_identity) {
+    if (adapter_identity != base_identity) {
+        throw std::runtime_error(format("loop adapter: base checkpoint identity is '%s', but the model is '%s'",
+                                        adapter_identity.c_str(), base_identity.c_str()));
+    }
+}
+
+bool llama_state_check_layer_count(uint32_t n_layer, uint32_t n_layer_expected, const char * func) {
+    if (n_layer != n_layer_expected) {
+        LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", func, n_layer, n_layer_expected);
+        return false;
+    }
+    return true;
+}
 
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows) {
     if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer) || n_rows == 0) {

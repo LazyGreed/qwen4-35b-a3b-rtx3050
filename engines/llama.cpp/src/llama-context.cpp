@@ -1076,6 +1076,13 @@ enum llama_pooling_type llama_context::pooling_type() const {
 float * llama_context::get_logits() {
     output_reorder();
 
+    if (logits.data != nullptr) {
+        const int64_t n_vocab = model.vocab.n_tokens();
+        for (uint32_t i = 0; i < n_outputs; ++i) {
+            llama_check_logits_finite(logits.data + i*n_vocab, n_vocab, (int32_t) i);
+        }
+    }
+
     return logits.data;
 }
 
@@ -1111,13 +1118,13 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
 float * llama_context::get_logits_ith(int32_t i) {
     output_reorder();
 
+    int64_t j = -1;
     try {
         if (logits.data == nullptr) {
             throw std::runtime_error("no logits");
         }
 
-        const int64_t j = output_resolve_row(i);
-        return logits.data + j*model.vocab.n_tokens();
+        j = output_resolve_row(i);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
 #ifndef NDEBUG
@@ -1126,6 +1133,10 @@ float * llama_context::get_logits_ith(int32_t i) {
         return nullptr;
 #endif
     }
+
+    const int64_t n_vocab = model.vocab.n_tokens();
+    llama_check_logits_finite(logits.data + j*n_vocab, n_vocab, i);
+    return logits.data + j*n_vocab;
 }
 
 float * llama_context::get_embeddings() {
@@ -1279,16 +1290,18 @@ float * llama_context::get_sampled_logits_ith(int32_t idx) {
         return nullptr;
     }
 
+    int64_t row = -1;
     try {
-        const int64_t row = output_resolve_row(idx);
-        if ((size_t) row >= sampling.logits_count.size() || sampling.logits_count[row] == 0) {
-            return nullptr;
-        }
-        return sampling.logits.data + row*model.vocab.n_tokens();
+        row = output_resolve_row(idx);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid backend sampled logits id %d, reason: %s\n", __func__, idx, err.what());
         return nullptr;
     }
+    if ((size_t) row >= sampling.logits_count.size() || sampling.logits_count[row] == 0) {
+        return nullptr;
+    }
+    llama_check_logits_finite(sampling.logits.data + row*model.vocab.n_tokens(), sampling.logits_count[row], idx);
+    return sampling.logits.data + row*model.vocab.n_tokens();
 }
 
 const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
@@ -2419,7 +2432,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
                 LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
 
-                memory->seq_rm(s, pos_min[s], -1);
+                if (!memory->seq_rm(s, pos_min[s], -1)) {
+                    LLAMA_LOG_ERROR("%s: failed to remove memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
+                    return -1;
+                }
             }
 
             switch (status) {
@@ -4061,8 +4077,14 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
             LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);
             return 0;
         }
-        GGML_ASSERT(nread <= state_size);
-        GGML_ASSERT(nread + sizeof(uint32_t) * 3 + sizeof(llama_token) * *n_token_count_out == file.tell());
+        if (nread > state_size) {
+            LLAMA_LOG_ERROR("%s: restored %zu bytes from a %zu byte state\n", __func__, nread, state_size);
+            return 0;
+        }
+        if (nread + sizeof(uint32_t) * 3 + sizeof(llama_token) * *n_token_count_out != file.tell()) {
+            LLAMA_LOG_ERROR("%s: state size mismatch: read %zu bytes, file position %zu\n", __func__, nread, file.tell());
+            return 0;
+        }
     }
 
     return file.tell();

@@ -188,7 +188,9 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
 
     if (mem_idx) {
         const llama_pos stale = mem_idx_stale_pos(seq_id, p0);
-        mem_idx->seq_rm(seq_id, p0, p1);
+        if (!mem_idx->seq_rm(seq_id, p0, p1)) {
+            return false;
+        }
         mem_idx_stale_set(seq_id, stale);
     }
 

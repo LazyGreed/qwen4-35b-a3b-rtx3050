@@ -1215,8 +1215,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
     io.read(&n_layer, sizeof(n_layer));
 
     const uint32_t n_layer_expected = hparams.loop_n_passes > 1 ? hparams.n_layer_cache() : hparams.n_layer();
-    if (n_layer != n_layer_expected) {
-        LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, hparams.n_layer());
+    if (!llama_state_check_layer_count(n_layer, n_layer_expected, __func__)) {
         return false;
     }
     if (cell_count > size) {
