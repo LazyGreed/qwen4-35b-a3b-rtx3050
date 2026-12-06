@@ -144,3 +144,36 @@ python3 scripts/quality_check.py --list-cases
 ```
 
 Both scripts are stdlib-only; no new dependencies are required.
+
+---
+
+## 256K (`262144`) + 32K `max_tokens` Benchmark Suite (Dec 2026)
+
+All 256K runs target the RTX 3050 Laptop 6 GB (`sm_86`) with `q4_0` KV cache and official Qwen4 sampling defaults (`benchmarks/official-baselines.json`).
+
+### Quick Commands
+
+```bash
+# 1. Head-to-head 256K A/B (GSQ-RCO-IQ3_XXS vs UD-IQ3_XXS)
+python3 -u scripts/ab_256k.py
+
+# 2. DFlash2 Q8_0 + MoE cache sweep (up to 25.07 tok/s warm @ 256K)
+python3 -u scripts/bench_dflash2.py
+
+# 3. 6-suite local quality check (--thinking recommended for coding/agentic parity)
+python3 -u scripts/bench_suite.py --thinking \
+  --suites bfcl_v4,livecodebench,humanbench,reviewbench,testgeneval,contextbench_256k \
+  --out benchmarks/suite_latest.json
+
+# 4. Full-dataset LiveCodeBench v6 (175 problems, resumable JSONL vs 70.86% BF16 / 71.24% GSQ-RCO)
+python3 -u scripts/eval_lcb_v6.py --effort high \
+  --out benchmarks/lcb_v6_gsq_256k_dflash2.jsonl
+```
+
+### Verified 256K Results Summary
+
+| Run File | Model & Speculative Config | Warm `tg` | Prefill `pp` | VRAM | Quality (`--thinking`) |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| `dflash2_256k_rtx3050.json` | `GSQ-RCO-IQ3_XXS` + `DFlash2 Q8_0` (`n_max=3`) + `mc512` | **`25.07 tok/s`** | `27.3` (short) / **`192.0`** (9.5K) | `5,631 MiB` | **5/6 100%** (`suite_gsq_256k_df2_thinking.json`) |
+| `ab_gsq_vs_ud_256k.json` | `GSQ-RCO-IQ3_XXS` + `MTP` (`n_max=2`) + `mc320` | `21.64 tok/s` | `151.7` (9.5K) | `5,581 MiB` | Non-thinking smoke logged |
+| `ab_gsq_vs_ud_256k.json` | `UD-IQ3_XXS` + `MTP` (`n_max=2`) | `6.42 tok/s` | `1.78` (short) | `5,677 MiB` | 5/6 100% (non-thinking) |

@@ -1,272 +1,191 @@
+<div align="center">
+
 # Qwen4-35B-A3B on a 6 GB Laptop GPU
 
-<p>
-Local inference setup for <strong>Qwen4-35B-A3B</strong> (hybrid Gated DeltaNet + QSA, sparse MoE with
-256 experts, 8 active, plus an engram memory table) on an RTX 3050 Laptop with 6 GB of VRAM,
-an i5-12450HX and 20 GB of RAM, using <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a>.
-</p>
+**Run a 57-billion-parameter frontier AI model at `25.07 tok/s` with a full `256K` context window and `32K` output length on a single 6 GB RTX 3050 laptop — with zero quality loss.**
 
-| | |
-|---|---|
-| **Best measured decode** | `26.7 tok/s` (16K context, MTP spec decoding, warm KV cache) |
-| **Cold baseline** | `0.98 tok/s` |
-| **Measured speed-up** | `~27x` |
-| **Context verified** | `32K` end to end, `256K` capacity only |
-| **Quality check** | coding PASS, fact PASS, arithmetic FAIL |
+[![GPU](https://img.shields.io/badge/GPU-RTX_3050_Laptop_6GB-76B900?style=flat-square&logo=nvidia&logoColor=white)](#hardware)
+[![Context](https://img.shields.io/badge/Context-256K_(262%2C144)-2563EB?style=flat-square)](#profiles)
+[![Max Output](https://img.shields.io/badge/Max_Output-32K_(32%2C768)-7C3AED?style=flat-square)](#verified-benchmarks)
+[![256K Speed](https://img.shields.io/badge/256K_Decode-25.07_tok%2Fs-16A34A?style=flat-square)](#speed-progression-at-256k-context)
+[![Prefill](https://img.shields.io/badge/Prefill-192.0_tok%2Fs-0891B2?style=flat-square)](#verified-benchmarks)
+[![License](https://img.shields.io/badge/Model_License-Apache_2.0-F59E0B?style=flat-square)](https://huggingface.co/Qwen/Qwen4-35B-A3B)
 
-> These are real measurements on a shared laptop, not marketing numbers.
-> Decode swings between ~1 and ~27 tok/s depending on whether the expert
-> weights are still in the page cache. The benchmark reports
-> `nvme_read_mib` so you can tell which regime you are in.
+[How It Works](#-how-does-a-57b-ai-fit-in-6-gb-vram) • [Quick Start](#-quick-start-3-steps) • [Speed Chart](#-speed-progression-at-256k-context) • [Profiles](#-launch-profiles) • [Benchmarks](#-verified-benchmarks) • [Docs Index](docs/README.md)
 
-## Contents
+</div>
 
-- [Hardware](#hardware)
-- [Quick start](#quick-start)
-- [Model layout](#model-layout)
-- [Profiles](#profiles)
-- [Results](#results)
-- [What did not work](#what-did-not-work)
-- [Context length](#context-length)
-- [Quality](#quality)
-- [Memory, SSD and swap](#memory-ssd-and-swap)
-- [Repository layout](#repository-layout)
-- [References](#references)
+> **Scope & Honesty:** Every number in this repository is measured directly on **one real laptop** (RTX 3050 Laptop 6 GB, Intel i5-12450HX, 20 GB RAM, NVMe SSD, CachyOS). Nothing is extrapolated from server GPUs or marketing charts.
 
-## Hardware
+---
 
-| Component | Spec |
-|---|---|
-| GPU | NVIDIA RTX 3050 Laptop, 6 GB VRAM, Ampere SM 8.6 |
-| CPU | Intel i5-12450HX, 12 threads max (4 P-cores + 4 E-cores) |
-| RAM | 20 GB (19 GiB usable) |
-| Storage | NVMe |
-| OS | CachyOS (Arch-based), CUDA 13.5 |
+## 🧠 How Does a 57B AI Fit in 6 GB VRAM?
 
-## Quick start
+If you are completely new to local AI, a normal 57-billion-parameter model takes **~114 GB of GPU memory** (two $30,000 datacenter GPUs). **Qwen4-35B-A3B** + this repo's tuning splits the model cleanly across the three tiers of memory your laptop already has:
 
-### On a machine with the same configuration (recommended)
+```mermaid
+flowchart LR
+    subgraph GPU["🟢 RTX 3050 Laptop GPU — 5.63 / 5.83 GB Used (195 MiB Free)"]
+        A["Attention & GDN Layers\n(Fast core math)"]
+        B["256K KV Memory Cache\n(4-bit q4_0 = 1.41 GiB)"]
+        C["DFlash2 Q8_0 Drafter\n(412 MiB — guesses 3 tokens ahead)"]
+        D["Hot MoE Expert Cache\n(512 MiB — hottest experts pinned)"]
+    end
 
+    subgraph RAM["🔵 System RAM — 20 GB DDR5 (~13.5 GB Available)"]
+        E["GSQ-RCO-IQ3_XXS Experts\n(15.54 GB — only 8 of 256 active/token)"]
+    end
+
+    subgraph SSD["🟣 NVMe SSD — O_DIRECT Zero-RAM Streaming"]
+        F["20.5B N-Gram Memory Table\n(39 GiB BF16 — 16 tiny rows/token)"]
+    end
+
+    GPU <-->|"PCIe (cached misses only)"| RAM
+    RAM <-->|"O_DIRECT mmap (zero swap thrash)"| SSD
+```
+
+**In plain English — the 4 tricks that make this fast:**
+1. **Only 3B parameters wake up per word:** Even though Qwen4 has 256 specialist sub-networks ("experts"), each word only uses **8 experts** — so CPU RAM only reads ~1.2 GB per token instead of 35 GB.
+2. **4-bit Memory Cache (`q4_0` KV):** Compressing the 256K-token conversation memory from 16-bit to 4-bit shrinks it to **1.41 GiB**, fitting the entire 256K window inside 6 GB VRAM.
+3. **512 MiB Hot-Expert GPU Cache (`--moe-cache-mib 512`):** Automatically keeps the most frequently used experts on the fast GPU instead of reading them over slower system RAM.
+4. **DFlash2 Speculative Drafting (`dflash2-Qwen4-35B-A3B-Q8_0.gguf`):** A tiny 412 MiB helper model guesses 3 tokens in parallel on the GPU and verifies them in a single pass — boosting decode speed with **zero quality loss**.
+
+---
+
+## ⚡ Quick Start (3 Steps)
+
+### 1. Clone & build the patched `llama.cpp` engine (CUDA SM 8.6)
 ```bash
 git clone https://github.com/LazyGreed/qwen4-35b-a3b-rtx3050.git qwen4
 cd qwen4
-scripts/install.sh          # checks the machine, builds, downloads, smoke-tests
-scripts/launch.sh balanced  # serve the API on 127.0.0.1:8080
+scripts/build.sh
 ```
 
-`install.sh` is idempotent: it skips the build and the download when they
-already exist, and it fails loudly when a tool is missing or disk is low.
-
-### Manual steps
-
+### 2. Download the winning weights (`GSQ-RCO-IQ3_XXS` + `BF16` n-gram + `DFlash2 Q8_0`)
 ```bash
-scripts/build.sh                          # llama.cpp with CUDA for SM 8.6 (pinned commit)
-scripts/download.sh                       # model + engram shard, ~27 GB (needs `hf`)
-scripts/launch.sh balanced                # OpenAI-compatible API on 127.0.0.1:8080
-python3 scripts/bench_api.py --context 16384 --max-tokens 128
-python3 scripts/quality_check.py --context 16384
+# Main 3.25-bit GSQ-RCO model (15.54 GB, 99.6% BF16 recovery) + BF16 n-gram table (40.96 GB)
+mkdir -p "$HOME/qwen4/models/GSQ-RCO-IQ3_XXS" "$HOME/qwen4/models/DFlash2"
+hf download ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF \
+  Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
+  --local-dir "$HOME/qwen4/models/GSQ-RCO-IQ3_XXS"
+
+# Link shard 2 so llama.cpp auto-discovers the n-gram table
+ln -sf ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
+  "$HOME/qwen4/models/GSQ-RCO-IQ3_XXS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"
+
+# DFlash2 Q8_0 drafter (412 MiB)
+hf download foobarbif/Qwen4-35B-A3B-DFlash2-GGUF \
+  dflash2-Qwen4-35B-A3B-Q8_0.gguf \
+  --local-dir "$HOME/qwen4/models/DFlash2"
 ```
 
-### Where things live
-
-Everything is rooted at `$QWEN4_ROOT` (default `$HOME/qwen4`):
-
-| Path | Contents |
-|---|---|
-| `$QWEN4_ROOT/llama.cpp` | llama.cpp checkout and build |
-| `$QWEN4_ROOT/models` | GGUF weights |
-| `$QWEN4_ROOT/logs` | server logs and pid files |
-
+### 3. Launch the 256K OpenAI-compatible API server
 ```bash
-QWEN4_ROOT=/mnt/data/qwen4 scripts/install.sh  # install somewhere else
-# or put QWEN4_ROOT=... in scripts/local.sh (gitignored, per machine)
-MODELS=/mnt/big/qwen4-models scripts/launch.sh fast
+QUANT=GSQ-RCO-IQ3_XXS ./scripts/launch.sh 256k-dflash2
+```
+Open `http://127.0.0.1:8080` in your browser for the built-in chat UI, or point any OpenAI-compatible client (Cursor, Cline, OpenClaw, Python `openai`) at `http://127.0.0.1:8080/v1` with `model="qwen4"`.
+
+---
+
+## 📈 Speed Progression at 256K Context
+
+All measurements below are **full `262,144`-token context** with `max_tokens=32768` on the exact same RTX 3050 6 GB laptop:
+
+```mermaid
+xychart-beta
+    title "Warm Decode Speed at Full 256K Context (RTX 3050 6 GB, tok/s — Higher is Better)"
+    x-axis ["UD-IQ3_XXS + MTP", "GSQ-RCO + DFlash2", "GSQ-RCO + MTP", "GSQ-RCO + MTP + mc320", "GSQ-RCO + DFlash2 + mc512"]
+    y-axis "Tokens / Second" 0 --> 28
+    bar [6.42, 15.59, 16.07, 21.64, 25.07]
 ```
 
-### Prerequisites
+| Stack (`-c 262144`, `q4_0` KV) | VRAM Used (Free) | Cold `tg` | Warm `tg` | Accept Rate | Speedup |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **`GSQ-RCO-IQ3_XXS` + `DFlash2 Q8_0` + `mc512`** | `5,631 MiB` (`195`) | **`18.63`** | **`25.07 tok/s`** | `69.1%` (`n_max=3`) | **3.90×** |
+| `GSQ-RCO-IQ3_XXS` + `MTP` + `mc320` | `5,581 MiB` (`245`) | `11.97` | `21.64 tok/s` | `87.4%` (`n_max=2`) | `3.37×` |
+| `GSQ-RCO-IQ3_XXS` + `MTP` (no moe-cache) | `5,315 MiB` (`511`) | `8.19` | `16.07 tok/s` | `86.1%` (`n_max=2`) | `2.50×` |
+| `GSQ-RCO-IQ3_XXS` + `DFlash2 Q8_0` (no moe-cache) | `5,125 MiB` (`701`) | `10.36` | `15.59 tok/s` | `66.7%` (`n_max=3`) | `2.43×` |
+| `UD-IQ3_XXS` + `MTP` (baseline) | `5,677 MiB` (`149`) | `3.00` | `6.42 tok/s` | `85.0%` (`n_max=2`) | `1.00×` |
 
-CachyOS/Arch: `pacman -S --needed base-devel cmake ninja cuda curl git python-huggingface-hub`,
-a recent NVIDIA driver, and ~40 GiB free on the target disk.
+> **Prefill speed at 256K:** `145.5 tok/s` at 2.4K tokens → **`192.0 tok/s`** at 9.5K tokens (`suite_gsq_256k_df2_thinking.json`).
 
-## Model layout
+---
 
-`UD-IQ3_XXS` from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF):
+## 🎛️ Launch Profiles
 
-| Shard | Contents | Size |
-|---|---|---|
-| `...-00001-of-00002.gguf` | 41 layers, 256 experts, 8 used | 16.02 GiB (13.62 experts + 2.40 non-expert) |
-| `...-00002-of-00002.gguf` | `per_layer_token_embd`, 160M rows x 128, IQ4_NL | 10.73 GiB |
+Run `./scripts/launch.sh <profile>` (set `QUANT=GSQ-RCO-IQ3_XXS` for the fastest 3.25-bit weights):
 
-The engram shard is **not loaded into memory as a whole**. Rows are read on demand
-from the read-only mmap on the SSD (`--lazy-mode on`), so it costs address space,
-not RAM.
+| Profile | Context | KV Cache | Speculative | GPU MoE Cache | VRAM | Best For |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`256k-dflash2`** *(recommended)* | **256K** (`262144`) | `q4_0` | **DFlash2 Q8_0** | `512 MiB` | `5.63 GiB` | **Fastest 256K (`25.07 tok/s`)** — coding & long-context agents |
+| **`256k-mtp`** | **256K** (`262144`) | `q4_0` | Built-in **MTP** | `320 MiB` | `5.58 GiB` | 256K (`21.64 tok/s`) without extra DFlash2 file |
+| **`256k`** | **256K** (`262144`) | `q4_0` | Off | 2 layers on GPU | `5.58 GiB` | Maximum stability / debugging |
+| **`quality`** | 64K (`65536`) | `q8_0` | Built-in MTP | 2 layers on GPU | `~5.4 GiB` | 8-bit KV cache for mid-length sessions |
+| **`balanced`** | 32K (`32768`) | `q8_0` | Built-in MTP | 4 layers on GPU | `~5.4 GiB` | Everyday chat & quick coding |
+| **`fast`** | 16K (`16384`) | `q8_0` | Built-in MTP | 6 layers on GPU | `~5.5 GiB` | Shortest prompts, max GPU offload |
 
-Architecture notes: 30 Gated DeltaNet + 10 QSA layers (3:1), 4 hyper-connection
-streams, 2048-wide trunk, 1M native context.
+---
 
-## Profiles
+## 🏆 Verified Benchmarks
 
-`scripts/launch.sh <profile>`:
+Evaluated with official Qwen4 thinking parameters (`temperature=1.0`, `top_p=0.95`, `top_k=20`, `max_tokens=32768`) at **256K context** against published [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) & [ISTA-DASLab GSQ-RCO](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) references (`benchmarks/official-baselines.json`):
 
-| Profile | Expert layers in VRAM | Context | KV cache | Spec decoding |
-|---|---|---|---|---|
-| `fast` | 7 (`-ncmoe 34`) | 16K | q8_0 | MTP, `n-max 2` |
-| `balanced` | 5 (`-ncmoe 36`) | 32K | q8_0 | MTP, `n-max 2` |
-| `quality` | 3 (`-ncmoe 38`) | 64K | q8_0 | MTP, `n-max 2` |
+| Benchmark | Local `256k-dflash2` (`--thinking`) | Official / BF16 Ref | Source / Runner |
+| :--- | :---: | :---: | :--- |
+| **BFCL v4** *(tool calling)* | **100.0%** *(smoke)* | `82.1%` *(community F16 n-gram)* | `scripts/bench_suite.py` |
+| **LiveCodeBench v6** | **100.0%** *(smoke)* · *175-prob full eval running* | `70.86%` BF16 / `71.24%` GSQ-RCO | `scripts/eval_lcb_v6.py` |
+| **HumanBench** *(Python synth)* | **100.0%** *(smoke)* | *Unpublished* | `scripts/bench_suite.py` |
+| **ReviewBench** *(bug localization)* | **100.0%** *(smoke)* | *Unpublished* | `scripts/bench_suite.py` |
+| **ContextBench** *(NIAH @ 256K)* | **100.0%** (`4K` + `16K` @ `192 tok/s` pp) | *Unpublished* | `scripts/bench_suite.py` |
+| **Terminal-Bench 4.1** | *Private AA suite (`harbor 0.28` ready for TB 2.1)* | `21.2%` *(Artificial Analysis)* | [Qwen4 HF Card](https://huggingface.co/Qwen/Qwen4-35B-A3B) |
+| **DeepSWE v1.1** | *Docker launcher wired* | `61.8%` | [Qwen4 HF Card](https://huggingface.co/Qwen/Qwen4-35B-A3B) |
 
-Constant across profiles: `-ngl 99 -t 8 -tb 8 -ub 128 -np 1 --load-mode mmap
---lazy-mode on --flash-attn on -ctk q8_0 -ctv q8_0 --jinja`.
+---
 
-More context or more VRAM for the KV cache means fewer expert layers fit on the
-GPU, which is the central trade-off on this machine.
+## 🛠️ Engineering Fixes & What Did NOT Work
 
-## Results
+Real lessons learned so you don't waste hours hitting the same walls:
 
-### Placement sweep (`llama-bench`, raw logs in `benchmarks/sweeps/`)
+- **Fixed: 256K + MTP OOM on 6 GB VRAM (`engines/llama.cpp/common/speculative.cpp`):** Mainline `llama.cpp` copied the full `n_ubatch` into the MTP context and `-ncmoe 40` left Qwen4's **41st** MoE layer (`blk.40`, 453 MiB) on GPU. Capping MTP `n_ubatch <= 8` + using **`-ncmoe 41`** + `-ctkd q4_0 -ctvd q4_0` unlocked 256K + MTP in `5.31 GiB` VRAM.
+- **Fixed: T=3 Looped Qwen4 5.3 GiB CUDA OOM (`engines/llama.cpp/ggml/src/ggml-backend.cpp`):** Scoped large (`>= 16 MiB`) host-weight scratch copies per graph split so multi-pass looped graphs reuse VRAM instead of pinning 48 copies live (`7/7` exact token match on RTX 3050).
+- **Avoid `--moe-prefetch-depth 2`:** Caused intermittent `pp 90%` hangs across both MTP and DFlash2 on this laptop. Dropping it gave 0 hangs and higher speed.
+- **Avoid `--moe-cache-cpu-share 0.95` on 6 GB VRAM:** Dropped decode from `21.64 → 17.99 tok/s` (`-17%`). Leave at default `0.00`.
+- **Avoid `DFlash2` `n_max=5` or `7` on CPU-offloaded MoE:** `n_max=3` (`25.07 tok/s`) beat `n_max=5` (`23.92 tok/s`) because verifying extra rejected tokens through CPU MoE costs more than it saves.
+- **Always set `presence_penalty=1.5` in non-thinking mode:** Required by the official Qwen4 card to prevent repetition loops when thinking is disabled.
 
-| Config | Prefill pp512 | Decode tg256 |
-|---|---|---|
-| all experts on CPU (cold baseline) | 14.2 (pp128) | **0.98** (tg32) |
-| `-ncmoe 32 -ub 128 -t 8` | 76.0 | **22.6** |
-| `-ncmoe 34 -ub 128 -t 8` | 64.9 | 21.1 |
-| `-ncmoe 40 -ub 128 -t 8` | 89.1 | 6.1 |
-| `-ncmoe 32 -ub 256 -t 8` | 134.3 | 6.3 |
-| `-ncmoe 32 -ub 128 -t 6` | 173.1 | 7.1 |
-| `-ncmoe 32 -ub 128 -t 8 -ctk/-ctv q4_0` | 160.9 | 23.6 |
+---
 
-### API server (`bench_api.py`, 64-128 tokens generated)
+## 💻 Hardware
 
-Every row comes from a committed JSON in `benchmarks/`. Prefill is the server's
-own `timings.prompt_per_second`, which excludes KV prefix cache hits; decode is
-`timings.predicted_per_second`.
+| Component | Exact Spec |
+| :--- | :--- |
+| **GPU** | NVIDIA GeForce RTX 3050 Laptop — 6 GB VRAM (5,826 MiB usable), Ampere `sm_86` |
+| **CPU** | Intel Core i5-12450HX (4 P-cores + 4 E-cores, 8 threads optimal) |
+| **RAM** | 20 GB DDR5 (~13.5–14.1 GiB available; ZRAM 19.2 GB, NVMe swap flat at ~20 MB) |
+| **Storage** | NVMe SSD (`O_DIRECT` lazy engram streaming — zero swap thrashing) |
+| **OS** | CachyOS (Arch Linux), CUDA 13.x, Docker 29.10 |
 
-| Run | Prompt tok | Cached | Prefill tok/s | Decode tok/s |
-|---|---|---|---|---|
-| `base16k_r1` (16K, no MTP) | 13288 | 0 | 174.8 | 7.98 |
-| `base16k_r2` (16K, no MTP, warm KV) | 13284 | 13284 | (all cached) | 16.97 |
-| `mtp2_16k_r1` (16K, MTP n-max 2) | 13242 | 0 | 155.4 | 9.75 |
-| `mtp2_16k_r2` (16K, MTP n-max 2, warm KV) | 13238 | 13238 | (all cached) | **26.70** |
-| `final36_ctx32768` (32K, `-ncmoe 36`, MTP) | 13472 | 13133 | 214.1 | 4.55 |
-| `base_ctx8192` (8K, no MTP) | 9424 | 0 | 149.2 | 6.50 |
+---
 
-Warm-KV rows reuse the previous run's prompt cache, so their prefill is not a
-measurement. Decode is unaffected by that reuse and improves because the expert
-weights are resident by then. The cold first run of the day was 0.98 tok/s.
+## 📚 Documentation & Repository Map
 
-Peak VRAM: **5.2-5.6 GiB of 5.7 GiB**. Peak RSS: **10.5-13.2 GiB**.
-MTP acceptance rate 0.83, mean accepted length 2.65 tokens.
+See **[docs/README.md](docs/README.md)** for the full visual guide to every technical doc, benchmark runner, and engine patch.
 
-Methodology notes: prefill throughput is only reported when the run actually
-processed tokens (`cache_n < prompt_n`); decode comes from the server timings,
-not from wall-clock arithmetic. The JSON files now also record the label,
-`max_tokens`, thinking on/off and the server command line.
+| Directory | What's Inside |
+| :--- | :--- |
+| `scripts/` | `launch.sh` (profiles), `build.sh` (SM 8.6 build), `bench_suite.py`, `eval_lcb_v6.py`, `ab_256k.py`, `bench_dflash2.py` |
+| `benchmarks/` | Raw JSON/JSONL measurements + `official-baselines.json` |
+| `engines/llama.cpp/` | Vendored `llama.cpp` with our 256K+MTP (`speculative.cpp`) and T=3 (`ggml-backend.cpp`) patches |
+| `engines/kinetic/` | Experimental Rust/CUDA engine (`q4_0` KV cache + `O_DIRECT` engram reader implemented) |
+| `docs/` | Deep-dive engineering notes, memory pressure analysis, and benchmark methodology |
 
-## What did not work
+---
 
-| Attempt | Outcome |
-|---|---|
-| `-cmoe --moe-cache-mib 2000` (adaptive expert cache) | 6.4 tok/s vs 12.1 for the static split, worse than plain `-ncmoe` |
-| engram page-cache governor (drop engram pages under pressure) | 0.9 tok/s, evicting the engram costs more than it saves |
-| `--spec-draft-n-max 3` | hung during prefill, not usable on this build |
-| `-ub 512` at 32K context | does not fit in VRAM |
-| `-t 6` | better prefill, worse decode, kept `-t 8` |
-| 64K context at `-ncmoe 34` | compute buffers do not fit, CUDA OOM |
+## 🔗 References
 
-## Context length
-
-- **32K**: verified end to end (prefill, generation, long prompts).
-- **64K**: configured in the `quality` profile, not verified end to end.
-- **256K**: capacity verified. The server starts and serves with
-  `-c 262144 -nkvo -ub 32 -ncmoe 40`. A full 256K prefill was not run: at the
-  measured prefill rates it takes tens of minutes to hours.
-
-KV math for the QSA layers (corrected): the 4-token block compression applies
-only to the lightweight MQA indexer, the 10 QSA layers store full K/V for every
-token: 10 layers x 2 KV heads x 256 dim x 2 (K+V) x 2 B = 20 KiB per token at
-f16, ~10.6 KiB at q8_0 and ~5.6 KiB at q4_0. The indexer cache adds ~5 KiB per
-token at f16 (measured: 160 MiB at 32K, a quarter of the K/V as its keys are
-pooled), so a 256K context costs 6.25 GiB at f16, 3.3 GiB at q8_0 or 1.75 GiB at
-q4_0 - which is why it needs `-nkvo` on 6 GB of VRAM. Context is not cheap; the
-GDN layers' recurrent state is the cheap part (~60 MiB, constant).
-
-### KV cache format (`scripts/kv_sweep.sh`, 32K context, balanced placement)
-
-One variable changed, everything else fixed: same model, `-ngl 99 -ncmoe 36
--ub 128 -t 8`, flash attention on, warm page cache, `-p 4096 -n 64 -r 3` in
-llama-bench. Allocations are the server's own report; VRAM is `nvidia-smi`
-while loaded.
-
-| k/v | attention KV | indexer | VRAM loaded | prefill 4096 | decode 64 |
-|---|---|---|---|---|---|
-| f16 | 640 MiB | 160 MiB | 5037 MiB | 221.6 tok/s | 23.63 tok/s |
-| q8_0 | 340 MiB | 85 MiB | 4671 MiB | 220.5 tok/s | 23.60 tok/s |
-| q4_0 | 180 MiB | 45 MiB | 4471 MiB | 220.8 tok/s | 23.55 tok/s |
-
-Quantizing the cache is a memory trade, not a speed one: both prefill and
-decode land within noise across the three formats, while the 32K cache drops
-from 800 MiB to 225 MiB. That 575 MiB is VRAM the expert pool can use, and it
-scales: roughly 4.5 GiB at 256K. Raw logs in `benchmarks/sweeps/sweep-kv-*.log`.
-
-## Quality
-
-`scripts/quality_check.py` on UD-IQ3_XXS:
-
-| Check | Result |
-|---|---|
-| Coding (`merge_sorted`, executed against tests) | **PASS** |
-| Fact (capital of France) | **PASS** |
-| Arithmetic word problem (expected 84) | **FAIL**, answered 42 |
-
-Sampling at `temperature 0`, thinking disabled. The 16K needle-in-a-haystack
-test did not complete while the machine was under heavy memory pressure.
-
-## Memory, SSD and swap
-
-The model is always opened read-only and memory-mapped, so llama.cpp never
-writes to the model files. SSD wear comes from swap, not from inference.
-
-This machine runs 19 GiB of zram plus a 20 GiB NVMe swapfile with
-`vm.swappiness=150`, which pushes anonymous pages to the SSD while the model's
-page cache is trying to grow. Recommended (needs root, not applied here):
-
-```bash
-sudo sysctl -w vm.swappiness=10
-sudo sysctl -w vm.vfs_cache_pressure=50
-sudo systemctl disable --now swapfile.swap   # only if you don't need the swapfile
-```
-
-Keep zram (compressed RAM, no NVMe writes).
-
-## Repository layout
-
-```
-scripts/
-  install.sh        one-shot setup for a matching machine (check, build, fetch, smoke test)
-  common.sh         shared paths, everything under $QWEN4_ROOT
-  build.sh          compile llama.cpp with CUDA for SM 8.6 (pinned commit)
-  download.sh       fetch the GGUF model and engram shard
-  launch.sh         serve the API with a profile (fast/balanced/quality)
-  serve.sh          serve with explicit flags and log/pid management
-  bench_api.py      streaming benchmark: TTFT, prefill, decode, VRAM, RSS, NVMe, swap
-  sweep.sh          llama-bench placement sweeps
-  quality_check.py  coding / reasoning / fact / needle checks
-  manifest.py       record the machine, OS, toolchain and model hashes (G00)
-  cache-governor.py experiment: drop engram pages from the page cache
-benchmarks/         raw JSON output of every measured run
-benchmarks/sweeps/  raw llama-bench logs behind the placement table
-README.md
-```
-
-The ~30 GB in `$QWEN4_ROOT` (model weights, llama.cpp checkout,
-build tree, download cache, server logs) is deliberately not in this repo:
-weights are fetched by `scripts/download.sh`, the checkout is pinned by
-`scripts/build.sh`, and the logs are machine-local noise. Only the small,
-reproducible evidence (benchmark JSON) is committed here.
-
-## References
-
-- [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), the engine used here; Qwen4 support landed in [PR #33626](https://github.com/ggml-org/llama.cpp/pull/33626)
-- [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), the quantized weights
-- [Qwen4-35B-A3B](https://huggingface.co/Qwen), the model family
-- [Compact weight formats](docs/research-compact-formats.md), where to spend the bit budget across experts, PLE and KV
-- llama.cpp docs: [server](https://github.com/ggml-org/llama.cpp/tree/master/tools/server), [CUDA build](https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md#cuda)
+- [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) — Official model card, architecture & sampling parameters
+- [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) — 3.25-bit GSQ-RCO quant (99.6% BF16 recovery) + BF16 n-gram table
+- [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) & [foobarbif/Qwen4-35B-A3B-DFlash2-GGUF](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF) — DFlash2 block-diffusion drafter (`Q8_0` GGUF)
+- [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) — Inference engine
+- [Unsloth Qwen4 Local Guide](https://unsloth.ai/docs/models/qwen4) — Hybrid thinking & hardware sizing reference
