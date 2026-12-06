@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 
 SAMPLE_INTERVAL = 0.5
@@ -162,8 +163,24 @@ def server_cmdline(pid):
         return " ".join(a.decode() for a in f.read().split(b"\0") if a)
 
 
+_tokenize_fallback_logged = False
+
+
 def tokenize(base, text):
-    return post_json(base + "/tokenize", {"content": text})["tokens"]
+    """Exact tokens from /tokenize, or placeholder tokens if it is absent."""
+    global _tokenize_fallback_logged
+    try:
+        return post_json(base + "/tokenize", {"content": text})["tokens"]
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+    except urllib.error.URLError:
+        pass
+    if not _tokenize_fallback_logged:
+        print("[/tokenize unavailable] using approximate token count (chars/4)",
+              file=sys.stderr, flush=True)
+        _tokenize_fallback_logged = True
+    return [0] * max(1, len(text) // 4)
 
 
 def stream_chat(base, payload):
