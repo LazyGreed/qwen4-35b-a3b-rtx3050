@@ -2153,7 +2153,7 @@ static int ggml_cuda_try_fuse_ssm_conv_replay(ggml_backend_cuda_context * cuda_c
     const ggml_tensor * x        = cols->src[1];
     const ggml_tensor * c        = conv->src[1];
 
-    if (cols->src[0] != get_rows || tail->view_src != cols || hist_dst->view_src != hist_all ||
+    if (cols->src[0] != get_rows || tail->src[0] != cols || hist_dst->src[0] != hist_all ||
         cpy->src[0] != tail || cpy->src[1] != hist_dst || trans->src[0] != cols || conv->src[0] != trans) {
         return 0;
     }
