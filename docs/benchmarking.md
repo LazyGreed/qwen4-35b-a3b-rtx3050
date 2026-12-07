@@ -180,9 +180,12 @@ python3 -u scripts/eval_lcb_v6.py --effort high \
 
 | Run File | Model, Engine & Config | Context | Warm `tg` | Long-Code `pp` | VRAM (Free) | Quality / Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| `centurion_phase12_occupied.json` | `GSQ-RCO-IQ2_S-Slim` + `DF2 Q4_0` (`dio`, `mc2432`, `LLAMA_ECOSPEC_BUCKETS=1`) | **128K** | **`74.35 tok/s`** | `271+ tok/s` | `~5,629 MiB` (`197`) | Code-edit peak (`11.6×` vs `6.42`, `n-max 7`) |
-| `centurion_phase12_occupied.json` | `GSQ-RCO-IQ2_S-Slim` + `DF2 Q4_0` (`dio`, `mc2432`, Centurion) | **128K** | **`56.48 tok/s`** | `422.7 tok/s` | `5,623 MiB` (`203`) | Sustained 2K Rust (`8.8×` vs `6.42`); Dynamic KV `7.031 MiB/1K` |
-| `centurion_phase12_occupied.json` | `GSQ-RCO-IQ2_S-Slim` + `DF2 Q4_0` (`DEV_MODE=1`, `mmap`, `mc2112`) | **128K** | **`48.25 tok/s`** | `383.0 tok/s` | `5,281 MiB` (`545`) | **`1,256 MiB` `RssAnon`**, `13.38 GiB` sys avail (`128k-iq2s-dflash2`) |
+| `Wave 14 (HEAD=8d2b5f8)` | `GSQ-RCO-IQ2_S-Slim2` + GPU-only `DF2 Q4_0` (`dio`, `mc2528`, `VOCAB=32768`, 40L weighted) | **128K** | **`85.18 tok/s`** | `422.5 tok/s` | `5,611–5,655 MiB` (`171–215`) | Code-edit peak (`13.3×` vs `6.42`, `n-max 7`) |
+| `Wave 14 (HEAD=8d2b5f8)` | `GSQ-RCO-IQ2_S-Slim2` + GPU-only `DF2 Q4_0` (`dio`, `mc2528`, `VOCAB=65536`, 40L weighted) | **128K** | **`68.40 tok/s`** | `422.5 tok/s` | `5,611–5,655 MiB` (`171–215`) | 5-trial `code_edit` (1024 tok) median (`64.39–77.24`; trials `68.40, 64.39, 77.24, 69.67, 65.63`) |
+| `Wave 14 (HEAD=8d2b5f8)` | `GSQ-RCO-IQ2_S-Slim2` + GPU-only `DF2 Q4_0` (`dio`, `mc2528`, `VOCAB=65536`, 40L weighted) | **128K** | **`57.59 tok/s`** | `422.5 tok/s` | `5,611–5,655 MiB` (`171–215`) | 5-trial `rust_2k` (2048 tok) median (`55.81–60.17`; `90.33%` MoE hit, `62.17 MB/cyc`, `256.5 GB/s` eff BW, `79.7–86.6 °C @ 74.7–86.7 W`) |
+| `Wave 14 (HEAD=8d2b5f8)` | `GSQ-RCO-IQ2_S-Slim2` + GPU-only `DF2 Q4_0` (`DEV_MODE=1`, `mmap` + `32 MiB` ring, `mc2528`, weighted) | **128K** | **`50.94 / 54.79`** | `383.0 tok/s` | `5,591 MiB` (`235`) | `rust_2k` / `code_edit`; **`1,152 MiB` `RssAnon`**, `14,773 MiB` (`14.4 GiB`) `MemAvailable` (`128k-iq2s-dflash2`) |
+| `quality_check.py (Slim2)` | `GSQ-RCO-IQ2_S-Slim2` + GPU-only `DF2 Q4_0` (`mc2528`, `VOCAB=65536`) | **128K** | **`72.41` / `52.39`** | `422.5 tok/s` (16K) | `5,611–5,655 MiB` | **6/6 PASS** (`coding/merge_sorted` `72.41 t/s`, `math`, `tool`, `structured`, `needle@4K/16K` `--no-thinking`, PPL `1.930`) |
+| `centurion_phase12_occupied.json` | `GSQ-RCO-IQ2_S-Slim` + `DF2 Q4_0` (`dio`, `mc2432`, Wave 11 baseline) | **128K** | `56.48 / 74.35` | `422.7 tok/s` | `5,623 MiB` (`203`) | Wave 11 sustained 2K Rust / code-edit peak |
 | `ram_cap_128k_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`mc1792`, `dio`, `p_min 0.80`) | **128K** | `50.85 tok/s` | `318.9 tok/s` | `5,447 MiB` (`379`) | Pre-Centurion peak (`2.7 GiB` sys avail) |
 | `vram_tps_push_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`mc1792`, `mmap`, `p_min 0.80`) | **128K** | `50.09 tok/s` | `250.5 tok/s` | `5,447 MiB` (`379`) | `13.6 GiB` sys avail (`DF2 Q4_0`: `222.78 MiB`, `1.63–1.79 ms/cyc`) |
 | `vram_tps_push_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`mc512`, `ub128`, `p_min 0.80`) | **256K** | **`30.85 tok/s`** | `162.5 tok/s` | `5,349 MiB` (`477`) | `256k-iq2s-dflash2` (`4.8×` vs `6.42`, `84–94%` acc) |
@@ -193,3 +196,5 @@ python3 -u scripts/eval_lcb_v6.py --effort high \
 | `dflash2_256k_rtx3050.json` | `GSQ-RCO-IQ3_XXS` + `DFlash2` (`n_max=3`, `mc512`) | **256K** | `25.07 tok/s` | `192.0 tok/s` | `5,631 MiB` (`195`) | **5/6 100%** (`suite_gsq_256k_df2_thinking.json`) |
 | `ab_gsq_vs_ud_256k.json` | `GSQ-RCO-IQ3_XXS` + `MTP` (`n_max=2`, `mc320`) | **256K** | `21.64 tok/s` | `151.7 tok/s` | `5,581 MiB` (`245`) | `87.4%` MTP acceptance |
 | `ab_gsq_vs_ud_256k.json` | `UD-IQ3_XXS` + `MTP` (`n_max=2`) | **256K** | `6.42 tok/s` | — | `5,677 MiB` (`149`) | Original 256K baseline |
+
+**Wave 14 steady-state telemetry (`6,800` cycles, `Slim2`, `dio`, `mc2528`, `VOCAB=65536`, 40-layer weighted):** `TGT 30.98 ms` (`28.58 ms` async + `2.40 ms` sync), `DF2 1.35 ms`, `MoE 90.33%` hit, `62.17 MB/cyc` (`-10.5%` PCIe traffic), `sync_wait 23.09 ms`, `eff_bw 256.5 GB/s`, VRAM `5,611–5,655 MiB` (`171–215 MiB` free), GPU `79.7–86.6 °C @ 74.7–86.7 W`.

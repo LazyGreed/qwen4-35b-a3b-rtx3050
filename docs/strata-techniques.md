@@ -1,6 +1,6 @@
 # Strata techniques worth taking to Qwen4 on 6 GB
 
-> **Centurion Wave 11 status:** Centurion has since ported and measured Dynamic `Q4_0`+QSA KV (`7.031 MiB/1K`, `LLAMA_KV_DYNAMIC=1`), cost-aware EcoSpec drafting (`LLAMA_ECOSPEC=1`, `n-max 7`), and MoE cache/overlap (`LLAMA_HYBRID_COPY=1`, `mc2112`/`mc2432`), reaching **`56.48 tok/s`** sustained (`74.35 tok/s` peak) @ 128K.
+> **Centurion Waves 12–14 status (`HEAD=8d2b5f8`):** Centurion has ported Dynamic `Q4_0`+QSA KV (`7.031 MiB/1K`, `LLAMA_KV_DYNAMIC=1`), GPU-only DFlash2 (`1.35 ms/cyc`) + cost-aware EcoSpec (`n-max 7`), and 40-layer weighted ClassLRU + S3-FIFO cold demotion + pinned ids D2H (`mc2528`, `-10.5%` MoE PCIe traffic, `90.33%` hit, `62.17 MB/cyc`), reaching **`57.59 tok/s`** 5-trial 2K Rust median, **`68.40 tok/s`** code-edit median, and **`85.18 tok/s`** peak (`VOCAB=32768`) @ 128K (`DEV_MODE=1`: `50.94 / 54.79 tok/s`, `14.4 GiB` free).
 
 Status: historical Strata audit. All numbers marked
 "(Strata)" are the Strata authors' measurements on their hardware, not ours;
