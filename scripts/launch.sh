@@ -47,7 +47,9 @@ case "$PROFILE" in
     common[1]="$M"
     [ -f "$MODELS/DFlash2/dflash2-Qwen4-35B-A3B-Q4_0.gguf" ] && DF2_DEF="$MODELS/DFlash2/dflash2-Qwen4-35B-A3B-Q4_0.gguf" || DF2_DEF="$MODELS/DFlash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf"
     DFLASH2_MODEL=${DFLASH2_MODEL:-$DF2_DEF}
-    common+=( -ngl 99 -ncmoe 40 -c 131072 -b 2048 -ub 256 -ctk q4_0 -ctv q4_0 --spec-type draft-dflash2 -md "$DFLASH2_MODEL" -ngld 99 -otd "selector_(predecessor|successor)\.weight=CPU" -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 128 --spec-draft-p-min 0.80 --moe-cache-mib 1792 --no-warmup ) ;;
+    export LLAMA_KV_DYNAMIC=${LLAMA_KV_DYNAMIC:-1}
+    export LLAMA_ECOSPEC=${LLAMA_ECOSPEC:-1}
+    common+=( -ngl 99 -ncmoe 40 -c 131072 -b 2048 -ub 256 -ctk q4_0 -ctv q4_0 --spec-type draft-dflash2 -md "$DFLASH2_MODEL" -ngld 99 -otd "selector_(predecessor|successor)\.weight=CPU" -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 32 --spec-draft-n-max 7 --spec-draft-p-min 0.00 --moe-cache-mib 1792 --no-warmup ) ;;
   256k)
     common+=( -ngl 99 -ncmoe 38 -c 262144 -ctk q4_0 -ctv q4_0 --no-warmup ) ;;
   256k-mtp)
