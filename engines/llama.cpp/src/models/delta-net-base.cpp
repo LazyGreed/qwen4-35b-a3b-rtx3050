@@ -180,7 +180,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     // (built channels first, a transposed concat is much slower than a concat and a transpose)
     ggml_tensor * cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, win_cols), x, 1);
 
-    ggml_tensor * conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
+    ggml_tensor * conv_input = ggml_transpose(ctx0, cols);
     cb(conv_input, "conv_input", il);
 
     // keep: the new tokens stay pending behind the committed window, else commit the last n_conv columns
@@ -234,14 +234,14 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * cv  = ggml_reshape_4d(ctx0, spv,  S_v, H_v,   n_pend, spv->ne[1]);
     ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
 
-    const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
-        // the gdn op can store the new inputs into these rows while it replays them, so it reads a copy
-        return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, true), c->ne[0], c->ne[1], c->ne[2], n_seqs);
+    const auto gather = [&](ggml_tensor * rows, ggml_tensor * c, bool copy) {
+        // the gdn op can store the new inputs into these rows while it replays them; pv is same-thread read-before-write
+        return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, copy), c->ne[0], c->ne[1], c->ne[2], n_seqs);
     };
 
-    ggml_tensor * pk  = gather(spk,  ck);
-    ggml_tensor * pv  = gather(spv,  cv);
-    ggml_tensor * pgb = gather(spgb, cgb);
+    ggml_tensor * pk  = gather(spk,  ck,  true);
+    ggml_tensor * pv  = gather(spv,  cv,  false);
+    ggml_tensor * pgb = gather(spgb, cgb, true);
 
     const bool keep = rs_replay_keep(cparams, n_seq_tokens);
 

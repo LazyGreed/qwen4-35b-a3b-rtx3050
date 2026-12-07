@@ -1151,6 +1151,37 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return false;
     }
 
+    // Fused UNARY + MUL (supports unary feeding either mul->src[0] or mul->src[1], plus 1D/col broadcasts)
+    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL &&
+        unary_ops.size() == 1 && (unary_ops.begin()[0] == GGML_UNARY_OP_SILU || unary_ops.begin()[0] == GGML_UNARY_OP_SIGMOID || unary_ops.begin()[0] == GGML_UNARY_OP_SOFTPLUS)) {
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 1 })) {
+            return false;
+        }
+        const ggml_tensor * unary = cgraph->nodes[node_idx];
+        const ggml_tensor * mul   = cgraph->nodes[node_idx + 1];
+        if (ggml_get_unary_op(unary) != unary_ops.begin()[0] ||
+            (mul->src[0] != unary && mul->src[1] != unary) ||
+            (unary->type != GGML_TYPE_F32 && unary->type != GGML_TYPE_F16 && unary->type != GGML_TYPE_BF16) ||
+            unary->type != mul->type) {
+            return false;
+        }
+        const ggml_tensor * other = (mul->src[0] == unary) ? mul->src[1] : mul->src[0];
+        if (other->type != unary->type || !ggml_is_contiguous_1(other) || !ggml_is_contiguous_1(unary->src[0])) {
+            return false;
+        }
+        const bool same_shape = ggml_are_same_shape(other, unary);
+        const bool bcast_unary_0 = unary->ne[0] == 1 &&
+            unary->ne[1] == mul->ne[1] && unary->ne[2] == mul->ne[2] && unary->ne[3] == mul->ne[3] &&
+            ggml_are_same_shape(other, mul);
+        const bool bcast_other_rows = other->ne[0] == mul->ne[0] &&
+            other->ne[1] == 1 && other->ne[2] == 1 && other->ne[3] == 1 &&
+            ggml_are_same_shape(unary, mul);
+        if (!same_shape && !bcast_unary_0 && !bcast_other_rows) {
+            return false;
+        }
+        return true;
+    }
+
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
         return false;
     }
@@ -1295,7 +1326,17 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         if (other->type != unary->type) {
             return false;
         }
-        if (!ggml_is_contiguous_1(other) || !ggml_is_contiguous_1(unary->src[0]) || !ggml_are_same_shape(other, unary)) {
+        if (!ggml_is_contiguous_1(other) || !ggml_is_contiguous_1(unary->src[0])) {
+            return false;
+        }
+        const bool same_shape = ggml_are_same_shape(other, unary);
+        const bool bcast_unary_0 = unary->ne[0] == 1 &&
+            unary->ne[1] == mul->ne[1] && unary->ne[2] == mul->ne[2] && unary->ne[3] == mul->ne[3] &&
+            ggml_are_same_shape(other, mul);
+        const bool bcast_other_rows = other->ne[0] == mul->ne[0] &&
+            other->ne[1] == 1 && other->ne[2] == 1 && other->ne[3] == 1 &&
+            ggml_are_same_shape(unary, mul);
+        if (!same_shape && !bcast_unary_0 && !bcast_other_rows) {
             return false;
         }
 

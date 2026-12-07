@@ -78,12 +78,11 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     }
     ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
-    ggml_tensor * coeffs_side = ggml_view_3d(ctx0, coeffs, n_groups, kernel_size, n_tokens,
-            coeffs->nb[1], coeffs->nb[3], side * coeffs->nb[2]);
-
-    ggml_tensor * coeff_all = ggml_cont(ctx0, coeffs_side);
-    coeff_all = ggml_reshape_4d(ctx0, coeff_all, 1, n_groups, kernel_size, n_tokens);
-    coeff_all = ggml_repeat_4d(ctx0, coeff_all, group_size, n_groups, kernel_size, n_tokens);
+    ggml_tensor * coeff_view = ggml_view_4d(ctx0, coeffs,
+            1, n_groups, kernel_size, n_tokens,
+            coeffs->nb[0], coeffs->nb[1], coeffs->nb[3],
+            side * coeffs->nb[2]);
+    ggml_tensor * coeff_all = ggml_repeat_4d(ctx0, coeff_view, group_size, n_groups, kernel_size, n_tokens);
 
     ggml_tensor * base_side = ggml_reshape_4d(ctx0,
             ggml_view_1d(ctx0, base, hidden_size * kernel_size, side * base->nb[2]),
@@ -104,10 +103,10 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
         }
         values = ggml_reshape_2d(ctx0, values, hidden_size, n_tokens);
 
-        ggml_tensor * weight = ggml_reshape_2d(ctx0,
-                ggml_cont(ctx0, ggml_view_4d(ctx0, weight_all, group_size, n_groups, 1, n_tokens,
-                        weight_all->nb[1], weight_all->nb[2], weight_all->nb[3], tap * weight_all->nb[2])),
-                hidden_size, n_tokens);
+        ggml_tensor * weight = ggml_view_2d(ctx0, weight_all,
+                hidden_size, n_tokens,
+                weight_all->nb[3],
+                tap * weight_all->nb[2]);
 
         ggml_tensor * term = ggml_mul(ctx0, weight, values);
         result = result ? ggml_add(ctx0, result, term) : term;

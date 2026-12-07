@@ -1795,6 +1795,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     ggml_tensor * padded = build_conv_state_at(inp, ple_conv_state,
             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
             hist, hc_dim, il);
+    if (!ggml_is_contiguous(padded)) {
+        padded = ggml_cont(ctx0, padded);
+    }
 
     ggml_tensor * w = model.layers[il].ple_conv1d;
 
