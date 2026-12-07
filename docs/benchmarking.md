@@ -147,33 +147,44 @@ Both scripts are stdlib-only; no new dependencies are required.
 
 ---
 
-## 256K (`262144`) + 32K `max_tokens` Benchmark Suite (Dec 2026)
+## 128K (`131072`) & 256K (`262144`) Benchmark Suite (Dec 2026)
 
-All 256K runs target the RTX 3050 Laptop 6 GB (`sm_86`) with `q4_0` KV cache and official Qwen4 sampling defaults (`benchmarks/official-baselines.json`).
+All runs below target the **RTX 3050 Laptop 6 GB (`sm_86`)**, `i5-12450HX`, `20 GB DDR5` with `q4_0`/`int4` KV cache and official Qwen4 sampling defaults (`benchmarks/official-baselines.json`).
 
 ### Quick Commands
 
 ```bash
-# 1. Head-to-head 256K A/B (GSQ-RCO-IQ3_XXS vs UD-IQ3_XXS)
-python3 -u scripts/ab_256k.py
+# 1. 128K max-TPS sweep (up to 47.98 tok/s IQ2_S & 37.26 tok/s IQ3_XXS)
+python3 -u scripts/bench_128k_max.py
 
-# 2. DFlash2 Q8_0 + MoE cache sweep (up to 25.07 tok/s warm @ 256K)
-python3 -u scripts/bench_dflash2.py
+# 2. 128K MoE cache vs static -ncmoe vs cpu-share sweep
+python3 -u scripts/bench_128k_tps.py
 
-# 3. 6-suite local quality check (--thinking recommended for coding/agentic parity)
+# 3. 256K GSQ-RCO-IQ2_S + DFlash2 combo sweep (29.18 tok/s warm @ 256K)
+python3 -u scripts/bench_iq2s_combo.py
+
+# 4. Head-to-head Strata Compact 256K (int4 KV) speed + 6-suite quality
+python3 -u scripts/bench_strata_256k.py
+
+# 5. 6-suite local quality check (--thinking recommended for coding/agentic parity)
 python3 -u scripts/bench_suite.py --thinking \
   --suites bfcl_v4,livecodebench,humanbench,reviewbench,testgeneval,contextbench_256k \
   --out benchmarks/suite_latest.json
 
-# 4. Full-dataset LiveCodeBench v6 (175 problems, resumable JSONL vs 70.86% BF16 / 71.24% GSQ-RCO)
+# 6. Full-dataset LiveCodeBench v6 (175 problems, resumable JSONL vs 70.86% BF16 / 71.24% IQ3_XXS / 68.38% IQ2_S)
 python3 -u scripts/eval_lcb_v6.py --effort high \
   --out benchmarks/lcb_v6_gsq_256k_dflash2.jsonl
 ```
 
-### Verified 256K Results Summary
+### Verified 128K & 256K Results Summary
 
-| Run File | Model & Speculative Config | Warm `tg` | Prefill `pp` | VRAM | Quality (`--thinking`) |
-| :--- | :--- | :---: | :---: | :---: | :--- |
-| `dflash2_256k_rtx3050.json` | `GSQ-RCO-IQ3_XXS` + `DFlash2 Q8_0` (`n_max=3`) + `mc512` | **`25.07 tok/s`** | `27.3` (short) / **`192.0`** (9.5K) | `5,631 MiB` | **5/6 100%** (`suite_gsq_256k_df2_thinking.json`) |
-| `ab_gsq_vs_ud_256k.json` | `GSQ-RCO-IQ3_XXS` + `MTP` (`n_max=2`) + `mc320` | `21.64 tok/s` | `151.7` (9.5K) | `5,581 MiB` | Non-thinking smoke logged |
-| `ab_gsq_vs_ud_256k.json` | `UD-IQ3_XXS` + `MTP` (`n_max=2`) | `6.42 tok/s` | `1.78` (short) | `5,677 MiB` | 5/6 100% (non-thinking) |
+| Run File | Model, Engine & Config | Context | Warm `tg` | Long-Code `pp` | VRAM (Free) | Quality / Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| `tps_128k_max_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DFlash2` (`mc1664`, `ub256`, `p_min 0.80`) | **128K** | **`47.98 tok/s`** | `291.0 tok/s` | `5,507 MiB` (`319`) | `96.8%` BF16 recovery · `88–91%` acc |
+| `tps_128k_max_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DFlash2` (`mc1408`, `ub512`, `p_min 0.80`) | **128K** | **`45.91 tok/s`** | **`422.2 tok/s`** | `5,419 MiB` (`407`) | Default `128k-iq2s-dflash2` profile |
+| `tps_128k_max_rtx3050.json` | `GSQ-RCO-IQ3_XXS` + `DFlash2` (`mc1280`, `ub512`, `p_min 0.80`) | **128K** | **`37.26 tok/s`** | `336.7 tok/s` | `5,419 MiB` (`407`) | **`99.6%` BF16 recovery** · `128k-dflash2` |
+| `iq2s_combo_256k_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DFlash2` (`-ncmoe 39`, `mc256`, `p_min 0.80`) | **256K** | **`29.18 tok/s`** | `145.3 tok/s` | `5,567 MiB` (`259`) | Default `256k-iq2s-dflash2` · beats Strata |
+| `strata_256k_rtx3050.json` | `Strata Compact` (`int4` KV, no drafter) | **256K** | `28.00 tok/s` | **`424.7 tok/s`** | `5,201 MiB` (`625`) | `4/6` 100% (`50%` mini-LCB, `89.3%` match) |
+| `dflash2_256k_rtx3050.json` | `GSQ-RCO-IQ3_XXS` + `DFlash2` (`n_max=3`, `mc512`) | **256K** | `25.07 tok/s` | `192.0 tok/s` | `5,631 MiB` (`195`) | **5/6 100%** (`suite_gsq_256k_df2_thinking.json`) |
+| `ab_gsq_vs_ud_256k.json` | `GSQ-RCO-IQ3_XXS` + `MTP` (`n_max=2`, `mc320`) | **256K** | `21.64 tok/s` | `151.7 tok/s` | `5,581 MiB` (`245`) | `87.4%` MTP acceptance |
+| `ab_gsq_vs_ud_256k.json` | `UD-IQ3_XXS` + `MTP` (`n_max=2`) | **256K** | `6.42 tok/s` | — | `5,677 MiB` (`149`) | Original 256K baseline |

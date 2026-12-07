@@ -8,8 +8,8 @@ New here? Follow this reading path from top to bottom—every guide explains *wh
 
 | Document | Audience | What You'll Learn |
 | :--- | :--- | :--- |
-| **[../README.md](../README.md)** | Everyone | 3-step setup, visual 6 GB VRAM memory map, `25.07 tok/s` 256K leaderboard, profiles |
-| **[benchmarking.md](benchmarking.md)** | Everyone | How to run reproducible speed (`ab_256k.py`, `bench_dflash2.py`) and quality (`bench_suite.py`, `eval_lcb_v6.py`) evals against `official-baselines.json` |
+| **[../README.md](../README.md)** | Everyone | 3-step setup, visual 6 GB VRAM memory map, `47.98 tok/s` 128K & `29.18 tok/s` 256K leaderboards, profiles |
+| **[benchmarking.md](benchmarking.md)** | Everyone | How to run reproducible speed (`bench_128k_max.py`, `bench_iq2s_combo.py`, `bench_strata_256k.py`, `ab_256k.py`) and quality (`bench_suite.py`, `eval_lcb_v6.py`) evals against `official-baselines.json` |
 | **[g02-memory-pressure.md](g02-memory-pressure.md)** | Systems / Linux | How 20 GB RAM + ZRAM + NVMe page cache behave under 35B MoE + lazy engram loads |
 | **[qwen4-port.md](qwen4-port.md)** | Engine Devs | Vendored `llama.cpp` patches (`speculative.cpp`, `ggml-backend.cpp`) & Kinetic Rust/CUDA `q4_0` KV + `O_DIRECT` engram status |
 | **[loop-integration.md](loop-integration.md)** | Engine Devs | Looped Qwen4 (`T=3`) architecture, exact-match verification, and split-scoped scratch buffer fix |
