@@ -76,4 +76,9 @@ if [ "${GOVERNOR:-0}" = 1 ]; then
     echo $! > "$LOGS/governor.pid"
 fi
 
+# DEV_MODE=1: run inside a cgroup v2 scope (11G soft / 12G hard cap, nice 10)
+# so mmap keeps ~13.4 GiB available for cargo/rustc while holding ~48.3 tok/s.
+if [ "${DEV_MODE:-0}" = 1 ]; then
+    exec systemd-run --user --scope -p MemoryHigh=11G -p MemoryMax=12G -p Nice=10 -- "$BIN" "${common[@]}" "$@"
+fi
 exec "$BIN" "${common[@]}" "$@"
