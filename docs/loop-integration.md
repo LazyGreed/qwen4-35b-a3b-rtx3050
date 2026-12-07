@@ -1,9 +1,6 @@
 # Looped Qwen4 in llama.cpp: where the integration forks
 
-Status: loop metadata is read (`loop.n_passes`, `loop.core_start`, `loop.core_end`,
-`loop.mixer_layers`, `loop.cd_omega`, commit `bb5672b`); the graph still runs one
-pass. The loop maths are executable in numpy (`tools/loop_reference.py`) with
-golden vectors in `benchmarks/loop_golden_t3.json`.
+Status: `T=3` landed (`7/7` exact token match on RTX 3050 via the split-scoped scratch buffer fix in `engines/llama.cpp/ggml/src/ggml-backend.cpp`). Loop metadata (`loop.n_passes`, `loop.core_start`, `loop.core_end`, `loop.mixer_layers`, `loop.cd_omega`, commit `bb5672b`), the numpy reference (`tools/loop_reference.py`), and golden vectors (`benchmarks/loop_golden_t3.json`) remain the parity baseline.
 
 ## What the loop needs per pass
 

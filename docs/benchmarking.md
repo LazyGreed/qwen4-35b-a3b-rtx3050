@@ -154,7 +154,7 @@ All runs below target the **RTX 3050 Laptop 6 GB (`sm_86`)**, `i5-12450HX`, `20 
 ### Quick Commands
 
 ```bash
-# 1. 128K max-TPS sweep (up to 47.98 tok/s IQ2_S & 37.26 tok/s IQ3_XXS)
+# 1. 128K max-TPS sweep (IQ2_S / IQ3_XXS)
 python3 -u scripts/bench_128k_max.py
 
 # 2. 128K MoE cache vs static -ncmoe vs cpu-share sweep
@@ -180,13 +180,15 @@ python3 -u scripts/eval_lcb_v6.py --effort high \
 
 | Run File | Model, Engine & Config | Context | Warm `tg` | Long-Code `pp` | VRAM (Free) | Quality / Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| `ram_cap_128k_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`mc1792`, `dio`, `p_min 0.80`) | **128K** | **`50.85 tok/s`** | `318.9 tok/s` | `5,447 MiB` (`379`) | Peak TPS (`2.7 GiB` sys avail) |
-| `vram_tps_push_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`mc1792`, `mmap`, `p_min 0.80`) | **128K** | **`50.09 tok/s`** | `250.5 tok/s` | `5,447 MiB` (`379`) | Default `128k-iq2s-dflash2` (`13.6 GiB` avail) |
-| `ram_cap_128k_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`DEV_MODE=1`, `cgroup 11G/12G`) | **128K** | **`48.34 tok/s`** | `285.5 tok/s` | `5,447 MiB` (`379`) | **`1.26 GiB` locked RAM**, `13.4 GiB` avail for `cargo` |
-| `vram_tps_push_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`mc512`, `ub128`, `p_min 0.80`) | **256K** | **`30.85 tok/s`** | `162.5 tok/s` | `5,349 MiB` (`477`) | Default `256k-iq2s-dflash2` (`84–94%` acc) |
-| `tps_128k_max_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DFlash2` (`mc1408`, `ub512`, `p_min 0.80`) | **128K** | **`45.91 tok/s`** | **`422.2 tok/s`** | `5,419 MiB` (`407`) | Default `128k-iq2s-dflash2` profile |
+| `centurion_phase12_occupied.json` | `GSQ-RCO-IQ2_S-Slim` + `DF2 Q4_0` (`dio`, `mc2432`, `LLAMA_ECOSPEC_BUCKETS=1`) | **128K** | **`74.35 tok/s`** | `271+ tok/s` | `~5,629 MiB` (`197`) | Code-edit peak (`11.6×` vs `6.42`, `n-max 7`) |
+| `centurion_phase12_occupied.json` | `GSQ-RCO-IQ2_S-Slim` + `DF2 Q4_0` (`dio`, `mc2432`, Centurion) | **128K** | **`56.48 tok/s`** | `422.7 tok/s` | `5,623 MiB` (`203`) | Sustained 2K Rust (`8.8×` vs `6.42`); Dynamic KV `7.031 MiB/1K` |
+| `centurion_phase12_occupied.json` | `GSQ-RCO-IQ2_S-Slim` + `DF2 Q4_0` (`DEV_MODE=1`, `mmap`, `mc2112`) | **128K** | **`48.25 tok/s`** | `383.0 tok/s` | `5,281 MiB` (`545`) | **`1,256 MiB` `RssAnon`**, `13.38 GiB` sys avail (`128k-iq2s-dflash2`) |
+| `ram_cap_128k_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`mc1792`, `dio`, `p_min 0.80`) | **128K** | `50.85 tok/s` | `318.9 tok/s` | `5,447 MiB` (`379`) | Pre-Centurion peak (`2.7 GiB` sys avail) |
+| `vram_tps_push_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`mc1792`, `mmap`, `p_min 0.80`) | **128K** | `50.09 tok/s` | `250.5 tok/s` | `5,447 MiB` (`379`) | `13.6 GiB` sys avail (`DF2 Q4_0`: `222.78 MiB`, `1.63–1.79 ms/cyc`) |
+| `vram_tps_push_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`mc512`, `ub128`, `p_min 0.80`) | **256K** | **`30.85 tok/s`** | `162.5 tok/s` | `5,349 MiB` (`477`) | `256k-iq2s-dflash2` (`4.8×` vs `6.42`, `84–94%` acc) |
+| `tps_128k_max_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DFlash2` (`mc1408`, `ub512`, `p_min 0.80`) | **128K** | `45.91 tok/s` | **`422.2 tok/s`** | `5,419 MiB` (`407`) | Early 128K `ub512` sweep |
 | `tps_128k_max_rtx3050.json` | `GSQ-RCO-IQ3_XXS` + `DFlash2` (`mc1280`, `ub512`, `p_min 0.80`) | **128K** | **`37.26 tok/s`** | `336.7 tok/s` | `5,419 MiB` (`407`) | **`99.6%` BF16 recovery** · `128k-dflash2` |
-| `iq2s_combo_256k_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DFlash2` (`-ncmoe 39`, `mc256`, `p_min 0.80`) | **256K** | **`29.18 tok/s`** | `145.3 tok/s` | `5,567 MiB` (`259`) | Default `256k-iq2s-dflash2` · beats Strata |
+| `iq2s_combo_256k_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DFlash2` (`-ncmoe 39`, `mc256`, `p_min 0.80`) | **256K** | `29.18 tok/s` | `145.3 tok/s` | `5,567 MiB` (`259`) | Early 256K `IQ2_S` (`Q8_0` drafter) |
 | `strata_256k_rtx3050.json` | `Strata Compact` (`int4` KV, no drafter) | **256K** | `28.00 tok/s` | **`424.7 tok/s`** | `5,201 MiB` (`625`) | `4/6` 100% (`50%` mini-LCB, `89.3%` match) |
 | `dflash2_256k_rtx3050.json` | `GSQ-RCO-IQ3_XXS` + `DFlash2` (`n_max=3`, `mc512`) | **256K** | `25.07 tok/s` | `192.0 tok/s` | `5,631 MiB` (`195`) | **5/6 100%** (`suite_gsq_256k_df2_thinking.json`) |
 | `ab_gsq_vs_ud_256k.json` | `GSQ-RCO-IQ3_XXS` + `MTP` (`n_max=2`, `mc320`) | **256K** | `21.64 tok/s` | `151.7 tok/s` | `5,581 MiB` (`245`) | `87.4%` MTP acceptance |

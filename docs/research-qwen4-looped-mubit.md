@@ -16,7 +16,7 @@ headers only). Both are small overlays on the same base model we serve.
 No LoRA pairs: the `22.8 MB` sushi variant strips the 342 zero `lora_b` pairs, so
 the adapter is only the hyper-connection machinery.
 
-The loop topology (`docs/QWEN4_35B_LOOP_PLAN.md`): prelude `L0..11` runs once
+The loop topology (from upstream `sliderforthewin/Looped-Qwen4-35B-A3B`, `QWEN4_35B_LOOP_PLAN.md`): prelude `L0..11` runs once
 (PLE at `L1`), the core `L12..27` (4 macro-blocks) runs `T` times, coda `L28..39`
 once; `T=2` is 56 effective layers, `T=3` is 72. The cross-pass mixers sit after
 layers 15, 19, 23 and 27, feeding the next pass's workspace. `LoopCD-Hidden`

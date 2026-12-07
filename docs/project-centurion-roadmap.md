@@ -5,19 +5,19 @@
 
 ---
 
-## 0. Verified Starting Baseline & Physics Roofline
+## 0. Verified Wave 11 Baseline & Physics Roofline
 
-| Metric | Current Measured Peak (`34dc31a`) | Rust-Dev Mode (`DEV_MODE=1`) |
+| Metric | Wave 11 Measured Peak (`dio`, `mc2432`) | Rust-Dev Mode (`DEV_MODE=1`, `mmap`, `mc2112`) |
 | :--- | :---: | :---: |
-| **128K Warm Decode** (`IQ2_S` + `DF2 Q4_0` + `selcpu`) | **`52.44 tok/s`** (`--load-mode dio`, `mc1984`) | **`48.34 tok/s`** (`mmap`, `mc1792`, `cgroup 11G/12G`) |
-| **128K Long-Code Decode / Prefill** | **`38.59 tok/s`** / **`422.2 tok/s`** (`ub512`) | **`35.83 tok/s`** / **`285.5 tok/s`** |
-| **256K Warm Decode** | **`30.85 tok/s`** (`mc512`, `477 MiB` free) | **`30.85 tok/s`** |
-| **Locked Private RAM (`RssAnon`) / Avail for `cargo`** | `12.1 GiB` pinned / `2.7 GiB` avail | **`1.26 GiB` locked / `13.4 GiB` avail** |
+| **128K Sustained 2K Rust** (`IQ2_S-Slim` + `DF2 Q4_0`) | **`56.48 tok/s`** (`8.8×` vs `6.42`) | **`48.25 tok/s`** (`cgroup 11G/12G`) |
+| **128K Code-Edit Peak** (`LLAMA_ECOSPEC_BUCKETS=1`) | **`74.35 tok/s`** (`11.6×` vs `6.42`, `n-max 7`) | — |
+| **128K Long-Code Prefill** | **`422.7 tok/s`** | **`383.0 tok/s`** |
+| **256K Warm Decode** (`IQ2_S` + `DF2 Q4_0`, `mc512`) | **`30.85 tok/s`** (`4.8×` vs `6.42`) | **`30.85 tok/s`** |
+| **Locked Private RAM (`RssAnon`) / Sys Avail** | `1,085 MiB` / `2.68 GiB` avail | **`1,256 MiB` `RssAnon` / `13.38 GiB` avail** |
 
-### Why We Are at `52.4 tok/s` Today (`~58 ms` per 3-token cycle)
-- **`~41.5 ms` (73%):** PCIe Gen4 x8 uploading missed routed experts (`1,792–1,984 MiB` GPU cache holds only **~15–17%** of `10,240` experts; ~450 MiB transferred per 3-token verify step at ~11 GB/s).
-- **`~15.0 ms` (27%):** GPU attention, GDN, dense projections, DFlash2 draft pass, and CUDA sync (~200 tok/s theoretical ceiling if 100% VRAM-resident).
-- **Core implication:** Reaching **65 → 80 → 100+ TPS** requires attacking **PCIe expert miss volume & overlap** first, then **increasing committed tokens per verify cycle**, then **SM 8.6 kernel fusion**.
+- **DFlash2 `Q4_0`:** `222.78 MiB`, `1.63–1.79 ms/cyc` (`LLAMA_DFLASH2_VOCAB=32768`).
+- **Dynamic KV (`Q4_0` + QSA):** `7.031 MiB/1K` (`16K→128K`, `LLAMA_KV_DYNAMIC=1`).
+- **Remaining ceiling:** Pushing from **`56.48 / 74.35 tok/s`** toward **`100+ TPS`** shifts focus to **Phase 3** (SM 8.6 kernel fusion, mixed-bit hot/cold experts, and P/E-core hybrid CPU scheduling).
 
 ---
 
@@ -40,33 +40,18 @@
 
 ## 2. Execution Phases
 
-### Phase 0 — Cycle-Level Profiler & True Roofline *(Baseline Audit)*
-- **Goal:** Replace estimates with exact microsecond attribution before writing optimization code.
-- **Work:**
-  - Instrument `engines/llama.cpp/src/llama-moe-cache.cpp` (per-layer hit rate, miss count, bytes uploaded, H2D duration, eviction churn) and `common/speculative.cpp` (DFlash2 draft ms vs target verify ms vs rollback ms).
-  - Run `nsys` / CUDA event timers on occupied **8K, 32K, and 128K** contexts to measure exact GPU compute vs PCIe DMA vs CUDA sync vs QSA/GDN latency.
-  - Publish `benchmarks/centurion_phase0_profile.json` with empirical hardware ceilings per context length.
-- **Exit Criteria:** `<5%` unaccounted cycle time; verified baseline median TPS at occupied 8K / 32K / 128K.
+### Phase 0 — Cycle-Level Profiler & True Roofline *(Shipped)*
+- [x] **Profiler & Audit (`benchmarks/centurion_phase0_profile.json`):** Instrumented `llama-moe-cache.cpp` and `common/speculative.cpp` with per-cycle `draft_ms`, `verify_gpu_ms`, `moe_h2d_ms`, hit rate, and occupied 8K / 32K / 128K ceilings.
 
-### Phase 1 — Dynamic VRAM Redistribution & Zero-Waste Drafting *(Target: **65+ TPS**)*
-- **1A. Dynamic Paged KV ↔ MoE Cache Lending *(Highest ROI)*:**
-  - Currently `128K q4_0 KV` reserves `~720 MiB` VRAM upfront even when only 8K tokens are occupied (~94% wasted).
-  - Implement paged KV allocation (growing in `8K–16K` blocks) and lend unoccupied KV pages directly to `--moe-cache-mib` (`1.8 GiB → ~2.45 GiB` at 8K–32K, shrinking smoothly as context fills toward 128K).
-- **1B. 32K Truncated / L2-Resident DFlash2 Draft Head (`d2t`):**
-  - Build a frequency-ranked `32,768`-token `d2t` mapping + dynamic per-sequence prompt supplement for `dflash2-Qwen4-35B-A3B-Q4_0.gguf` (leverages `llama.cpp`'s existing `d2t` path in `src/models/dflash.cpp`), cutting draft LM-head bandwidth **~8×**.
-- **1C. 3-Bit KV Cache (`turbo3` / QSA-Aware KV):**
-  - Port 3-bit KV quantization (inspired by `llama-cpp-turboquant`) to reclaim `~220 MiB` even at **fully occupied 128K**, pushing `--moe-cache-mib` past `2.05 GiB` at 128K occupied.
-- **Exit Criteria:** `>= 65 TPS` sustained at 8K–32K occupied, `>= 58 TPS` at 128K occupied, `0` accuracy regression on exact path.
+### Phase 1 — Dynamic VRAM Redistribution & Zero-Waste Drafting *(Shipped)*
+- [x] **1A. Dynamic KV (`Q4_0` + QSA, `LLAMA_KV_DYNAMIC=1`):** `7.031 MiB/1K` (`16K→128K`), reclaiming unused KV VRAM directly for `--moe-cache-mib` (`2,112 MiB` `mmap` / `2,432 MiB` `dio`).
+- [x] **1B. 32K Truncated DFlash2 Draft Head (`LLAMA_DFLASH2_VOCAB=32768`):** `DFlash2 Q4_0` (`222.78 MiB`, `1.63–1.79 ms/cyc`) cuts draft LM-head bandwidth.
+- [x] **1C. Multi-Key CUDA Graphs (`GGML_CUDA_GRAPH_MULTI_KEY=1`):** Eliminates mid-generation graph realloc stalls across variable draft/verify shapes.
 
-### Phase 2 — Breaking the 73% PCIe Wall *(Target: **80+ TPS**)*
-- **2A. Dual-Stream Cross-Layer Async VRAM Prefetcher:**
-  - Add a dedicated CUDA H2D copy stream (`cudaStream_t`) + lightweight 1-layer-ahead routing predictor (or draft-token router lookahead) so layer `L+1` expert misses upload **in parallel** with layer `L` GPU compute (zero CPU-side `memcpy` serialization).
-- **2B. Expert-Cost-Aware Speculation + Expert-Grouped Verify Dedup:**
-  - Replace static `n_max=3` with a dynamic cost model choosing draft depth `k ∈ [1..7]` maximizing `E[committed(k)] / (t_gpu(k) + t_pcie(unique_misses(k)))`.
-  - Deduplicate expert loads across all `k+1` verified positions and execute one fused grouped GEMM per unique expert.
-- **2C. Hybrid Drafting (DFlash2 + Cost-Gated Code-Copy / Prompt Lookup):**
-  - Diagnose and fix why `ngram-map-k4v,draft-dflash2` hung on 6 GB; implement a lightweight zero-VRAM prompt-lookup / code-copy drafter that automatically takes over during edits/refactors/repetitive tool JSON, targeting **`>= 4.5–6.0` committed tokens per cycle**.
-- **Exit Criteria:** `>= 80 TPS` sustained on coding/agentic workloads at 8K–32K occupied, `>= 68 TPS` at 128K occupied.
+### Phase 2 — Breaking the PCIe Wall & EcoSpec *(Shipped)*
+- [x] **2A. MoE Overlap, Cache & Staging (`LLAMA_HYBRID_COPY=1`, `mc2112`/`mc2432`):** Overlaps H2D expert transfers with GPU compute and eliminates CPU staging bottlenecks.
+- [x] **2B. GDN Replay Fusion, MMF Small-N & MMVQ 16-Lane:** Cuts GPU-side Gated DeltaNet and small-batch `IQ2_S` matmul latency on `sm_86`.
+- [x] **2C. EcoSpec Calibration & Buckets (`LLAMA_ECOSPEC=1`, `LLAMA_ECOSPEC_BUCKETS=1`, `n-max 7`):** Cost-aware speculation reaches **`56.48 tok/s`** sustained 2K Rust and **`74.35 tok/s`** code-edit peak @ 128K.
 
 ### Phase 3 — SM 8.6 Kernel Fusion, Mixed-Bit Experts & Hybrid Scheduling *(Target: **100+ TPS**)*
 - **3A. Ampere SM 8.6 Specialized CUDA Kernels:**
@@ -83,8 +68,7 @@
 
 ---
 
-## 3. Immediate Next Action (Phase 0 Kickoff)
+## 3. Immediate Next Action (Phase 3 Kickoff)
 
-1. Build `scripts/profile_centurion.py` + minimal timing counters in `llama-moe-cache.cpp` and `common/speculative.cpp`.
-2. Capture exact per-cycle breakdown (`draft_ms`, `verify_gpu_ms`, `moe_h2d_ms`, `hit_rate`, `unique_misses_per_step`) at **8K, 32K, and 128K occupied contexts**.
-3. Use those measured bottlenecks to kick off **Phase 1A (Dynamic Paged KV ↔ MoE Cache)** or **Phase 1B (32K `d2t` DFlash2 head)**—whichever Phase 0 proves has the largest `ms/step` win.
+1. Profile remaining `sm_86` kernel bottlenecks after Wave 11 (`56.48` sustained / `74.35 tok/s` peak).
+2. Prototype **3B (Hot/Cold Mixed-Bit Experts)** and **3C (P/E-Core Hybrid CPU Miss Execution)** gated on held-out LCB v6 / BFCL v4 parity.

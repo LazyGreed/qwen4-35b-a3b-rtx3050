@@ -7,8 +7,7 @@ v0.1.1, Apache-2.0, `LICENSE` and `NOTICE` kept). All port work happens there.
 
 Status: the layer stack, QSA attention, hyper-connections, the engram input
 and the CPU prediction block are wired, the `qwen4exp` family is registered,
-and the real Qwen4 GGUF runs on the CPU. The CPU KV cache now stores f16,
-q8_0 or q4_0; the GPU backends keep f16 or q8_0.
+and the real Qwen4 GGUF runs on the CPU. The CPU and CUDA backends both support `f16`, `q8_0`, and `q4_0` KV storage.
 
 ## What Qwen4 needs, and where it goes
 
@@ -101,7 +100,7 @@ work.) `cargo clippy -p kinetic-models -- -D warnings` is clean.
 The real file `Qwen4-looped-T3.gguf` loads and answers on the CPU:
 
 ```
-./target/debug/kinetic run -m /nixcord/data/qwen4/models/Qwen4-looped-T3.gguf --device cpu -n 8 --temp 0 -p "The capital of France is"
+./target/debug/kinetic run -m $MODELS/Qwen4-looped-T3.gguf --device cpu -n 8 --temp 0 -p "The capital of France is"
 The capital of France is **Paris**.
 [8 tokens at 0.0 tok/s; prompt 28 tokens at 0.2 tok/s on the CPU]
 ```

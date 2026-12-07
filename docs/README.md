@@ -1,20 +1,18 @@
-# 📚 Documentation Hub
+# Documentation Hub
 
-New here? Follow this reading path from top to bottom—every guide explains *why* each optimization matters in plain English before diving into code and measurements.
-
-![Documentation Reading Path](assets/docs-map.svg)
+Technical guides, benchmark methodology, and engine architecture notes for Qwen4-35B-A3B on RTX 3050 6 GB.
 
 ## Guide Index
 
 | Document | Audience | What You'll Learn |
 | :--- | :--- | :--- |
-| **[../README.md](../README.md)** | Everyone | 3-step setup, visual 6 GB VRAM memory map, `50.85 tok/s` 128K & `30.85 tok/s` 256K leaderboards, profiles |
-| **[benchmarking.md](benchmarking.md)** | Everyone | How to run reproducible speed (`bench_128k_max.py`, `bench_iq2s_combo.py`, `bench_strata_256k.py`, `ab_256k.py`) and quality (`bench_suite.py`, `eval_lcb_v6.py`) evals against `official-baselines.json` |
+| **[../README.md](../README.md)** | Everyone | 3-step setup, 6 GB VRAM memory map, `56.48` / `74.35 tok/s` 128K & `30.85 tok/s` 256K leaderboards, profiles |
+| **[benchmarking.md](benchmarking.md)** | Everyone | Reproducible speed (`bench_centurion_occupied.py`, `bench_128k_max.py`, `bench_iq2s_combo.py`, `bench_strata_256k.py`) & quality (`bench_suite.py`, `eval_lcb_v6.py`) evals |
 | **[g02-memory-pressure.md](g02-memory-pressure.md)** | Systems / Linux | How 20 GB RAM + ZRAM + NVMe page cache behave under 35B MoE + lazy engram loads |
-| **[qwen4-port.md](qwen4-port.md)** | Engine Devs | Vendored `llama.cpp` patches (`speculative.cpp`, `ggml-backend.cpp`) & Kinetic Rust/CUDA `q4_0` KV + `O_DIRECT` engram status |
-| **[loop-integration.md](loop-integration.md)** | Engine Devs | Looped Qwen4 (`T=3`) architecture, exact-match verification, and split-scoped scratch buffer fix |
+| **[qwen4-port.md](qwen4-port.md)** | Engine Devs | Kinetic Rust/CUDA `qwen4exp` port (`f16`/`q8_0`/`q4_0` KV on CPU & CUDA, engram, QSA) |
+| **[loop-integration.md](loop-integration.md)** | Engine Devs | Looped Qwen4 (`T=3` landed, `7/7` exact match), cache-layer layout, and split-scoped scratch fix |
 | **[research-compact-formats.md](research-compact-formats.md)** | Quantization | Sub-4-bit MoE formats, GSQ-RCO vs Unsloth Dynamic, and bit-width vs quality tradeoffs |
 | **[lookatmyquant-qwen4.md](lookatmyquant-qwen4.md)** | Quantization | Per-tensor quantization analysis of Qwen4-35B-A3B |
-| **[research-qwen4-looped-mubit.md](research-qwen4-looped-mubit.md)** | Research | Analysis of Looped Qwen4 adapters and MubitLabs 512-fact sparse n-gram memory patches (and why Mubit doesn't affect speed) |
+| **[research-qwen4-looped-mubit.md](research-qwen4-looped-mubit.md)** | Research | Analysis of Looped Qwen4 adapters and MubitLabs 512-fact sparse n-gram memory patches |
 | **[strata-techniques.md](strata-techniques.md)** | Engine Devs | MoE caching, prefetching, and hybrid CPU+GPU scheduling techniques |
-| **[project-centurion-roadmap.md](project-centurion-roadmap.md)** | Engine Devs | **Project Centurion:** Phased engineering roadmap from `52.44 tok/s` toward `100+ TPS` on RTX 3050 6 GB |
+| **[project-centurion-roadmap.md](project-centurion-roadmap.md)** | Engine Devs | **Project Centurion:** Wave 11 shipped (`56.48` / `74.35 tok/s` @ 128K) & Phase 3–4 roadmap toward `100+ TPS` |

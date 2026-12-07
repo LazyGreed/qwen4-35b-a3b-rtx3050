@@ -1,6 +1,8 @@
 # Compact weight formats: where the bits go
 
-Status: research note. Sizes and throughput outside the one measured row are
+> **Centurion Wave 11 status:** `IQ2_S-Slim` + `DFlash2 Q4_0` (`222.78 MiB`, `1.63–1.79 ms/cyc`) + Dynamic `Q4_0`+QSA KV (`7.031 MiB/1K` `16K→128K`) is shipped and measured at **`56.48 tok/s`** sustained (`74.35 tok/s` code-edit peak) @ 128K.
+
+Status: research note. Sizes and throughput outside the measured rows are
 estimates, labelled as such; the kernel and source references are the evidence.
 
 **Resolved:** keep experts at IQ3-class, spend the bit cut on the PLE table
@@ -129,6 +131,4 @@ Kill criterion: B loses more than 2% accuracy or adds more than 2% perplexity,
 or saves less than 4 GB RSS/NVMe. If B passes, repeat with Q1_0; if it fails,
 keep Q4_0 and test KV q4 V instead (next cheapest 0.17-1.3 GB).
 
-Prerequisite gap: only the IQ3 pack, MTP and loop adapter exist under
-`/nixcord/data/qwen4/models`; requantizing needs the original checkpoint, or
-`--allow-requantize` for a smoke test only.
+Prerequisite gap: requantizing from scratch needs the original checkpoint under `$MODELS`, or `--allow-requantize` for a smoke test only.

@@ -1,6 +1,8 @@
 # Strata techniques worth taking to Qwen4 on 6 GB
 
-Status: audit only. Nothing from Strata is ported. All numbers marked
+> **Centurion Wave 11 status:** Centurion has since ported and measured Dynamic `Q4_0`+QSA KV (`7.031 MiB/1K`, `LLAMA_KV_DYNAMIC=1`), cost-aware EcoSpec drafting (`LLAMA_ECOSPEC=1`, `n-max 7`), and MoE cache/overlap (`LLAMA_HYBRID_COPY=1`, `mc2112`/`mc2432`), reaching **`56.48 tok/s`** sustained (`74.35 tok/s` peak) @ 128K.
+
+Status: historical Strata audit. All numbers marked
 "(Strata)" are the Strata authors' measurements on their hardware, not ours;
 our own figures are marked unmeasured.
 
