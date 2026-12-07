@@ -1653,12 +1653,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     double ecospec_ctok_ms =  6.0; // marginal ms per extra drafted token (MoE misses + verify GEMM)
     int64_t ecospec_last_us = 0;
     int32_t ecospec_last_k  = -1;
+    bool    hybrid_copy_enabled = false;
+    int32_t hybrid_copy_max     = 8;
 
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         ecospec_enabled = std::getenv("LLAMA_ECOSPEC") != nullptr;
+        hybrid_copy_enabled = std::getenv("LLAMA_HYBRID_COPY") != nullptr;
+        if (hybrid_copy_enabled) {
+            if (const char * v = std::getenv("LLAMA_HYBRID_COPY_MAX")) {
+                hybrid_copy_max = std::clamp(std::atoi(v), 4, 16);
+            }
+            LOG_INF("%s: Hybrid code-copy fast path enabled (max=%d)\n", __func__, hybrid_copy_max);
+        }
         if (ecospec_enabled) {
             if (const char * v = std::getenv("LLAMA_ECOSPEC_CTOK")) {
                 ecospec_ctok_ms = std::max(0.5, std::atof(v));
@@ -1703,6 +1712,42 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
+            }
+
+            // Centurion Phase 2C: 0.01ms suffix-match code-copy fast path before DFlash2
+            const bool sample_mode = params.probabilistic && dp.result_q;
+            if (hybrid_copy_enabled && !sample_mode && dp.prompt && dp.prompt->size() >= 12) {
+                const auto & pr = *dp.prompt;
+                const int64_t N = (int64_t) pr.size();
+                llama_token k0, k1, k2, k3, k4;
+                int64_t search_end;
+                if (pr[N - 1] == dp.id_last) {
+                    k0 = pr[N - 5]; k1 = pr[N - 4]; k2 = pr[N - 3]; k3 = pr[N - 2]; k4 = pr[N - 1];
+                    search_end = N - 6;
+                } else {
+                    k0 = pr[N - 4]; k1 = pr[N - 3]; k2 = pr[N - 2]; k3 = pr[N - 1]; k4 = dp.id_last;
+                    search_end = N - 5;
+                }
+                const int64_t search_beg = std::max<int64_t>(0, N - 16384);
+                int64_t match_pos = -1;
+                for (int64_t j = search_end - 5; j >= search_beg; --j) {
+                    if (pr[j + 4] == k4 && pr[j + 3] == k3 && pr[j + 2] == k2 && pr[j + 1] == k1 && pr[j] == k0) {
+                        match_pos = j + 5;
+                        break;
+                    }
+                }
+                if (match_pos >= 0 && match_pos + 4 <= N) {
+                    int32_t lim = std::min(hybrid_copy_max, this->n_max);
+                    if (dp.n_max > 0) lim = std::min(lim, dp.n_max);
+                    int32_t cnt = (int32_t) std::min<int64_t>(lim, N - match_pos);
+                    if (cnt >= 4) {
+                        auto & result = *dp.result;
+                        for (int32_t c = 0; c < cnt; ++c) {
+                            result.push_back(pr[match_pos + c]);
+                        }
+                        continue; // skip DFlash2 GPU pass completely!
+                    }
+                }
             }
 
             common_sampler_reset(smpls[seq_id].get());

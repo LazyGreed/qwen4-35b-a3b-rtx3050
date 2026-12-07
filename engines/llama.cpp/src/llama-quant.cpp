@@ -3413,7 +3413,15 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
         metadata[i].allows_quantization = tensor_allows_quantization(params, model->arch, tensor);
 
-        if (metadata[i].allows_quantization) { metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]); }
+        if (params->only_copy) {
+            const ggml_type manual_type = tensor_type_override_for(qs, tensor->name);
+            if (manual_type != GGML_TYPE_COUNT) {
+                metadata[i].allows_quantization = true;
+                metadata[i].target_type = manual_type;
+            } else {
+                metadata[i].target_type = tensor->type;
+            }
+        } else if (metadata[i].allows_quantization) { metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]); }
         else { metadata[i].target_type = tensor->type; }
 
         if (metadata[i].allows_quantization && unused_kv_tensors.count(metadata[i].name)) {
