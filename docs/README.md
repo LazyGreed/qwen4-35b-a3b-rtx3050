@@ -17,3 +17,4 @@ New here? Follow this reading path from top to bottom—every guide explains *wh
 | **[lookatmyquant-qwen4.md](lookatmyquant-qwen4.md)** | Quantization | Per-tensor quantization analysis of Qwen4-35B-A3B |
 | **[research-qwen4-looped-mubit.md](research-qwen4-looped-mubit.md)** | Research | Analysis of Looped Qwen4 adapters and MubitLabs 512-fact sparse n-gram memory patches (and why Mubit doesn't affect speed) |
 | **[strata-techniques.md](strata-techniques.md)** | Engine Devs | MoE caching, prefetching, and hybrid CPU+GPU scheduling techniques |
+| **[project-centurion-roadmap.md](project-centurion-roadmap.md)** | Engine Devs | **Project Centurion:** Phased engineering roadmap from `52.44 tok/s` toward `100+ TPS` on RTX 3050 6 GB |
