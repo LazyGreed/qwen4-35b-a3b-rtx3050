@@ -535,6 +535,7 @@ llama_context::llama_context(
             dyn_kv_enabled         = true;
             dyn_kv_max             = cparams.n_ctx;
             dyn_kv_init            = 16384;
+            dyn_lend_mib_per_k     = 7.03125; // exact 5.625 main Q4_0 KV + 1.40625 QSA indexer Q4_0 per 1K tokens
             if (const char * v = std::getenv("LLAMA_KV_DYNAMIC_INIT")) {
                 dyn_kv_init = std::clamp<uint32_t>((uint32_t) std::atoi(v), 4096, dyn_kv_max);
             }

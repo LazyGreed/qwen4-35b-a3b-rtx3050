@@ -3163,19 +3163,51 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 }
 
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    static const bool multi_key = std::getenv("GGML_CUDA_GRAPH_MULTI_KEY") != nullptr;
+    static const bool multi_key = []() {
+        const char * env = std::getenv("GGML_CUDA_GRAPH_MULTI_KEY");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
     if (!multi_key || cgraph->n_nodes <= 0) {
         return cgraph->nodes[0];
     }
-    uintptr_t h = (uintptr_t) cgraph->nodes[0];
-    h ^= (uintptr_t) cgraph->n_nodes * 0x9e3779b97f4a7c15ULL;
-    const ggml_tensor * n0 = cgraph->nodes[0];
-    h ^= ((uintptr_t) n0->ne[0] << 1) ^ ((uintptr_t) n0->ne[1] << 13) ^ ((uintptr_t) n0->ne[2] << 25);
-    if (cgraph->n_nodes > 1) {
-        const ggml_tensor * n1 = cgraph->nodes[cgraph->n_nodes - 1];
-        h ^= ((uintptr_t) n1->ne[1] << 7) ^ ((uintptr_t) n1->ne[2] << 19);
+
+    auto hash_combine = [](uint64_t & h, uint64_t v) {
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    };
+    auto hash_node = [&](uint64_t & h, const ggml_tensor * n) {
+        hash_combine(h, (uint64_t) n->op);
+        hash_combine(h, (uint64_t) n->ne[0]);
+        hash_combine(h, (uint64_t) n->ne[1]);
+        hash_combine(h, (uint64_t) n->ne[2]);
+        hash_combine(h, (uint64_t) n->ne[3]);
+    };
+
+    uint64_t h = (uint64_t) (uintptr_t) cgraph->nodes[0];
+    hash_combine(h, (uint64_t) cgraph->n_nodes);
+
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (!n || ggml_cuda_is_view_or_noop(n) || ggml_nelements(n) == 0) {
+            continue;
+        }
+        hash_node(h, n);
+        break;
     }
-    return (const void *) h;
+
+    if (const ggml_tensor * mid = cgraph->nodes[cgraph->n_nodes / 2]) {
+        hash_node(h, mid);
+    }
+
+    for (int i = cgraph->n_nodes - 1; i >= 0; --i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (!n || ggml_cuda_is_view_or_noop(n) || ggml_nelements(n) == 0) {
+            continue;
+        }
+        hash_node(h, n);
+        break;
+    }
+
+    return (const void *) (uintptr_t) h;
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {

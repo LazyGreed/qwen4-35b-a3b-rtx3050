@@ -1648,13 +1648,17 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<int64_t>      dflash2_seed;
 
     // Centurion EcoSpec: online cost-aware optimal draft length k* = argmax_k E[committed(k)] / (T0 + k * c_tok)
-    bool   ecospec_enabled = false;
-    double ecospec_t0_ms   = 32.0; // base verify+draft cycle ms at k=0
-    double ecospec_ctok_ms =  6.0; // marginal ms per extra drafted token (MoE misses + verify GEMM)
-    int64_t ecospec_last_us = 0;
-    int32_t ecospec_last_k  = -1;
-    bool    hybrid_copy_enabled = false;
-    int32_t hybrid_copy_max     = 8;
+    bool    ecospec_enabled       = false;
+    bool    ecospec_buckets       = true;  // quantize best_k to {0, min(3, n_max), n_max} to limit CUDA graph shapes
+    double  ecospec_t0_ms         = 32.0;  // base verify+draft cycle ms at k=0
+    double  ecospec_ctok_ms       =  6.0;  // marginal ms per extra drafted token (MoE misses + verify GEMM)
+    double  ecospec_cal           =  0.88; // online EMA calibration factor for DFlash2 top-k softmax -> acceptance
+    double  ecospec_last_pred_acc =  0.0;  // predicted E[accepted draft tokens] for ecospec_last_k
+    int64_t ecospec_last_us       =  0;
+    int32_t ecospec_last_k        = -1;
+    bool    hybrid_copy_enabled   = false;
+    bool    hybrid_copy_override  = false;
+    int32_t hybrid_copy_max       =  7;
 
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
@@ -1664,9 +1668,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         hybrid_copy_enabled = std::getenv("LLAMA_HYBRID_COPY") != nullptr;
         if (hybrid_copy_enabled) {
             if (const char * v = std::getenv("LLAMA_HYBRID_COPY_MAX")) {
-                hybrid_copy_max = std::clamp(std::atoi(v), 4, 16);
+                hybrid_copy_max      = std::clamp(std::atoi(v), 4, 16);
+                hybrid_copy_override = true;
             }
-            LOG_INF("%s: Hybrid code-copy fast path enabled (max=%d)\n", __func__, hybrid_copy_max);
+            LOG_INF("%s: Hybrid code-copy fast path enabled (max=%d%s)\n", __func__,
+                    hybrid_copy_max, hybrid_copy_override ? ", uncapped" : "");
         }
         if (ecospec_enabled) {
             if (const char * v = std::getenv("LLAMA_ECOSPEC_CTOK")) {
@@ -1675,7 +1681,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             if (const char * v = std::getenv("LLAMA_ECOSPEC_T0")) {
                 ecospec_t0_ms = std::max(5.0, std::atof(v));
             }
-            LOG_INF("%s: EcoSpec enabled (T0=%.1fms, c_tok=%.1fms)\n", __func__, ecospec_t0_ms, ecospec_ctok_ms);
+            if (const char * v = std::getenv("LLAMA_ECOSPEC_BUCKETS")) {
+                ecospec_buckets = std::atoi(v) != 0;
+            }
+            LOG_INF("%s: EcoSpec enabled (T0=%.1fms, c_tok=%.1fms, buckets=%d, cal=%.2f)\n",
+                    __func__, ecospec_t0_ms, ecospec_ctok_ms, (int) ecospec_buckets, ecospec_cal);
         }
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
@@ -1693,6 +1703,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
+            if (ecospec_enabled && seq_id == 0) {
+                ecospec_last_k        = -1;
+                ecospec_last_pred_acc = 0.0;
+            }
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -1737,13 +1751,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 }
                 if (match_pos >= 0 && match_pos + 4 <= N) {
-                    int32_t lim = std::min(hybrid_copy_max, this->n_max);
+                    int32_t lim = hybrid_copy_override ? hybrid_copy_max : std::min(hybrid_copy_max, this->n_max);
                     if (dp.n_max > 0) lim = std::min(lim, dp.n_max);
                     int32_t cnt = (int32_t) std::min<int64_t>(lim, N - match_pos);
                     if (cnt >= 4) {
                         auto & result = *dp.result;
                         for (int32_t c = 0; c < cnt; ++c) {
                             result.push_back(pr[match_pos + c]);
+                        }
+                        if (ecospec_enabled && seq_id == 0) {
+                            ecospec_last_k        = -1;
+                            ecospec_last_pred_acc = 0.0;
+                            ecospec_last_us       = ggml_time_us();
                         }
                         continue; // skip DFlash2 GPU pass completely!
                     }
@@ -1823,12 +1842,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 }
                 ecospec_last_us = now_us;
 
+                const int32_t k_max = n_block_tokens - 1;
+                const int32_t k_mid = std::min<int32_t>(3, k_max);
+
                 std::vector<llama_token> cand_toks;
-                cand_toks.reserve(n_block_tokens - 1);
-                double cum_p    = 1.0;
-                double exp_tok  = 1.0; // +1 guaranteed target bonus token
-                double best_tps = exp_tok / ecospec_t0_ms;
-                int32_t best_k  = 0;
+                cand_toks.reserve(k_max);
+                double cum_p         = 1.0;
+                double exp_tok       = 1.0; // +1 guaranteed target bonus token
+                double best_tps      = exp_tok / ecospec_t0_ms;
+                double best_pred_acc = 0.0;
+                int32_t best_k       = 0;
 
                 int32_t predecessor = 0;
                 for (int32_t i = 1; i < n_block_tokens; ++i) {
@@ -1840,24 +1863,27 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     for (int32_t k = 0; k < top_k; ++k) {
                         sum += std::exp((scores[k] - scores[predecessor]) / temp);
                     }
-                    // DFlash2 top-k softmax overestimates full-vocab acceptance; 0.88x calibration trims wasted tail misses
-                    const double p_i = 0.88 / (double) sum;
+                    // online-calibrated DFlash2 top-k softmax -> full-vocab acceptance probability
+                    const double p_i = std::min(1.0, ecospec_cal / (double) sum);
                     cand_toks.push_back((llama_token) row[predecessor]);
                     cum_p   *= p_i;
                     exp_tok += cum_p;
                     const double tps_k = exp_tok / (ecospec_t0_ms + i * ecospec_ctok_ms);
-                    if (tps_k > best_tps) {
-                        best_tps = tps_k;
-                        best_k   = i;
+                    const bool is_bucket = !ecospec_buckets || i == 1 || i == k_mid || i == k_max;
+                    if (is_bucket && tps_k > best_tps) {
+                        best_tps      = tps_k;
+                        best_k        = i;
+                        best_pred_acc = exp_tok - 1.0;
                     }
-                    if (cum_p < 0.05) {
+                    if (cum_p < 0.05 && (!ecospec_buckets || i >= k_mid)) {
                         break;
                     }
                 }
                 for (int32_t i = 0; i < best_k; ++i) {
                     result.push_back(cand_toks[i]);
                 }
-                ecospec_last_k = best_k;
+                ecospec_last_k        = best_k;
+                ecospec_last_pred_acc = best_pred_acc;
             } else {
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
@@ -1915,8 +1941,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 if (sample) {
                     dp.result_q->clear();
                 }
+                if (ecospec_enabled && !sample && seq_id == 0) {
+                    ecospec_last_k        = 0;
+                    ecospec_last_pred_acc = 0.0;
+                }
             }
         }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (!is_other && ecospec_enabled && seq_id == 0 && ecospec_last_k > 0 && ecospec_last_pred_acc > 0.0) {
+            const double obs_rate  = std::min<double>(n_accepted, ecospec_last_k) / (double) ecospec_last_k;
+            const double pred_rate = ecospec_last_pred_acc / (double) ecospec_last_k;
+            ecospec_cal = std::clamp(ecospec_cal + 0.05 * (obs_rate - pred_rate), 0.50, 1.05);
+        }
+        common_speculative_impl_draft_dflash::accept(seq_id, n_accepted, is_other);
     }
 };
 
