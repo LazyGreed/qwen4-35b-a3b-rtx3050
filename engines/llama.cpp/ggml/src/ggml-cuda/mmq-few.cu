@@ -49,7 +49,7 @@ static constexpr __host__ __device__ mmq_q8_1_ds_layout mmq_few_ds_layout(const 
 // Units of 256 values per ring stage: 1 for Q6_K/Q5_K/IQ4_XS (doubles sm_86 occupancy and pipelines K=2048), 3 column groups, and 32-row tiles, else 2.
 // fp4: NVFP4 with 4-bit src1, which has enough free registers for 2 units with 3 column groups.
 static constexpr __host__ __device__ int mmq_few_nunits_stage(const ggml_type type, const int ncg, const int nmt, const bool fp4) {
-    return type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ4_XS || (ncg > 2 && !fp4) || nmt > 1 ? 1 : 2;
+    return type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ4_XS || (ncg > 2 && !fp4) || nmt > 1 ? 1 : 2;
 }
 
 // A third ring stage only makes Q6_K faster, the other types get slower on large matrices.
@@ -1536,7 +1536,7 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         case GGML_TYPE_Q6_K:   return 4;
         case GGML_TYPE_Q8_0:   return 5;
         case GGML_TYPE_IQ3_S:  return 5;
-        case GGML_TYPE_IQ4_XS: return (cc == GGML_CUDA_CC_AMPERE || cc == 860) ? 4 : 6;
+        case GGML_TYPE_IQ4_XS: return (cc == GGML_CUDA_CC_AMPERE || cc == 860) ? 3 : 6;
         default:               return 0;
     }
 }
@@ -1551,6 +1551,10 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     const bool fp4       = !ids && mmq_few_use_fp4(src0->type, prec_requested, cc);
     const int  min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], ids != nullptr, fp4);
     if (min_ncols == 0 || ncols < min_ncols || ncols > MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS) {
+        return false;
+    }
+    // Small-N dense matrices underutilize SMs with 16-row CTAs and pay an extra quantize launch; keep them on MMVQ.
+    if (!ids && src0->ne[0] <= 2048 && src0->ne[1] <= 512) {
         return false;
     }
     // MUL_MAT_ID: the pairs are built in shared memory

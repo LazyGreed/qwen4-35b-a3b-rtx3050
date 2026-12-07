@@ -165,9 +165,12 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     if (cc < GGML_CUDA_CC_VOLTA) {
         return false;
     }
-    //we only support fusion for ncols_dst = 1
+    // Support multi-column MMVQ fusion for Q4_K (e.g. ffn_gate/up_shexp + SWIGLU at ne11=2..8)
     if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
-        return false;
+        if (!(src0->type == GGML_TYPE_Q4_K && dst->ne[1] <= MMVQ_MAX_BATCH_SIZE &&
+              !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, tensor, cc))) {
+            return false;
+        }
     }
 
     if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc)) {
