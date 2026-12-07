@@ -1647,10 +1647,27 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    // Centurion EcoSpec: online cost-aware optimal draft length k* = argmax_k E[committed(k)] / (T0 + k * c_tok)
+    bool   ecospec_enabled = false;
+    double ecospec_t0_ms   = 32.0; // base verify+draft cycle ms at k=0
+    double ecospec_ctok_ms =  6.0; // marginal ms per extra drafted token (MoE misses + verify GEMM)
+    int64_t ecospec_last_us = 0;
+    int32_t ecospec_last_k  = -1;
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
+        ecospec_enabled = std::getenv("LLAMA_ECOSPEC") != nullptr;
+        if (ecospec_enabled) {
+            if (const char * v = std::getenv("LLAMA_ECOSPEC_CTOK")) {
+                ecospec_ctok_ms = std::max(0.5, std::atof(v));
+            }
+            if (const char * v = std::getenv("LLAMA_ECOSPEC_T0")) {
+                ecospec_t0_ms = std::max(5.0, std::atof(v));
+            }
+            LOG_INF("%s: EcoSpec enabled (T0=%.1fms, c_tok=%.1fms)\n", __func__, ecospec_t0_ms, ecospec_ctok_ms);
+        }
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
 
@@ -1741,6 +1758,62 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
+            if (ecospec_enabled && !sample && seq_id == 0) {
+                const int64_t now_us = ggml_time_us();
+                if (ecospec_last_us > 0 && ecospec_last_k >= 0) {
+                    const double dt_ms = (now_us - ecospec_last_us) / 1000.0;
+                    if (dt_ms > 10.0 && dt_ms < 250.0) {
+                        const double pred = ecospec_t0_ms + ecospec_last_k * ecospec_ctok_ms;
+                        const double err  = dt_ms - pred;
+                        if (ecospec_last_k == 0) {
+                            ecospec_t0_ms = std::clamp(ecospec_t0_ms + 0.08 * err, 12.0, 120.0);
+                        } else {
+                            // normalized LMS update on (T0, c_tok)
+                            const double k = (double) ecospec_last_k;
+                            const double denom = 1.0 + k * k;
+                            ecospec_t0_ms   = std::clamp(ecospec_t0_ms   + 0.05 * err / denom,     12.0, 120.0);
+                            ecospec_ctok_ms = std::clamp(ecospec_ctok_ms + 0.08 * err * k / denom,  1.0,  25.0);
+                        }
+                    }
+                }
+                ecospec_last_us = now_us;
+
+                std::vector<llama_token> cand_toks;
+                cand_toks.reserve(n_block_tokens - 1);
+                double cum_p    = 1.0;
+                double exp_tok  = 1.0; // +1 guaranteed target bonus token
+                double best_tps = exp_tok / ecospec_t0_ms;
+                int32_t best_k  = 0;
+
+                int32_t predecessor = 0;
+                for (int32_t i = 1; i < n_block_tokens; ++i) {
+                    const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                    const int32_t top_k = selector_top_k;
+                    const float * scores = row + top_k + (size_t) predecessor * top_k;
+                    predecessor = (int32_t) std::distance(scores, std::max_element(scores, scores + top_k));
+                    float sum = 0.0f;
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        sum += std::exp((scores[k] - scores[predecessor]) / temp);
+                    }
+                    // DFlash2 top-k softmax overestimates full-vocab acceptance; 0.88x calibration trims wasted tail misses
+                    const double p_i = 0.88 / (double) sum;
+                    cand_toks.push_back((llama_token) row[predecessor]);
+                    cum_p   *= p_i;
+                    exp_tok += cum_p;
+                    const double tps_k = exp_tok / (ecospec_t0_ms + i * ecospec_ctok_ms);
+                    if (tps_k > best_tps) {
+                        best_tps = tps_k;
+                        best_k   = i;
+                    }
+                    if (cum_p < 0.05) {
+                        break;
+                    }
+                }
+                for (int32_t i = 0; i < best_k; ++i) {
+                    result.push_back(cand_toks[i]);
+                }
+                ecospec_last_k = best_k;
+            } else {
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
@@ -1789,6 +1862,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);
+            }
             }
 
             if (result.size() < (size_t) params.n_min) {
