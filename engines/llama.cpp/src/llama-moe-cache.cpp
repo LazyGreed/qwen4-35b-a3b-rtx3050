@@ -408,6 +408,12 @@ struct llama_moe_cache::impl {
         int64_t upload_us = 0;
     };
     bool centurion_prof = std::getenv("LLAMA_CENTURION_PROFILE") != nullptr;
+    bool centurion_layers = false;
+    uint64_t centurion_layers_interval = 500;
+    size_t n_cached_layers = 0;
+    std::vector<uint64_t> hits_l;
+    std::vector<uint64_t> misses_l;
+    std::vector<uint64_t> miss_bytes_l;
 
     static constexpr int64_t max_batch = 32;
     static constexpr size_t  max_history = 64; // experts per layer kept for prefetch, bounds the madvise calls
@@ -501,6 +507,17 @@ struct llama_moe_cache::impl {
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             prefetch_depth(std::clamp(prefetch_depth, 0, 4)) {
         last_ids.resize(model.layers.size());
+        if (const char * env = std::getenv("LLAMA_CENTURION_MOE_LAYERS"); env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0) {
+            centurion_layers = true;
+            char * end = nullptr;
+            const long long val = std::strtoll(env, &end, 10);
+            if (end != env && val > 1) {
+                centurion_layers_interval = (uint64_t) val;
+            }
+            hits_l.assign(model.layers.size(), 0);
+            misses_l.assign(model.layers.size(), 0);
+            miss_bytes_l.assign(model.layers.size(), 0);
+        }
         if (prefetch_depth > 0) {
             pf_layers.resize(model.layers.size());
             pf_map_gen.reset(new std::atomic<uint64_t>[model.layers.size()]());
@@ -640,12 +657,81 @@ struct llama_moe_cache::impl {
             }
             write_trace_header(split_sum);
         }
+        // optional per-group/per-layer VRAM budget weighting:
+        // default (and LLAMA_MOE_EQUAL_SLOTS=1): weight = g.host_bytes -> equal fraction of experts (equal slots/layer across quant groups)
+        // LLAMA_MOE_EQUAL_BYTES=1 (or LLAMA_MOE_EQUAL_SLOTS=0): weight = g.layers.size() -> uniform VRAM bytes/layer (more slots to smaller-quant groups)
+        // LLAMA_MOE_CACHE_WEIGHTS=w0,w1,...: explicit positive VRAM-byte weights (len == groups.size() per-group, or len == n_layer summed per group)
+        std::vector<double> group_weight(groups.size(), 0.0);
+        const char * alloc_mode = "equal-slots";
+        bool custom_weights = false;
+        if (const char * w_env = std::getenv("LLAMA_MOE_CACHE_WEIGHTS"); w_env != nullptr && *w_env != '\0') {
+            std::vector<double> parsed;
+            const char * p = w_env;
+            bool ok = true;
+            while (*p != '\0') {
+                while (*p == ' ' || *p == '\t' || *p == ',') {
+                    ++p;
+                }
+                if (*p == '\0') {
+                    break;
+                }
+                char * end = nullptr;
+                const double v = std::strtod(p, &end);
+                if (end == p || !(v > 0.0) || !std::isfinite(v)) {
+                    ok = false;
+                    break;
+                }
+                parsed.push_back(v);
+                p = end;
+            }
+            if (ok && parsed.size() == groups.size()) {
+                for (size_t ig = 0; ig < groups.size(); ++ig) {
+                    group_weight[ig] = parsed[ig];
+                }
+                custom_weights = true;
+                alloc_mode = "custom-group-weights";
+            } else if (ok && parsed.size() == model.layers.size()) {
+                for (size_t ig = 0; ig < groups.size(); ++ig) {
+                    double sum_w = 0.0;
+                    for (int32_t il : groups[ig].layers) {
+                        sum_w += parsed[il];
+                    }
+                    group_weight[ig] = sum_w;
+                }
+                custom_weights = true;
+                alloc_mode = "custom-layer-weights";
+            } else {
+                LLAMA_LOG_WARN("%s: ignoring invalid LLAMA_MOE_CACHE_WEIGHTS='%s' (expected %zu group or %zu layer positive floats)\n",
+                    __func__, w_env, groups.size(), model.layers.size());
+            }
+        }
+        if (!custom_weights) {
+            bool equal_bytes = false;
+            if (const char * es_env = std::getenv("LLAMA_MOE_EQUAL_SLOTS"); es_env != nullptr && *es_env != '\0') {
+                equal_bytes = std::strcmp(es_env, "0") == 0;
+            } else if (const char * eb_env = std::getenv("LLAMA_MOE_EQUAL_BYTES"); eb_env != nullptr && *eb_env != '\0') {
+                equal_bytes = std::strcmp(eb_env, "0") != 0;
+            }
+            alloc_mode = equal_bytes ? "equal-bytes" : "equal-slots";
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                group_weight[ig] = equal_bytes ? (double) groups[ig].layers.size() : (double) groups[ig].host_bytes;
+            }
+        }
+        std::vector<double> dev_weight_sum(devices.size(), 0.0);
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            dev_weight_sum[groups[ig].id] += group_weight[ig];
+        }
+
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
-        for (group & g : groups) {
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
             const device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
-            const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+            const double  dev_budget = (double) size*d.split/split_sum;
+            const size_t  budget    = dev_weight_sum[g.id] > 0.0
+                ? (size_t) (dev_budget * group_weight[ig] / dev_weight_sum[g.id])
+                : (size_t) (dev_budget * g.host_bytes / d.host_bytes);
             const int32_t max_slots = g.layers.size()*n_expert;
             while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                 g.n_slots++;
@@ -655,6 +741,7 @@ struct llama_moe_cache::impl {
                 g.n_slots = 0;
                 continue;
             }
+            n_cached_layers += g.layers.size();
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
@@ -876,9 +963,12 @@ struct llama_moe_cache::impl {
             }
             for (const group & g : groups) {
                 if (g.id == (int32_t) id) {
-                    LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d slots (%.1f%%, %.1f tokens worth)\n", __func__,
-                        g.layers.size(), ggml_type_name(g.ref.back()->type), g.n_slots, 100.0*g.n_slots/(g.layers.size()*g.ref[0]->ne[2]),
-                        (double) g.n_slots/(g.layers.size()*n_expert_used));
+                    LLAMA_LOG_INFO("%s: %2zu layers, %s: %5d slots (%.1f/lyr, %.1f%%, %.1f tokens worth, %.1f MiB, mode=%s)\n", __func__,
+                        g.layers.size(), ggml_type_name(g.ref.back()->type), g.n_slots,
+                        (double) g.n_slots/g.layers.size(),
+                        100.0*g.n_slots/(g.layers.size()*g.ref[0]->ne[2]),
+                        (double) g.n_slots/(g.layers.size()*n_expert_used),
+                        alloc_size(g, g.n_slots)/1024.0/1024.0, alloc_mode);
                 }
             }
         }
@@ -938,6 +1028,36 @@ struct llama_moe_cache::impl {
         fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
     }
 
+    void print_layer_stats(uint64_t cycle) const {
+        std::vector<int32_t> live_slots(layers.size(), 0);
+        for (const group & g : groups) {
+            if (g.n_slots == 0) {
+                continue;
+            }
+            for (int32_t s = 0; s < g.n_slots; ++s) {
+                const int32_t key = g.lru.key_of[s];
+                if (key >= 0) {
+                    const int32_t il = g.lru.key_layer(key);
+                    if (il >= 0 && il < (int32_t) live_slots.size()) {
+                        live_slots[il]++;
+                    }
+                }
+            }
+        }
+        std::fprintf(stderr, "[CENTURION_MOE_LYR] === cycle=%" PRIu64 " ===\n", cycle);
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (layers[il].ig < 0) {
+                continue;
+            }
+            const uint64_t h = hits_l[il];
+            const uint64_t m = misses_l[il];
+            const double hit_pct = 100.0 * (double) h / std::max(1.0, (double) (h + m));
+            const double mb = (double) miss_bytes_l[il] / (1024.0 * 1024.0);
+            std::fprintf(stderr, "[CENTURION_MOE_LYR] il=%02zu hit=%5.2f%% miss=%" PRIu64 " mb=%.2f slots=%d\n",
+                il, hit_pct, m, mb, live_slots[il]);
+        }
+    }
+
     ~impl() {
 #if defined(__linux__)
         if (pf_thread.joinable()) {
@@ -951,6 +1071,12 @@ struct llama_moe_cache::impl {
         }
 #endif
         log_stats();
+        if (centurion_layers && stats_small.calls > 0 && n_cached_layers > 0) {
+            const uint64_t period = n_cached_layers * centurion_layers_interval;
+            if (stats_small.calls % period != 0) {
+                print_layer_stats(stats_small.calls / n_cached_layers);
+            }
+        }
         if (trace != nullptr) {
             fclose(trace);
         }
@@ -1243,6 +1369,16 @@ struct llama_moe_cache::impl {
         st.cpu    += cpu.size();
         st.bytes  += bytes;
         st.calls  += 1;
+        if (centurion_layers && is_small) {
+            hits_l[il]       += n_hit;
+            misses_l[il]     += fills.size() + cpu.size();
+            miss_bytes_l[il] += bytes;
+            const uint64_t denom  = std::max<size_t>(1, n_cached_layers);
+            const uint64_t period = denom * centurion_layers_interval;
+            if (st.calls % period == 0) {
+                print_layer_stats(st.calls / denom);
+            }
+        }
         if (centurion_prof) {
             st.sync_us   += (t_s1 - t_s0);
             st.plan_us   += (t_u0 - t_p0);
