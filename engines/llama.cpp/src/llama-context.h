@@ -350,6 +350,19 @@ private:
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
 
+    // Centurion Phase 1A: tiered dynamic KV <-> MoE cache VRAM lending (16K -> 32K -> 64K -> 128K)
+    bool                dyn_kv_enabled         = false;
+    uint32_t            dyn_kv_max             = 0;
+    uint32_t            dyn_kv_init            = 16384;
+    uint32_t            dyn_kv_cap             = 0;
+    size_t              dyn_mc_base            = 0;
+    int32_t             dyn_moe_prefetch_depth = 0;
+    double              dyn_lend_mib_per_k     = 8.5;
+    llama_memory_params dyn_params_mem         = {};
+
+    size_t dyn_mc_for_cap(uint32_t kv_cap) const;
+    void   dyn_rebalance(uint32_t new_cap, bool preserve_state);
+
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
 

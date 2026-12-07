@@ -526,6 +526,33 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
         };
 
+        if (std::getenv("LLAMA_KV_DYNAMIC") != nullptr &&
+            !model.no_alloc() &&
+            model.arch != LLM_ARCH_DFLASH &&
+            cparams.moe_cache_size > 0 &&
+            cparams.n_ctx >= 32768 &&
+            cparams.n_seq_max == 1) {
+            dyn_kv_enabled         = true;
+            dyn_kv_max             = cparams.n_ctx;
+            dyn_kv_init            = 16384;
+            if (const char * v = std::getenv("LLAMA_KV_DYNAMIC_INIT")) {
+                dyn_kv_init = std::clamp<uint32_t>((uint32_t) std::atoi(v), 4096, dyn_kv_max);
+            }
+            if (const char * v = std::getenv("LLAMA_KV_DYNAMIC_LEND_MIB_PER_K")) {
+                dyn_lend_mib_per_k = std::clamp(std::atof(v), 0.0, 16.0);
+            }
+            dyn_kv_cap             = dyn_kv_init;
+            dyn_mc_base            = cparams.moe_cache_size;
+            dyn_moe_prefetch_depth = params.moe_prefetch_depth;
+            dyn_params_mem         = params_mem;
+
+            cparams.n_ctx          = dyn_kv_cap;
+            cparams.n_ctx_seq      = dyn_kv_cap;
+            cparams.moe_cache_size = dyn_mc_for_cap(dyn_kv_cap);
+            LLAMA_LOG_INFO("%s: [CENTURION_DYN_KV] enabled: max=%u init=%u moe_cache=%.0f MiB (base=%.0f MiB)\n",
+                __func__, dyn_kv_max, dyn_kv_cap, cparams.moe_cache_size / (1024.0 * 1024.0), dyn_mc_base / (1024.0 * 1024.0));
+        }
+
         memory.reset(model.create_memory(params_mem, cparams));
     }
 
@@ -598,6 +625,12 @@ llama_context::llama_context(
         }
 
         sched_reserve();
+
+        if (dyn_kv_enabled) {
+            // Expose full max context capacity to callers (e.g. llama-server slot limits)
+            cparams.n_ctx     = dyn_kv_max;
+            cparams.n_ctx_seq = dyn_kv_max;
+        }
 
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
@@ -2232,6 +2265,28 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    if (dyn_kv_enabled && memory) {
+        const llama_pos cur_max = memory->seq_pos_max(0);
+        int64_t batch_max_pos = (cur_max >= 0 ? (int64_t) cur_max : 0) + (int64_t) batch_inp.tokens.size();
+        for (const auto & tok : batch_inp.tokens) {
+            if (tok.pos[0] > batch_max_pos) {
+                batch_max_pos = tok.pos[0];
+            }
+        }
+        const int64_t needed = batch_max_pos + 512;
+        if (needed > (int64_t) dyn_kv_cap && dyn_kv_cap < dyn_kv_max) {
+            uint32_t new_cap = dyn_kv_cap;
+            while (new_cap < dyn_kv_max && (int64_t) new_cap < needed) {
+                new_cap = std::min<uint32_t>(dyn_kv_max, new_cap * 2);
+            }
+            dyn_rebalance(new_cap, cur_max >= 0);
+            const_cast<llama_batch_ext &>(batch_inp).mem = memory.get();
+        } else if (cur_max < 256 && dyn_kv_cap > dyn_kv_init && needed <= (int64_t) dyn_kv_init) {
+            dyn_rebalance(dyn_kv_init, cur_max >= 0);
+            const_cast<llama_batch_ext &>(batch_inp).mem = memory.get();
+        }
+    }
+
     if (!balloc->init(batch_inp, vocab, output_all)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
@@ -3522,6 +3577,64 @@ private:
     };
     std::vector<read_info> rinfos;
 };
+
+size_t llama_context::dyn_mc_for_cap(uint32_t kv_cap) const {
+    const uint32_t freed_tok = kv_cap < dyn_kv_max ? (dyn_kv_max - kv_cap) : 0;
+    const size_t   lend_bytes = (size_t) ((freed_tok / 1024.0) * dyn_lend_mib_per_k * 1024.0 * 1024.0);
+    return dyn_mc_base + lend_bytes;
+}
+
+void llama_context::dyn_rebalance(uint32_t new_cap, bool preserve_state) {
+    const int64_t t0 = ggml_time_us();
+    const uint32_t old_cap = dyn_kv_cap;
+    synchronize();
+
+    std::fprintf(stderr, "[CENTURION_DYN_KV] start rebalance %u -> %u (preserve=%d)\n", old_cap, new_cap, preserve_state ? 1 : 0);
+    std::fflush(stderr);
+    std::vector<uint8_t> saved;
+    if (preserve_state && memory) {
+        llama_io_write_dummy io_dummy(false);
+        memory->state_write(io_dummy, 0);
+        saved.resize(io_dummy.n_bytes());
+        {
+            llama_io_write_host io_w(saved.data(), saved.size());
+            memory->state_write(io_w, 0);
+        }
+    }
+
+    // Free old GPU buffers before allocating the new tier
+    sched.reset();
+    moe_cache.reset();
+    memory.reset();
+
+    cparams.n_ctx          = new_cap;
+    cparams.n_ctx_seq      = new_cap;
+    cparams.moe_cache_size = dyn_mc_for_cap(new_cap);
+
+    memory.reset(model.create_memory(dyn_params_mem, cparams));
+    moe_cache = std::make_unique<llama_moe_cache>(
+        model, model.no_alloc(), backend_ptrs, backend_buft,
+        cparams.moe_cache_size, cparams.moe_cache_cpu_share, dyn_moe_prefetch_depth);
+
+    sched_need_reserve = true;
+    sched_reserve();
+
+    // Restore logical max context for server/speculative callers
+    cparams.n_ctx     = dyn_kv_max;
+    cparams.n_ctx_seq = dyn_kv_max;
+    dyn_kv_cap        = new_cap;
+
+    if (!saved.empty() && memory) {
+        llama_io_read_host io_r(saved.data(), saved.size());
+        memory->state_read(io_r, 0);
+    }
+
+    const double dt_ms = (ggml_time_us() - t0) / 1000.0;
+    std::fprintf(stderr, "[CENTURION_DYN_KV] done rebalance %u -> %u, moe_cache=%.0f MiB (preserve=%d, saved=%.1f MiB, %.1f ms)\n",
+        old_cap, new_cap, cparams.moe_cache_size / (1024.0 * 1024.0),
+        preserve_state ? 1 : 0, saved.size() / (1024.0 * 1024.0), dt_ms);
+    std::fflush(stderr);
+}
 
 class llama_io_write_file : public llama_io_write_i {
 public:
