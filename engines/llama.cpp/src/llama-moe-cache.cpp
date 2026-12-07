@@ -64,6 +64,7 @@ struct moe_cache_lru {
 
     std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
     uint32_t seen_gen = 0;
+    std::vector<int32_t> hits;  // [n_expert] occurrence count of expert e in the current plan()
     std::vector<int32_t> uniq;  // the distinct selected experts
     std::vector<int32_t> misses;
     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
@@ -92,6 +93,7 @@ struct moe_cache_lru {
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
+        hits.assign(n_expert, 0);
     }
 
     // move slot s to the most recently used end of list c
@@ -122,6 +124,34 @@ struct moe_cache_lru {
         list_of[s] = c;
     }
 
+    // move slot s to the least recently used end of list c (S3-FIFO cold-miss quick demotion)
+    void move_head(int32_t s, int c) {
+        const int from = list_of[s];
+        if (from == c && s == head[from]) {
+            return;
+        }
+        if (prev[s] >= 0) {
+            next[prev[s]] = next[s];
+        } else {
+            head[from] = next[s];
+        }
+        if (next[s] >= 0) {
+            prev[next[s]] = prev[s];
+        } else {
+            tail[from] = prev[s];
+        }
+
+        prev[s] = -1;
+        next[s] = head[c];
+        if (head[c] >= 0) {
+            prev[head[c]] = s;
+        } else {
+            tail[c] = s;
+        }
+        head[c] = s;
+        list_of[s] = c;
+    }
+
     // key = index of an expert of a layer in crf and last_use
     int32_t make_key(int32_t il, int32_t e) const { return il*n_expert + e; }
     int32_t key_layer (int32_t key) const { return key / n_expert; }
@@ -137,9 +167,9 @@ struct moe_cache_lru {
         return crf[key]*std::exp2(-(clock[il] - last_use[key])/crf_half_life);
     }
 
-    // an unused key gets 1 because crf[key] is 0 prior to first use
-    void use(int32_t il, int32_t key) {
-        crf[key]      = decayed_crf(il, key) + 1.0f;
+    // an unused key gets n_hits because crf[key] is 0 prior to first use
+    void use(int32_t il, int32_t key, int32_t n_hits = 1) {
+        crf[key]      = decayed_crf(il, key) + (float) n_hits;
         last_use[key] = clock[il];
     }
 
@@ -214,7 +244,10 @@ struct moe_cache_lru {
             GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
             if (seen[ids[i]] != seen_gen) {
                 seen[ids[i]] = seen_gen;
+                hits[ids[i]] = 1;
                 uniq.push_back(ids[i]);
+            } else {
+                hits[ids[i]]++;
             }
         }
         if (uniq.size() > (size_t) n_slots) {
@@ -227,7 +260,7 @@ struct moe_cache_lru {
         misses.clear();
         for (int32_t e : uniq) {
             const int32_t key = make_key(il, e);
-            use(il, key);
+            use(il, key, hits[e]);
             if (slots[e] < n_slots) {
                 move(slots[e], class_of(key));
                 n_hit++;
@@ -293,7 +326,11 @@ struct moe_cache_lru {
             const int32_t key = make_key(il, e);
             key_of[s] = key;
             slots[e]  = s;
-            move(s, class_of(key));
+            if (crf[key] <= 1.0f && n_filled == n_slots) {
+                move_head(s, 0);
+            } else {
+                move(s, class_of(key));
+            }
             fills.push_back({ e, s });
         }
         clock[il] += n_tokens;
@@ -436,7 +473,60 @@ struct llama_moe_cache::impl {
     std::unordered_map<const ggml_tensor *, binding> bindings; // host experts -> cached experts
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
 
-    std::vector<int32_t> ids;
+    // pinned host buffer for router-selected expert indices (D2H target), with safe fallback to pageable vector
+    struct pinned_i32_buf {
+        ggml_backend_buffer_type_t host_buft  = nullptr;
+        ggml_backend_buffer_ptr    buf;
+        int32_t *                  pinned_ptr = nullptr;
+        size_t                     pinned_cap = 0;
+        size_t                     len        = 0;
+        std::vector<int32_t>       fallback;
+
+        void init(ggml_backend_buffer_type_t buft, size_t init_cap) {
+            host_buft = buft;
+            if (host_buft != nullptr && init_cap > 0) {
+                alloc_pinned(init_cap);
+            }
+        }
+
+        void alloc_pinned(size_t cap) {
+            if (host_buft == nullptr) {
+                return;
+            }
+            const size_t nbytes = cap * sizeof(int32_t);
+            ggml_backend_buffer_ptr next_buf(ggml_backend_buft_alloc_buffer(host_buft, nbytes));
+            if (next_buf && ggml_backend_buffer_get_type(next_buf.get()) == host_buft) {
+                buf        = std::move(next_buf);
+                pinned_ptr = (int32_t *) ggml_backend_buffer_get_base(buf.get());
+                pinned_cap = ggml_backend_buffer_get_size(buf.get()) / sizeof(int32_t);
+            }
+        }
+
+        void resize(size_t n) {
+            len = n;
+            if (pinned_ptr != nullptr && n <= pinned_cap) {
+                return;
+            }
+            if (host_buft != nullptr && n > pinned_cap) {
+                alloc_pinned(n);
+                if (pinned_ptr != nullptr && n <= pinned_cap) {
+                    return;
+                }
+            }
+            buf.reset();
+            pinned_ptr = nullptr;
+            pinned_cap = 0;
+            fallback.resize(n);
+        }
+
+        int32_t *       data()       { return pinned_ptr != nullptr ? pinned_ptr : fallback.data(); }
+        const int32_t * data() const { return pinned_ptr != nullptr ? pinned_ptr : fallback.data(); }
+        size_t          size() const { return len; }
+        int32_t &       operator[](size_t i)       { return data()[i]; }
+        const int32_t & operator[](size_t i) const { return data()[i]; }
+    };
+
+    pinned_i32_buf ids;
     std::vector<uint8_t> sel_raw;
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
@@ -914,6 +1004,15 @@ struct llama_moe_cache::impl {
         if (!no_alloc) {
             ggml_backend_buffer_clear(buf_host.get(), 0xff); // the CPU maps are -1
             buf_host_size = ggml_backend_buffer_get_size(buf_host.get());
+
+            ggml_backend_buffer_type_t ids_host_buft = nullptr;
+            for (const device & d : devices) {
+                if (d.host_bytes > 0 && d.host_buft != nullptr) {
+                    ids_host_buft = d.host_buft;
+                    break;
+                }
+            }
+            ids.init(ids_host_buft, (size_t) max_batch * (size_t) n_expert_used);
 
             // zero and unfilled slots keep a unit input scale: activations are divided by it
             for (group & g : groups) {
