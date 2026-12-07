@@ -558,6 +558,14 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     auto * output = get_lm_head(*this, model);
+    static const int64_t df2_vocab_cap = []() -> int64_t {
+        const char * v = std::getenv("LLAMA_DFLASH2_VOCAB");
+        return v ? std::max<int64_t>(0, std::atoll(v)) : 0;
+    }();
+    if (model.dflash_selector_hidden && !model.d2t && df2_vocab_cap > 0 && df2_vocab_cap < output->ne[1]) {
+        // Zero-copy frequency-ordered prefix view of target's output.weight (Qwen BPE 0..N-1)
+        output = ggml_view_2d(ctx0, output, output->ne[0], df2_vocab_cap, output->nb[1], 0);
+    }
     cur = build_lora_mm(output, cur);
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary

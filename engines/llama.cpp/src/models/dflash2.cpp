@@ -242,4 +242,7 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
     }
 
     build_dflash2_selector(*this, model, inp_tokens);
+    if (res->t_logits && res->t_logits->ne[0] < (int64_t) model.vocab.n_tokens()) {
+        res->t_logits = nullptr;
+    }
 }
