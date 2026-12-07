@@ -8,6 +8,7 @@
 using namespace ggml_cuda_mma;
 
 #define MMF_ROWS_PER_BLOCK 32
+#define MMF_ROWS_PER_BLOCK_SMALL 16
 #define MMF_ROWS_PER_BLOCK_CDNA 64
 
 static __forceinline__ int64_t mmf_get_max_block_size(int cc) {
@@ -47,7 +48,7 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
 
 bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const int64_t * scr0_ne, const size_t * src0_nb, const int src1_ncols, bool mul_mat_id);
 
-template <typename T, int rows_per_block, int cols_per_block, int nwarps>
+template <typename T, int rows_per_block, int cols_per_block, int nwarps, bool split_k = false>
 __launch_bounds__(ggml_cuda_get_physical_warp_size()*nwarps, 1)
 static __global__ void mul_mat_f(
         const T * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
@@ -73,7 +74,7 @@ static __global__ void mul_mat_f(
     typedef tile< 8, 4, T,     DATA_LAYOUT_I_MAJOR_MIRRORED> tile_B;
     typedef tile<32, 8, float, DATA_LAYOUT_I_MAJOR>          tile_C;
 #else
-    if constexpr (rows_per_block != MMF_ROWS_PER_BLOCK) {NO_DEVICE_CODE;} else {
+    if constexpr (rows_per_block != MMF_ROWS_PER_BLOCK && rows_per_block != MMF_ROWS_PER_BLOCK_SMALL) {NO_DEVICE_CODE;} else {
     typedef tile<16, 8, T>     tile_A;
     typedef tile<8,  8, T>     tile_B;
     typedef tile<16, 8, float> tile_C;
@@ -94,9 +95,11 @@ static __global__ void mul_mat_f(
     const int channel_dst = blockIdx.y;
     const int channel_x   = channel_dst / channel_ratio;
     const int channel_y   = channel_dst;
-    const int sample_dst  = blockIdx.z;
+    const int sample_dst  = split_k ? 0 : blockIdx.z;
     const int sample_x    = sample_dst / sample_ratio;
     const int sample_y    = sample_dst;
+    const int k_split_idx = split_k ? blockIdx.z : 0;
+    const int k_split_n   = split_k ? gridDim.z  : 1;
 
     x   += int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x  + int64_t(row0)*stride_row;
     y   += int64_t(sample_y)  *stride_sample_y   + int64_t(channel_y)  *stride_channel_y;
@@ -110,7 +113,7 @@ static __global__ void mul_mat_f(
 
     T * tile_xy = (T *) data_mmv + threadIdx.y*(tile_A::I * tile_k_padded);
 
-    for (int col = threadIdx.y*warp_size + threadIdx.x; col < ncols; col += nwarps*warp_size) {
+    for (int col = (k_split_idx*nwarps + threadIdx.y)*warp_size + threadIdx.x; col < ncols; col += k_split_n*nwarps*warp_size) {
         tile_A A[ntA][warp_size / tile_A::J];
 #pragma unroll
         for (int itA = 0; itA < ntA; ++itA) {
@@ -195,21 +198,27 @@ static __global__ void mul_mat_f(
             return;
         }
 
-        float sum[rows_per_block/warp_size] = {0.0f};
-        static_assert((rows_per_block % warp_size) == 0, "rows_per_block must be a multiple of warp_size.");
+        constexpr int n_sum = rows_per_block >= warp_size ? rows_per_block / warp_size : 1;
+        float sum[n_sum] = {0.0f};
+        if (rows_per_block >= warp_size || threadIdx.x < rows_per_block) {
 #pragma unroll
-        for (int i0 = 0; i0 < nwarps*rows_per_block; i0 += rows_per_block) {
+            for (int i0 = 0; i0 < nwarps*rows_per_block; i0 += rows_per_block) {
 #pragma unroll
-            for (int i1 = 0; i1 < sizeof(sum)/sizeof(sum[0]); ++i1) {
-                const int i = i0 + i1*warp_size + threadIdx.x;
+                for (int i1 = 0; i1 < n_sum; ++i1) {
+                    const int i = i0 + i1*warp_size + threadIdx.x;
 
-                sum[i1] += buf_iw[j*kiw + i];
+                    sum[i1] += buf_iw[j*kiw + i];
+                }
             }
-        }
 
 #pragma unroll
-        for (int i0 = 0; i0 < sizeof(sum)/sizeof(sum[0]); ++i0) {
-            dst[j*stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
+            for (int i0 = 0; i0 < n_sum; ++i0) {
+                if constexpr (split_k) {
+                    atomicAdd(&dst[j*stride_col_dst + row0 + i0*warp_size + threadIdx.x], sum[i0]);
+                } else {
+                    dst[j*stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
+                }
+            }
         }
     }
     }
@@ -512,7 +521,8 @@ static inline void mul_mat_f_switch_ids(
         const int64_t channel_ratio, const int64_t stride_channel_x, const int64_t stride_channel_y, const int64_t stride_channel_dst,
         const int64_t sample_ratio, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst,
         const dim3 & block_nums, const dim3 & block_dims, const int nbytes_shared_total, cudaStream_t stream,
-        const mmf_ids_data * ids_data) {
+        const mmf_ids_data * ids_data,
+        const bool use_split_k = false) {
 
     const bool has_ids_data = ids_data && ids_data->ids_src_compact;
 
@@ -532,8 +542,13 @@ static inline void mul_mat_f_switch_ids(
             channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
             sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst,
             sis1_fd, nch_fd);
+    } else if (use_split_k) {
+        mul_mat_f<T, rows_per_block, cols_per_block, nwarps, true><<<block_nums, block_dims, nbytes_shared_total, stream>>>
+            (x, y, dst, ncols_x, stride_row, stride_col_y, stride_col_dst,
+             channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+             sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
     } else {
-        mul_mat_f<T, rows_per_block, cols_per_block, nwarps><<<block_nums, block_dims, nbytes_shared_total, stream>>>
+        mul_mat_f<T, rows_per_block, cols_per_block, nwarps, false><<<block_nums, block_dims, nbytes_shared_total, stream>>>
             (x, y, dst, ncols_x, stride_row, stride_col_y, stride_col_dst,
              channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
              sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
@@ -577,12 +592,22 @@ void mul_mat_f_cuda(
         }
     }
 
+    int split_k = 1;
+    if constexpr (rows_per_block == MMF_ROWS_PER_BLOCK_SMALL) {
+        if (!ids_data && nsamples_dst == 1 && nchannels_dst == 1 && stride_col_dst == nrows_x &&
+            nrows_x <= 64 && ncols_x >= 1024 && nwarps_best >= 4) {
+            split_k = 4;
+            nwarps_best = 2;
+            CUDA_CHECK(cudaMemsetAsync(dst, 0, (size_t) nrows_x * ncols_dst * sizeof(float), stream));
+        }
+    }
+
     const int nbytes_shared_iter = nwarps_best * (volta_mma_available(cc) ? tile_A_32::I : tile_A_16::I) * (warp_size + mmf_get_padding(cc)) * 4;
     const int nbytes_cols_per_block_pad = (amd_wmma_available(cc) || amd_mfma_available(cc)) ? tile_B_16::I : tile_B_8::I;
     const int nbytes_shared_combine = GGML_PAD(cols_per_block, nbytes_cols_per_block_pad) * (nwarps_best*rows_per_block + mmf_get_padding(cc)) * 4;
     const int nbytes_shared_total = std::max(nbytes_shared_iter, nbytes_shared_combine);
 
-    const dim3 block_nums(nrows_x/rows_per_block, nchannels_dst, nsamples_dst);
+    const dim3 block_nums(nrows_x/rows_per_block, nchannels_dst, split_k > 1 ? split_k : nsamples_dst);
     const dim3 block_dims(warp_size, nwarps_best, 1);
 
     switch (nwarps_best) {
@@ -596,7 +621,7 @@ void mul_mat_f_cuda(
             mul_mat_f_switch_ids<T, rows_per_block, cols_per_block, 2>(
                 x, y, dst, ncols_x, ncols_dst, nchannels_dst, stride_row, stride_col_y, stride_col_dst, channel_ratio,
                 stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst,
-                block_nums, block_dims, nbytes_shared_total, stream, ids_data);
+                block_nums, block_dims, nbytes_shared_total, stream, ids_data, split_k > 1);
         } break;
         case 3: {
             mul_mat_f_switch_ids<T, rows_per_block, cols_per_block, 3>(
@@ -757,6 +782,12 @@ static void mul_mat_f_switch_rows_per_block(
                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, stream, ids_data);
         } break;
+        case MMF_ROWS_PER_BLOCK_SMALL: {
+            mul_mat_f_switch_cols_per_block<T, MMF_ROWS_PER_BLOCK_SMALL>(
+                x, y, ids, dst, ncols_x, nrows_x, ncols_dst, stride_row, stride_col_y, stride_col_dst,
+                nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, stream, ids_data);
+        } break;
         case MMF_ROWS_PER_BLOCK_CDNA: {
             mul_mat_f_switch_cols_per_block<T, MMF_ROWS_PER_BLOCK_CDNA>(
                 x, y, ids, dst, ncols_x, nrows_x, ncols_dst, stride_row, stride_col_y, stride_col_dst,
@@ -782,6 +813,9 @@ static void mul_mat_f_switch_rows_per_block(
     extern DECL_MMF_CASE_HELPER(float, MMF_ROWS_PER_BLOCK, ncols_dst) \
     extern DECL_MMF_CASE_HELPER(half2, MMF_ROWS_PER_BLOCK, ncols_dst) \
     extern DECL_MMF_CASE_HELPER(nv_bfloat162, MMF_ROWS_PER_BLOCK, ncols_dst) \
+    extern DECL_MMF_CASE_HELPER(float, MMF_ROWS_PER_BLOCK_SMALL, ncols_dst) \
+    extern DECL_MMF_CASE_HELPER(half2, MMF_ROWS_PER_BLOCK_SMALL, ncols_dst) \
+    extern DECL_MMF_CASE_HELPER(nv_bfloat162, MMF_ROWS_PER_BLOCK_SMALL, ncols_dst) \
     extern DECL_MMF_CASE_HELPER(float, MMF_ROWS_PER_BLOCK_CDNA, ncols_dst) \
     extern DECL_MMF_CASE_HELPER(half2, MMF_ROWS_PER_BLOCK_CDNA, ncols_dst) \
     extern DECL_MMF_CASE_HELPER(nv_bfloat162, MMF_ROWS_PER_BLOCK_CDNA, ncols_dst)
@@ -790,6 +824,9 @@ static void mul_mat_f_switch_rows_per_block(
     DECL_MMF_CASE_HELPER(float, MMF_ROWS_PER_BLOCK, ncols_dst) \
     DECL_MMF_CASE_HELPER(half2, MMF_ROWS_PER_BLOCK, ncols_dst) \
     DECL_MMF_CASE_HELPER(nv_bfloat162, MMF_ROWS_PER_BLOCK, ncols_dst) \
+    DECL_MMF_CASE_HELPER(float, MMF_ROWS_PER_BLOCK_SMALL, ncols_dst) \
+    DECL_MMF_CASE_HELPER(half2, MMF_ROWS_PER_BLOCK_SMALL, ncols_dst) \
+    DECL_MMF_CASE_HELPER(nv_bfloat162, MMF_ROWS_PER_BLOCK_SMALL, ncols_dst) \
     DECL_MMF_CASE_HELPER(float, MMF_ROWS_PER_BLOCK_CDNA, ncols_dst) \
     DECL_MMF_CASE_HELPER(half2, MMF_ROWS_PER_BLOCK_CDNA, ncols_dst) \
     DECL_MMF_CASE_HELPER(nv_bfloat162, MMF_ROWS_PER_BLOCK_CDNA, ncols_dst)
