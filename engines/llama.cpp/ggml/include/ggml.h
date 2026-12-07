@@ -435,6 +435,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_FLASHHEAD,
+
         GGML_OP_COUNT,
     };
 
@@ -2596,6 +2598,21 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // FlashHead: sparse two-stage output head projection
+    // W_out:       [D, V]           quantized (Q4_K/Q5_K/Q6_K/Q8_0) or F16/F32
+    // x:           [D, n_tok]       F32
+    // centroids:   [D, C]           F16 (C <= 2048)
+    // cluster_idx: [M, C]           I32 (token ids per cluster, -1 for padding)
+    // n_probes:    number of top clusters to probe per token (1 <= n_probes <= C)
+    // returns:     [V, n_tok]       F32 (unprobed logits filled with -INFINITY)
+    GGML_API struct ggml_tensor * ggml_flashhead(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * W_out,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * centroids,
+            struct ggml_tensor  * cluster_idx,
+            int32_t               n_probes);
 
     // custom operators
 

@@ -1118,9 +1118,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "FLASHHEAD",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1235,9 +1237,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "flashhead(W_out, x, centroids, cluster_idx)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6872,6 +6876,40 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+// ggml_flashhead
+
+struct ggml_tensor * ggml_flashhead(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * W_out,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * centroids,
+        struct ggml_tensor  * cluster_idx,
+        int32_t               n_probes) {
+    GGML_ASSERT(W_out != NULL && x != NULL && centroids != NULL && cluster_idx != NULL);
+    GGML_ASSERT(W_out->ne[0] == x->ne[0]);
+    GGML_ASSERT(centroids->ne[0] == x->ne[0]);
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(centroids->type == GGML_TYPE_F16);
+    GGML_ASSERT(cluster_idx->type == GGML_TYPE_I32);
+    GGML_ASSERT(cluster_idx->ne[1] == centroids->ne[1]);
+    GGML_ASSERT(n_probes > 0);
+
+    if (n_probes > (int32_t) centroids->ne[1]) {
+        n_probes = (int32_t) centroids->ne[1];
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, W_out->ne[1], x->ne[1], x->ne[2], x->ne[3]);
+
+    result->op     = GGML_OP_FLASHHEAD;
+    result->src[0] = W_out;
+    result->src[1] = x;
+    result->src[2] = centroids;
+    result->src[3] = cluster_idx;
+    ggml_set_op_params_i32(result, 0, n_probes);
 
     return result;
 }

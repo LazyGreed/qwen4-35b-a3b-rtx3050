@@ -2219,17 +2219,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (!is_mem_shared && !chain_heads) {
             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
             if (!dev_rows) {
-                llama_set_ctx_state_src(ctx_dft, nullptr);
                 llama_set_embeddings_nextn_dev(ctx_tgt, false);
+                // keep ctx_state_src = ctx_tgt so I/O-sharing MTP sidecars can resolve target tok_embd/output
+                llama_set_ctx_state_src(ctx_dft, ctx_tgt);
             }
+        } else if (!is_mem_shared) {
+            llama_set_ctx_state_src(ctx_dft, ctx_tgt);
         }
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
     }
 
     ~common_speculative_impl_draft_mtp() override {
         auto * ctx_dft = this->params.ctx_dft;
-        if (dev_rows) {
+        if (ctx_dft && !is_mem_shared) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
+        }
+        if (dev_rows) {
             llama_set_embeddings_nextn_dev(this->params.ctx_tgt, false);
         }
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
@@ -3445,6 +3450,11 @@ common_speculative_init_result::common_speculative_init_result(
         if (ctx_dft == nullptr) {
             LOG_ERR("%s: failed to create MTP context\n", __func__);
             return;
+        }
+        if (spec_mtp) {
+            // Wire ctx_state_src = ctx_tgt immediately so MTP sidecars without tok_embd/output
+            // share target's resident I/O weights (and FlashHead index) without enabling shared KV.
+            llama_set_ctx_state_src(ctx_dft, ctx_tgt);
         }
 
         pimpl->context.reset(ctx_dft);

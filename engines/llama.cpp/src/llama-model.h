@@ -868,6 +868,11 @@ struct llama_model {
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 
+    // FlashHead sparse output head index (loaded from LLAMA_FLASHHEAD_INDEX sidecar .fh.gguf)
+    struct ggml_tensor * flashhead_centroids   = nullptr; // [D, C] F16
+    struct ggml_tensor * flashhead_cluster_idx = nullptr; // [M, C] I32
+    int32_t              flashhead_n_probes    = 16;      // LLAMA_FLASHHEAD_PROBES (default 16)
+
     // NextN/MTP model-level projections
     struct ggml_tensor * nextn_proj_pre  = nullptr;
     struct ggml_tensor * nextn_proj_post = nullptr;
@@ -1150,6 +1155,7 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+    void load_tensors_flashhead();
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

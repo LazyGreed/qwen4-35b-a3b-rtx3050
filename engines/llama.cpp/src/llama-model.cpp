@@ -2166,11 +2166,125 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+    load_tensors_flashhead();
 
     return true;
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
+void llama_model_base::load_tensors_flashhead() {
+    const char * fh_path = std::getenv("LLAMA_FLASHHEAD_INDEX");
+    if (!fh_path || fh_path[0] == '\0') {
+        return;
+    }
+
+    // Only load onto models that own an output head; draft models sharing target's output.weight
+    // reuse the target model's resident FlashHead tensors via ctx_other / ctx_state_src.
+    if (output == nullptr || output->buffer == nullptr) {
+        return;
+    }
+
+    int32_t probes = 16;
+    if (const char * v = std::getenv("LLAMA_FLASHHEAD_PROBES")) {
+        probes = std::max<int32_t>(1, (int32_t) std::atoi(v));
+    }
+
+    ggml_context * host_ctx = nullptr;
+    gguf_init_params gparams = {
+        /*.no_alloc =*/ false,
+        /*.ctx      =*/ &host_ctx,
+    };
+    gguf_context * gctx = gguf_init_from_file(fh_path, gparams);
+    if (!gctx || !host_ctx) {
+        if (gctx) {
+            gguf_free(gctx);
+        }
+        if (host_ctx) {
+            ggml_free(host_ctx);
+        }
+        throw std::runtime_error(format("FlashHead: failed to load index '%s'", fh_path));
+    }
+
+    struct gguf_guard {
+        gguf_context * g;
+        ggml_context * c;
+        ~gguf_guard() {
+            if (g) { gguf_free(g); }
+            if (c) { ggml_free(c); }
+        }
+    } guard { gctx, host_ctx };
+
+    ggml_tensor * h_centroids   = ggml_get_tensor(host_ctx, "flashhead.centroids");
+    ggml_tensor * h_cluster_idx = ggml_get_tensor(host_ctx, "flashhead.cluster_idx");
+    if (!h_centroids || !h_cluster_idx) {
+        throw std::runtime_error(format("FlashHead: '%s' missing 'flashhead.centroids' or 'flashhead.cluster_idx'", fh_path));
+    }
+    if (h_centroids->type != GGML_TYPE_F16) {
+        throw std::runtime_error(format("FlashHead: 'flashhead.centroids' must be F16, got %s", ggml_type_name(h_centroids->type)));
+    }
+    if (h_cluster_idx->type != GGML_TYPE_I32) {
+        throw std::runtime_error(format("FlashHead: 'flashhead.cluster_idx' must be I32, got %s", ggml_type_name(h_cluster_idx->type)));
+    }
+    if (h_centroids->ne[0] != output->ne[0]) {
+        throw std::runtime_error(format(
+            "FlashHead: centroids dim %lld does not match output.weight dim %lld",
+            (long long) h_centroids->ne[0], (long long) output->ne[0]));
+    }
+    if (h_centroids->ne[1] <= 0 || h_centroids->ne[1] > 2048 || h_cluster_idx->ne[1] != h_centroids->ne[1]) {
+        throw std::runtime_error(format(
+            "FlashHead: invalid cluster geometry centroids=[%lld, %lld] cluster_idx=[%lld, %lld]",
+            (long long) h_centroids->ne[0], (long long) h_centroids->ne[1],
+            (long long) h_cluster_idx->ne[0], (long long) h_cluster_idx->ne[1]));
+    }
+
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output->buffer);
+    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            buft = ggml_backend_dev_buffer_type(dev);
+        }
+    }
+
+    ggml_init_params dev_params = {
+        /*.mem_size   =*/ 2 * ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr dev_ctx { ggml_init(dev_params) };
+    if (!dev_ctx) {
+        throw std::runtime_error("FlashHead: failed to create tensor context");
+    }
+
+    ggml_tensor * d_centroids   = ggml_new_tensor_2d(dev_ctx.get(), GGML_TYPE_F16, h_centroids->ne[0], h_centroids->ne[1]);
+    ggml_tensor * d_cluster_idx = ggml_new_tensor_2d(dev_ctx.get(), GGML_TYPE_I32, h_cluster_idx->ne[0], h_cluster_idx->ne[1]);
+    ggml_set_name(d_centroids,   "flashhead.centroids");
+    ggml_set_name(d_cluster_idx, "flashhead.cluster_idx");
+
+    ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(dev_ctx.get(), buft) };
+    if (!buffer) {
+        throw std::runtime_error(format("FlashHead: unable to allocate %s buffer", ggml_backend_buft_name(buft)));
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    ggml_backend_tensor_set(d_centroids,   h_centroids->data,   0, ggml_nbytes(h_centroids));
+    ggml_backend_tensor_set(d_cluster_idx, h_cluster_idx->data, 0, ggml_nbytes(h_cluster_idx));
+
+    const double size_mib = (double) ggml_backend_buffer_get_size(buffer.get()) / (1024.0 * 1024.0);
+
+    std::vector<ggml_backend_buffer_ptr> buffers;
+    buffers.emplace_back(std::move(buffer));
+    pimpl->ctxs_bufs.emplace_back(std::move(dev_ctx), std::move(buffers));
+
+    flashhead_centroids   = d_centroids;
+    flashhead_cluster_idx = d_cluster_idx;
+    flashhead_n_probes    = std::min<int32_t>(probes, (int32_t) h_centroids->ne[1]);
+
+    LLAMA_LOG_INFO("%s: FlashHead loaded '%s': D=%lld C=%lld M=%lld probes=%d (%.2f MiB on %s)\n",
+            __func__, fh_path,
+            (long long) d_centroids->ne[0], (long long) d_centroids->ne[1],
+            (long long) d_cluster_idx->ne[0], flashhead_n_probes,
+            size_mib, ggml_backend_buft_name(buft));
+}
+
 void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
     uint32_t hadamard_version = 0;
     ml.get_key(LLM_KV_PRISM_HADAMARD_TIED_OUTPUT, hdmd.tied_output, false);
@@ -3200,7 +3314,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     /* unified           */ cparams.kv_unified,
                     /* filter_attn       */ std::move(filter_attn),
                     /* filter_recr       */ std::move(filter_recr),
-                    /* filter_idx        */ std::move(filter_idx));
+                    /* filter_idx        */ std::move(filter_idx),
+                    /* offload_attn      */ !(cparams.kv_resident_cells > 0 && cparams.n_ctx > cparams.kv_resident_cells && !params.no_alloc && arch != LLM_ARCH_DFLASH && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP));
             } break;
         case LLM_ARCH_MOSHI:
             {
@@ -3513,7 +3628,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx));
+                            /* filter_idx        */ std::move(filter_idx),
+                            /* offload_attn      */ !(cparams.kv_resident_cells > 0 && cparams.n_ctx > cparams.kv_resident_cells && !params.no_alloc && arch != LLM_ARCH_DFLASH && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP));
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

@@ -39,14 +39,15 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-    const layer_filter_cb & filter_idx) :
+    const layer_filter_cb & filter_idx,
+                     bool   offload_attn) :
     llama_memory_hybrid(
         model,
         no_alloc,
         type_k, type_v, v_trans, kv_size, n_swa, swa_type,
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, rs_replay, offload, unified,
-        filter_attn, filter_recr),
+        filter_attn, filter_recr, offload_attn),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
@@ -151,6 +152,10 @@ void llama_memory_hybrid_idx::clear(bool data) {
         mem_idx->clear(data);
         mem_idx_stale_set(-1, 0);
     }
+
+    if (tiered_kv) {
+        tiered_kv->invalidate_cells(0, UINT32_MAX);
+    }
 }
 
 // A pooled key is only valid while the grouping that produced it holds. Grouping is sequence relative,
@@ -186,6 +191,35 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
         return false;
     }
 
+    std::vector<uint32_t> removed_cells;
+    bool invalidate_all = false;
+    if (tiered_kv) {
+        const llama_pos p0_eff = p0 < 0 ? 0 : p0;
+        const llama_pos p1_eff = p1 < 0 ? std::numeric_limits<llama_pos>::max() : p1;
+        if (seq_id < 0) {
+            if (p0_eff == 0 && p1 < 0) {
+                invalidate_all = true;
+            } else {
+                const uint32_t n_seq = get_mem_attn()->get_n_seq_max();
+                for (uint32_t s = 0; s < n_seq; ++s) {
+                    const auto & cells = get_mem_attn()->get_cells((llama_seq_id) s);
+                    for (uint32_t i = 0; i < cells.size(); ++i) {
+                        if (!cells.is_empty(i) && cells.seq_has(i, (llama_seq_id) s) && cells.pos_in(i, p0_eff, p1_eff)) {
+                            removed_cells.push_back(i);
+                        }
+                    }
+                }
+            }
+        } else {
+            const auto & cells = get_mem_attn()->get_cells(seq_id);
+            for (uint32_t i = 0; i < cells.size(); ++i) {
+                if (!cells.is_empty(i) && cells.seq_has(i, seq_id) && cells.pos_in(i, p0_eff, p1_eff)) {
+                    removed_cells.push_back(i);
+                }
+            }
+        }
+    }
+
     if (mem_idx) {
         const llama_pos stale = mem_idx_stale_pos(seq_id, p0);
         if (!mem_idx->seq_rm(seq_id, p0, p1)) {
@@ -194,7 +228,16 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
         mem_idx_stale_set(seq_id, stale);
     }
 
-    return get_mem_attn()->seq_rm(seq_id, p0, p1);
+    const bool ok = get_mem_attn()->seq_rm(seq_id, p0, p1);
+    if (ok && tiered_kv) {
+        if (invalidate_all) {
+            tiered_kv->invalidate_cells(0, UINT32_MAX);
+        } else if (!removed_cells.empty()) {
+            tiered_kv->invalidate_cells(removed_cells);
+        }
+    }
+
+    return ok;
 }
 
 void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
@@ -246,6 +289,12 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
 
     if (mem_idx) {
         for (const auto & buft_size : mem_idx->memory_breakdown()) {
+            mb[buft_size.first] += buft_size.second;
+        }
+    }
+
+    if (tiered_kv) {
+        for (const auto & buft_size : tiered_kv->memory_breakdown()) {
             mb[buft_size.first] += buft_size.second;
         }
     }
@@ -314,6 +363,46 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
 
 llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
     return mem_idx.get();
+}
+
+void llama_memory_hybrid_idx::init_tiered_kv(
+        const llama_model & model,
+        uint32_t            n_ctx,
+        uint32_t            n_resident_cells,
+        ggml_type           type_k,
+        ggml_type           type_v,
+        bool                offload,
+        const std::string & spill_dir) {
+    const uint32_t kpool = get_kpool() > 0 ? get_kpool() : 4u;
+    tiered_kv = std::make_unique<llama_kv_tiered>(
+        model, n_ctx, n_resident_cells, type_k, type_v, offload, spill_dir, kpool, get_mem_attn());
+}
+
+llama_kv_tiered * llama_memory_hybrid_idx::get_tiered_kv() const {
+    return tiered_kv.get();
+}
+
+bool llama_memory_hybrid_idx::stage_qsa_layer(
+        ggml_backend_t      backend,
+        int32_t             il,
+        const ggml_tensor * top_k_tensor,
+        ggml_tensor       * qsa_kv_rows_host,
+        int64_t             n_tokens) {
+    if (!tiered_kv) {
+        return false;
+    }
+    return tiered_kv->stage_qsa_layer(backend, il, top_k_tensor, qsa_kv_rows_host, n_tokens);
+}
+
+bool llama_memory_hybrid_idx::stage_qsa_layer(
+        ggml_backend_t      backend,
+        const ggml_tensor * src,
+        ggml_tensor       * dst,
+        ggml_cgraph       * graph) {
+    if (!tiered_kv) {
+        return false;
+    }
+    return tiered_kv->dispatch_copy(backend, src, dst, graph);
 }
 
 //

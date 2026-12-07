@@ -1,10 +1,12 @@
 #pragma once
 
 #include "llama-memory-hybrid.h"
+#include "llama-kv-tiered.h"
 
 #include <array>
 #include <limits>
 #include <memory>
+#include <string>
 #include <vector>
 
 //
@@ -40,7 +42,8 @@ public:
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
-    const layer_filter_cb & filter_idx);
+    const layer_filter_cb & filter_idx,
+                     bool   offload_attn = true);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -78,6 +81,31 @@ public:
     //
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
+
+    // Phase 3A: Tiered QSA KV residency (VRAM + Host RAM + optional NVMe)
+    void init_tiered_kv(
+            const llama_model & model,
+            uint32_t            n_ctx,
+            uint32_t            n_resident_cells,
+            ggml_type           type_k,
+            ggml_type           type_v,
+            bool                offload,
+            const std::string & spill_dir = "");
+
+    llama_kv_tiered * get_tiered_kv() const;
+
+    bool stage_qsa_layer(
+            ggml_backend_t      backend,
+            int32_t             il,
+            const ggml_tensor * top_k_tensor,
+            ggml_tensor       * qsa_kv_rows_host,
+            int64_t             n_tokens);
+
+    bool stage_qsa_layer(
+            ggml_backend_t      backend,
+            const ggml_tensor * src,
+            ggml_tensor       * dst,
+            ggml_cgraph       * graph);
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
@@ -119,6 +147,9 @@ private:
     llama_hparams hparams_idx;
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
+
+    // Phase 3A: optional 3-tier QSA KV residency manager
+    std::unique_ptr<llama_kv_tiered> tiered_kv;
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
@@ -186,6 +217,9 @@ public:
 
     // nullptr with no indexer
     const llama_kv_cache_context * get_idx() const;
+
+    // Phase 3A: Tiered QSA KV residency (nullptr when LLAMA_KV_RESIDENT=0)
+    llama_kv_tiered * get_tiered_kv() const { return mem ? mem->get_tiered_kv() : nullptr; }
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;

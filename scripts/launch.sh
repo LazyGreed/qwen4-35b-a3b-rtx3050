@@ -59,7 +59,7 @@ case "$PROFILE" in
     export LLAMA_DFLASH2_VOCAB=${LLAMA_DFLASH2_VOCAB:-65536}
     export LLAMA_HYBRID_COPY=${LLAMA_HYBRID_COPY:-1}
     export GGML_CUDA_GRAPH_MULTI_KEY=${GGML_CUDA_GRAPH_MULTI_KEY:-1}
-    export LLAMA_MOE_CACHE_WEIGHTS=${LLAMA_MOE_CACHE_WEIGHTS:-"2.260,1.095,1.339,0.705,1.085,1.001,0.537,0.783,0.787,0.856,0.843,0.877,0.914,0.906,1.204,0.800,0.997,0.839,1.871,0.500,0.772,0.843,0.892,1.015,0.581,0.750,1.295,0.556,0.810,0.788,0.780,0.902,0.748,1.101,0.983,0.769,1.217,0.864,1.676,1.259"}
+    export LLAMA_MOE_CACHE_WEIGHTS=${LLAMA_MOE_CACHE_WEIGHTS:-"2.260,1.095,1.339,0.705,1.085,1.001,0.537,0.783,0.787,0.856,0.843,0.877,0.914,0.906,1.204,0.800,0.997,0.839,1.871,0.500,0.772,0.843,0.892,1.015,0.581,0.750,1.295,0.556,0.810,0.788,0.780,0.902,0.748,1.101,0.983,0.769,1.217,0.864,1.676,1.259,1.000"}
     DF2_OTD=()
     case "$M" in
       *GSQ-RCO-IQ2_S-Slim2*)
@@ -89,6 +89,10 @@ case "$PROFILE" in
     echo "unknown profile: $PROFILE" >&2
     exit 1 ;;
 esac
+
+# Optional Phase 3A Tiered QSA KV residency passthrough (off by default)
+if [ -n "${LLAMA_KV_RESIDENT:-}" ]; then export LLAMA_KV_RESIDENT; fi
+if [ -n "${LLAMA_KV_SPILL_DIR:-}" ]; then export LLAMA_KV_SPILL_DIR; fi
 
 # Drop the engram from the page cache only when memory gets tight. Measured to
 # hurt decode when it evicts the table aggressively, so it is off by default.

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <vector>
 
 // ggml_compute_forward_dup
 
@@ -12796,6 +12797,90 @@ void ggml_compute_forward_lightning_indexer(
                 }
                 // apply mask
                 dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+            }
+        }
+    }
+}
+
+// ggml_compute_forward_flashhead
+
+void ggml_compute_forward_flashhead(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * W_out       = dst->src[0];
+    const ggml_tensor * x           = dst->src[1];
+    const ggml_tensor * centroids   = dst->src[2];
+    const ggml_tensor * cluster_idx = dst->src[3];
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(centroids->type == GGML_TYPE_F16);
+    GGML_ASSERT(cluster_idx->type == GGML_TYPE_I32);
+
+    const int64_t D     = W_out->ne[0];
+    const int64_t V     = W_out->ne[1];
+    const int64_t C     = centroids->ne[1];
+    const int64_t M     = cluster_idx->ne[0];
+    const int64_t n_tok = ggml_nrows(x);
+    const int32_t n_probes = std::min<int32_t>(ggml_get_op_params_i32(dst, 0), (int32_t) C);
+
+    ggml_to_float_t const w_to_float = ggml_get_type_traits(W_out->type)->to_float;
+    GGML_ASSERT(W_out->type == GGML_TYPE_F32 || w_to_float != nullptr);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    std::vector<float> scores((size_t) C);
+    std::vector<int32_t> order((size_t) C);
+    std::vector<float> w_row_f32(W_out->type == GGML_TYPE_F32 ? 0 : (size_t) D);
+
+    const int32_t * cidx_data = (const int32_t *) cluster_idx->data;
+
+    for (int64_t tok = ith; tok < n_tok; tok += nth) {
+        const int64_t i1 = tok % x->ne[1];
+        const int64_t i2 = (tok / x->ne[1]) % x->ne[2];
+        const int64_t i3 = tok / (x->ne[1] * x->ne[2]);
+
+        const float * x_row = (const float *) ((const char *) x->data + i1 * x->nb[1] + i2 * x->nb[2] + i3 * x->nb[3]);
+        float * dst_row = (float *) ((char *) dst->data + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3]);
+
+        for (int64_t v = 0; v < V; ++v) {
+            dst_row[v] = -INFINITY;
+        }
+
+        for (int64_t c = 0; c < C; ++c) {
+            const ggml_fp16_t * c_row = (const ggml_fp16_t *) ((const char *) centroids->data + c * centroids->nb[1]);
+            float acc = 0.0f;
+            for (int64_t d = 0; d < D; ++d) {
+                acc += GGML_CPU_FP16_TO_FP32(c_row[d]) * x_row[d];
+            }
+            scores[c] = acc;
+            order[c]  = (int32_t) c;
+        }
+
+        std::partial_sort(order.begin(), order.begin() + n_probes, order.end(),
+                [&](int32_t a, int32_t b) {
+                    return scores[a] != scores[b] ? scores[a] > scores[b] : a < b;
+                });
+
+        for (int32_t p = 0; p < n_probes; ++p) {
+            const int32_t c = order[p];
+            for (int64_t m = 0; m < M; ++m) {
+                const int32_t tok_id = cidx_data[(size_t) c * M + m];
+                if (tok_id < 0 || tok_id >= V) {
+                    continue;
+                }
+                const char * w_row = (const char *) W_out->data + (size_t) tok_id * W_out->nb[1];
+                const float * w_ptr = nullptr;
+                if (W_out->type == GGML_TYPE_F32) {
+                    w_ptr = (const float *) w_row;
+                } else {
+                    w_to_float(w_row, w_row_f32.data(), D);
+                    w_ptr = w_row_f32.data();
+                }
+                float dot = 0.0f;
+                ggml_vec_dot_f32((int) D, &dot, 0, x_row, 0, w_ptr, 0, 1);
+                dst_row[tok_id] = dot;
             }
         }
     }

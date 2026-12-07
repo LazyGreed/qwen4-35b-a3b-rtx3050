@@ -387,7 +387,12 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            // Place Hadamard rotation matrices on the layer's compute device rather than the KV
+            // backing buffer so that when KV backing lives on CPU (e.g. Phase 3A Tiered QSA KV),
+            // Q/K/V rotations stay on GPU instead of forcing CPU<->GPU graph splits per QSA layer.
+            auto * dev = model.dev_layer(hparams.cache_layer_to_model(layer.il));
+            const auto buft = dev ? ggml_backend_dev_buffer_type(dev)
+                                  : ggml_backend_buffer_get_type(cache->buffer);
             auto & ctx = ctx_map[buft];
             if (!ctx) {
                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
@@ -1299,6 +1304,12 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     return layers[ikv].k;
+}
+
+ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    return layers[ikv].v;
 }
 
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {

@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -526,7 +527,33 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
         };
 
+        // Phase 3A: Tiered QSA KV residency (VRAM + Host RAM + optional NVMe MAP_SHARED)
+        if (const char * v = std::getenv("LLAMA_KV_RESIDENT")) {
+            const int val = std::atoi(v);
+            cparams.kv_resident_cells = val > 0 ? std::clamp<uint32_t>((uint32_t) val, 8192u, 65536u) : 0u;
+        }
+        if (const char * v = std::getenv("LLAMA_KV_SPILL_DIR")) {
+            if (v[0] != '\0') {
+                cparams.kv_spill_dir = v;
+            }
+        }
+        if (cparams.kv_resident_cells > 0 && cparams.n_ctx > cparams.kv_resident_cells &&
+            !model.no_alloc() && model.arch != LLM_ARCH_DFLASH && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+            const bool     do_lend     = std::getenv("LLAMA_KV_LEND") != nullptr;
+            const uint32_t saved_cells = cparams.n_ctx - cparams.kv_resident_cells;
+            const double   lend_mib    = do_lend ? ((double) saved_cells / 1024.0) * 5.625 : 0.0;
+            const size_t   lend_bytes  = (size_t) (lend_mib * 1024.0 * 1024.0);
+            if (do_lend && cparams.moe_cache_size > 0) {
+                cparams.moe_cache_size += lend_bytes;
+            }
+            LLAMA_LOG_INFO("%s: [CENTURION_TIERED_KV] enabled: n_ctx=%u resident=%u lend=%.2f MiB -> moe_cache=%.0f MiB spill_dir=%s\n",
+                __func__, cparams.n_ctx, cparams.kv_resident_cells, lend_mib,
+                cparams.moe_cache_size / (1024.0 * 1024.0),
+                cparams.kv_spill_dir.empty() ? "<RAM>" : cparams.kv_spill_dir.c_str());
+        }
+
         if (std::getenv("LLAMA_KV_DYNAMIC") != nullptr &&
+            cparams.kv_resident_cells == 0 &&
             !model.no_alloc() &&
             model.arch != LLM_ARCH_DFLASH &&
             cparams.moe_cache_size > 0 &&
@@ -555,6 +582,15 @@ llama_context::llama_context(
         }
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        if (cparams.kv_resident_cells > 0 && cparams.n_ctx > cparams.kv_resident_cells &&
+            !model.no_alloc() && model.arch != LLM_ARCH_DFLASH && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+            if (auto * mem_hybrid_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
+                mem_hybrid_idx->init_tiered_kv(
+                    model, cparams.n_ctx_seq, cparams.kv_resident_cells,
+                    params.type_k, params.type_v, cparams.offload_kqv, cparams.kv_spill_dir);
+            }
+        }
     }
 
     // init backends
@@ -3292,6 +3328,13 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     // the slot maps of the MoE cache
     if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
         return true;
+    }
+
+    // Tiered QSA KV residency staging hook (qsa_kv_rows_host -> stage_qsa_layer)
+    if (auto * mem_hybrid_idx = dynamic_cast<llama_memory_hybrid_idx *>(lctx->memory.get())) {
+        if (mem_hybrid_idx->stage_qsa_layer(backend, src, dst, graph)) {
+            return true;
+        }
     }
 
     auto & st = lctx->copy_experts;
