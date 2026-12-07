@@ -38,17 +38,25 @@ THEMES = {
 
 BENCHMARKS = [
     ("Baseline (UD-IQ3_XXS + MTP)", 6.42, "1.0×", "256K", "baseline"),
-    ("256K + IQ2_S + DFlash2 Q4_0", 30.85, "4.8×", "256K", "secondary"),
-    ("128K DEV_MODE (Slim2, mmap, 14.4 GiB free)", 50.94, "7.9×", "128K", "hero"),
-    ("128K Slim2 + Centurion (2K Rust median)", 57.59, "9.0×", "128K", "hero"),
-    ("128K Slim2 + Centurion (code-edit median)", 68.40, "10.7×", "128K", "hero"),
-    ("128K Slim2 + Centurion (VOCAB=32K peak)", 85.18, "13.3×", "128K", "hero"),
+    ("Strata 0.1.75.1 Compact + MTP (rust_2k)", 16.60, "2.6×", "128K", "baseline"),
+    ("256K Tiered KV @ 96K occ (Slim2 + DF2)", 36.42, "5.7×", "256K", "secondary"),
+    ("256K Tiered KV @ 35K occ (Slim2 + DF2)", 39.52, "6.2×", "256K", "secondary"),
+    ("128K DEV_MODE (Slim2, 14.4 GiB free)", 50.94, "7.9×", "128K", "hero"),
+    ("128K Heretic-v2 + DF2 (PPL 1.843, 0/5 ref)", 57.08, "8.9×", "128K", "hero"),
+    ("128K Slim2 + MTP Q4_0 (rust_2k record)", 62.65, "9.8×", "128K", "hero"),
+    ("256K Tiered 16K KV + DF2 (code_edit)", 71.69, "11.2×", "256K", "secondary"),
+    ("128K Slim2 + DF2 (VOCAB=32K peak)", 85.18, "13.3×", "128K", "hero"),
 ]
 
 
 def render_benchmarks_svg(theme_name: str) -> str:
     t = THEMES[theme_name]
-    w, h = 920, 380
+    header_y = 90
+    top_rule_y = 100
+    row_start_y = 112
+    row_h = 36
+    footer_y = row_start_y + len(BENCHMARKS) * row_h + 24
+    w, h = 920, footer_y + 18
 
     # Geometry: dedicated fixed-x columns outside bar plot area (max_bar_x + 24px)
     label_x = 28
@@ -60,23 +68,18 @@ def render_benchmarks_svg(theme_name: str) -> str:
     col_speed_x = 846    # left edge >= 810
     col_ctx_x = 894      # left edge >= 865
 
-    header_y = 90
-    top_rule_y = 100
-    row_start_y = 112
-    row_h = 38
-
     lines: list[str] = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="128K and 256K Decode Throughput on RTX 3050 Laptop 6 GB">',
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="8" fill="{t["bg"]}" stroke="{t["border"]}" stroke-width="1"/>',
         f'  <text x="{label_x}" y="38" fill="{t["text"]}" font-family="{escape(SANS)}" font-size="16" font-weight="600">128K &amp; 256K Decode Throughput (tok/s)</text>',
-        f'  <text x="{label_x}" y="58" fill="{t["muted"]}" font-family="{escape(SANS)}" font-size="12">RTX 3050 Laptop 6 GB · Qwen4-35B-A3B (Wave 14) · 6.42 baseline → 85.18 tok/s peak</text>',
+        f'  <text x="{label_x}" y="58" fill="{t["muted"]}" font-family="{escape(SANS)}" font-size="12">RTX 3050 Laptop 6 GB · Qwen4-35B-A3B (Phase 3A/3B) · 62.65 rust_2k · 71.69 256K · 85.18 peak</text>',
         # Legend (top-right, zero overlap)
-        f'  <rect x="652" y="28" width="10" height="10" rx="2" fill="{t["baseline"]}"/>',
-        f'  <text x="667" y="37" fill="{t["muted"]}" font-family="{escape(SANS)}" font-size="11">Baseline</text>',
-        f'  <rect x="724" y="28" width="10" height="10" rx="2" fill="{t["secondary"]}"/>',
-        f'  <text x="739" y="37" fill="{t["muted"]}" font-family="{escape(SANS)}" font-size="11">256K</text>',
-        f'  <rect x="780" y="28" width="10" height="10" rx="2" fill="{t["hero"]}"/>',
-        f'  <text x="795" y="37" fill="{t["muted"]}" font-family="{escape(SANS)}" font-size="11">128K Centurion</text>',
+        f'  <rect x="616" y="28" width="10" height="10" rx="2" fill="{t["baseline"]}"/>',
+        f'  <text x="631" y="37" fill="{t["muted"]}" font-family="{escape(SANS)}" font-size="11">Control / Base</text>',
+        f'  <rect x="720" y="28" width="10" height="10" rx="2" fill="{t["secondary"]}"/>',
+        f'  <text x="735" y="37" fill="{t["muted"]}" font-family="{escape(SANS)}" font-size="11">256K Tiered</text>',
+        f'  <rect x="812" y="28" width="10" height="10" rx="2" fill="{t["hero"]}"/>',
+        f'  <text x="827" y="37" fill="{t["muted"]}" font-family="{escape(SANS)}" font-size="11">128K</text>',
         # Column headers
         f'  <text x="{label_x}" y="{header_y}" fill="{t["muted"]}" font-family="{escape(MONO)}" font-size="10" font-weight="600" letter-spacing="0.06em">CONFIGURATION</text>',
         f'  <text x="{col_tps_x}" y="{header_y}" text-anchor="end" fill="{t["muted"]}" font-family="{escape(MONO)}" font-size="10" font-weight="600" letter-spacing="0.06em">TOK/S</text>',
@@ -99,8 +102,8 @@ def render_benchmarks_svg(theme_name: str) -> str:
         ry = row_start_y + idx * row_h
         is_peak = idx == len(BENCHMARKS) - 1
         bar_w = max(4.0, (tps / scale_max) * bar_max_w)
-        bar_y = ry + 9
-        text_y = ry + 23
+        bar_y = ry + 8
+        text_y = ry + 22
         bar_color = t[color_key]
 
         if idx % 2 == 1:
@@ -136,7 +139,7 @@ def render_benchmarks_svg(theme_name: str) -> str:
         )
 
     lines.append(
-        f'  <text x="{label_x}" y="362" fill="{t["muted"]}" font-family="{escape(SANS)}" font-size="11">Measured on NVIDIA RTX 3050 Laptop (6 GB VRAM) · 20 GB DDR5 · NVMe Gen4 · Committed output tokens only</text>'
+        f'  <text x="{label_x}" y="{footer_y}" fill="{t["muted"]}" font-family="{escape(SANS)}" font-size="11">Measured on NVIDIA RTX 3050 Laptop (6 GB VRAM) · 20 GB DDR5 · NVMe Gen4 · Committed output tokens only (commit 050ce5f)</text>'
     )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
@@ -154,22 +157,22 @@ def render_architecture_svg(theme_name: str) -> str:
     x2 = x1 + card_w + gap  # 356
     x3 = x2 + card_w + gap  # 688
 
-    # VRAM allocation segments (total 5826 MiB; Slim2 mc2528 measured 5611-5655 MiB used, 171-215 MiB free)
+    # VRAM allocation segments (total 5826 MiB; Phase 3A/3B Slim2 mc2816 @ 256K tiered 16K QSA KV)
     vram_total = 5826
     vram_segments = [
-        ("MoE Cache", "2,528 MiB", 2528, t["hero"], "1.0"),
+        ("MoE Cache", "2,816 MiB", 2816, t["hero"], "1.0"),
         ("Dense + GDN", "1,079 MiB", 1079, t["secondary"], "1.0"),
         ("Output Q5_K", "333 MiB", 333, t["secondary"], "0.6"),
-        ("DFlash2 Q4_0", "223 MiB", 223, t["hero"], "0.55"),
-        ("Dyn KV 16K", "113 MiB", 113, t["text"], "0.45"),
-        ("Scratch + Free", "~1,550 MiB", 1550, t["baseline"], "0.45"),
+        ("DF2 / MTP Q4", "223 MiB", 223, t["hero"], "0.55"),
+        ("Tiered KV 16K", "113 MiB", 113, t["text"], "0.45"),
+        ("Stage + Free", "~1,262 MiB", 1262, t["baseline"], "0.45"),
     ]
 
     lines: list[str] = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="3-Tier Heterogeneous Memory Architecture">',
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="8" fill="{t["bg"]}" stroke="{t["border"]}" stroke-width="1"/>',
         f'  <text x="24" y="36" fill="{t["text"]}" font-family="{escape(SANS)}" font-size="16" font-weight="600">3-Tier Heterogeneous Memory Architecture</text>',
-        f'  <text x="24" y="54" fill="{t["muted"]}" font-family="{escape(SANS)}" font-size="12">Qwen4-35B-A3B (Wave 14) · 6 GB VRAM → 20 GB DDR5 → NVMe SSD</text>',
+        f'  <text x="24" y="54" fill="{t["muted"]}" font-family="{escape(SANS)}" font-size="12">Qwen4-35B-A3B (Phase 3A/3B) · 6 GB VRAM → 20 GB DDR5 → NVMe SSD (256K KV Spill + Engram)</text>',
     ]
 
     # Helper for tier card shell
@@ -209,7 +212,7 @@ def render_architecture_svg(theme_name: str) -> str:
     row_y = card_y + 82
     for seg_name, seg_val, seg_mib, seg_color, seg_op in vram_segments:
         pct = (seg_mib / vram_total) * 100.0
-        pct_str = f"({pct:.1f}%)" if seg_name != "Scratch + Free" else ""
+        pct_str = f"({pct:.1f}%)" if seg_name != "Stage + Free" else ""
         lines.append(
             f'  <rect x="{bar_x}" y="{row_y - 8}" width="8" height="8" rx="2" fill="{seg_color}" fill-opacity="{seg_op}"/>'
         )
@@ -226,10 +229,10 @@ def render_architecture_svg(theme_name: str) -> str:
         f'  <line x1="{bar_x}" y1="{card_y + 166}" x2="{x1 + card_w - 14}" y2="{card_y + 166}" stroke="{t["border"]}" stroke-width="1"/>'
     )
     bullets = [
-        "• 40L Weighted ClassLRU + S3-FIFO",
-        "• 90.33% MoE hit · 62.17 MB/cyc",
-        "• GPU-only DF2 (1.35 ms) · Dyn KV",
-        "• Shrunk Multi-Key CUDA Graphs",
+        "• 41L Weighted ClassLRU + S3-FIFO",
+        "• 90.93% MoE hit · 270.63 GB/s BW",
+        "• Native MTP Q4_0 (62.65) / DF2 (71.69)",
+        "• GPU k_stage/v_stage (36.4–39.5 t/s)",
     ]
     by = card_y + 182
     for b in bullets:
@@ -241,8 +244,8 @@ def render_architecture_svg(theme_name: str) -> str:
     # Card 2: 20 GB DDR5
     add_card_shell(x2, "TIER 2 · 20 GB DDR5", "Host RAM · 20 GB", t["secondary"])
     c2_boxes = [
-        ("9.61 GiB", "Routed experts (Slim2 IQ1_S–IQ3_S)"),
-        ("32 MiB ring", "Pinned staging + pinned ids D2H"),
+        ("9.61 GiB", "Routed experts (Slim2 / Heretic-v2)"),
+        ("32 MiB ring", "Pinned staging + 4 MiB KV rows_host"),
         ("DEV_MODE=1", "14.4 GiB free · 1,152 MiB RssAnon"),
     ]
     box_y = card_y + 58
@@ -259,11 +262,11 @@ def render_architecture_svg(theme_name: str) -> str:
         box_y += 58
 
     # Card 3: NVMe SSD
-    add_card_shell(x3, "TIER 3 · NVME SSD", "Cold Storage · Demand-Paged", t["muted"])
+    add_card_shell(x3, "TIER 3 · NVME SSD", "Cold Storage · Spill + Paging", t["muted"])
     c3_boxes = [
         ("38.15 GiB", "BF16 Engram (--lazy-mode on)"),
-        ("O(1) paging", "Row-level demand-paging"),
-        ("Zero RAM bloat", "Resident footprint stays bounded"),
+        ("256K KV Spill", "1.5 GiB @ 96K occ (36.42 tok/s)"),
+        ("Zero RAM bloat", "16K resident + NVMe QSA spill"),
     ]
     box_y = card_y + 58
     for title_txt, desc_txt in c3_boxes:

@@ -2,10 +2,10 @@
 
 # Qwen4-35B-A3B on a 6 GB Laptop GPU
 
-**57.59 tok/s sustained (68.40 median / 85.18 peak) at 128K context and 30.85 tok/s at 256K context on a single 6 GB RTX 3050 Laptop.**
+**62.65 tok/s sustained `rust_2k` (Native MTP `shared-Q4_0`), 71.69 tok/s at 256K (`36.42–39.52 tok/s` occupied 35K–96K NVMe spill), and 85.18 tok/s peak on a single 6 GB RTX 3050 Laptop.**
 
-[![128K Decode](https://img.shields.io/badge/128K_Decode-57.59_%2F_85.18_tok%2Fs-16A34A?style=flat-square)](#benchmarks)
-[![256K Decode](https://img.shields.io/badge/256K_Decode-30.85_tok%2Fs-2563EB?style=flat-square)](#benchmarks)
+[![128K Decode](https://img.shields.io/badge/128K_Decode-62.65_%2F_85.18_tok%2Fs-16A34A?style=flat-square)](#benchmarks)
+[![256K Decode](https://img.shields.io/badge/256K_Tiered-71.69_%2F_36.42@96K-2563EB?style=flat-square)](#benchmarks)
 [![Architecture](https://img.shields.io/badge/VRAM-6_GB_SM86-76B900?style=flat-square&logo=nvidia&logoColor=white)](#architecture)
 [![Quick Start](https://img.shields.io/badge/Quick_Start-3_Steps-0891B2?style=flat-square)](#quick-start)
 [![Quality](https://img.shields.io/badge/Quality-6%2F6_PASS-7C3AED?style=flat-square)](#quality)
@@ -14,25 +14,27 @@
 
 </div>
 
-> Measured on one laptop: RTX 3050 Laptop 6 GB (`5,826 MiB` usable, `sm_86`), Core i5-12450HX, 20 GB DDR5, NVMe SSD, CachyOS. Committed output tokens only (`HEAD=8d2b5f8`, Waves 12–14).
+> Measured on one laptop: RTX 3050 Laptop 6 GB (`5,826 MiB` usable, `sm_86`), Core i5-12450HX, 20 GB DDR5, NVMe SSD, CachyOS. Committed output tokens only (`HEAD=050ce5f`, Phase 3A/3B).
 
 ## Benchmarks
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks-light.svg">
-  <img alt="Qwen4-35B-A3B Wave 14 Benchmarks on RTX 3050 6 GB" src="docs/assets/benchmarks-light.svg">
+  <img alt="Qwen4-35B-A3B Phase 3A/3B Benchmarks on RTX 3050 6 GB" src="docs/assets/benchmarks-light.svg">
 </picture>
 
 | Configuration | Context | Decode (`tg`) | Prefill (`pp`) | Speedup | Notes |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **`IQ2_S-Slim2` + `DF2 Q4_0`** (`dio`, `mc2528`, `VOCAB=32768`) | **128K** | **`85.18 tok/s`** | `422.5 tok/s` | **13.3×** | Code-edit peak (`n-max 7`) |
-| **`IQ2_S-Slim2` + `DF2 Q4_0`** (`dio`, `mc2528`, `VOCAB=65536`) | **128K** | **`68.40 tok/s`** | `422.5 tok/s` | **10.7×** | 5-trial code-edit median (`64.39–77.24`) |
-| **`IQ2_S-Slim2` + `DF2 Q4_0`** (`dio`, `mc2528`, 40L weighted) | **128K** | **`57.59 tok/s`** | `422.5 tok/s` | **9.0×** | 5-trial 2K Rust median (`55.81–60.17`, `90.33%` MoE hit) |
+| **`IQ2_S-Slim2` + `DF2 Q4_0`** (`256K` Tiered 16K QSA KV, `mc2816`) | **256K** | **`71.69` / `53.54`** | `269.3 tok/s` (35K) | **11.2×** | `code_edit` (`73.44%` acc / `4.44` len) / `rust_2k`; `128K mc3072`: `55.87 / 62.98` (`90.93%` MoE hit, `270.63 GB/s`) |
+| **`IQ2_S-Slim2` + Native MTP `shared-Q4_0`** (`mc2560`, `KV_RES=16K`, `dio`) | **128K** | **`62.65` / `63.83`** | — | **9.8×** | **New all-time `rust_2k` record** (`+5.06` vs Wave 14 `57.59`, `77.03%` acc / `2.54` len); `code_edit` `83.90%` / `2.68` len; `5,535 / 291 MiB` free |
+| **`IQ2_S-Slim2` + Native MTP `shared-Q2_K`** (`mc2816`, `KV_RES=16K`, `dio`) | **128K** | **`60.92` / `61.39`** | — | **9.5×** | `rust_2k` (`75.99%` / `2.52` len) / `code_edit` (`82.96%` / `2.66` len); FlashHead (`4.95 MiB`, `C=1024, M=243`) shaves `~0.60 ms` sync (`+1.44 t/s` `code_edit` @ `mc2304`) |
+| **`Heretic-v2-GSQ-RCO-IQ2_S`** (`DF2 mc2816` / `MTP Q2_K mc2304`, `KV_RES=16K`) | **128K** | **`57.08 / 65.19`** | — | **8.9×** | Abliterated (`0/5` refusal, **`6/6` PASS**, **`PPL 1.843`** beats `Slim2` `1.930`); MTP `Q2_K`: `56.32 / 58.23 tok/s` |
 | **`IQ2_S-Slim2` + `DF2 Q4_0`** (`DEV_MODE=1`, `mmap`, `mc2528`) | **128K** | **`50.94 / 54.79`** | `383.0 tok/s` | **7.9× / 8.5×** | `RssAnon 1,152 MiB`, `14.4 GiB` avail (`32 MiB` pinned ring) |
+| **`IQ2_S-Slim2` + `DF2 Q4_0` Spilled Long-Context** (`35K / 65K / 96K` occ) | **256K** | **`39.52 / 38.52 / 36.42`** | `269.28 / 173.85 / 132.25` | **6.2×–5.7×** | GPU `k_stage`/`v_stage` + zero dead trigger upload (`+51.5%` @ `35K` vs `26.09`); `96K` `1.5 GiB` NVMe spill, `5,561 / 265 MiB` free, needle `KEY_96K` **PASS** |
 | **`IQ3_XXS` + `DF2 Q8_0`** (`mmap`, `mc1280`, `ub512`) | **128K** | **`37.26 tok/s`** | `336.7 tok/s` | **5.8×** | `99.6%` BF16 recovery |
-| **`IQ2_S` + `DF2 Q4_0`** (`mmap`, `mc512`, `ub128`) | **256K** | **`30.85 tok/s`** | `162.5 tok/s` | **4.8×** | Full 256K context |
-| `Strata Compact` (`int4` KV, no drafter) | **256K** | `28.00 tok/s` | `424.7 tok/s` | `4.4×` | `89.3%` next-word match |
+| `Strata 0.1.75.1 Compact` + `MTP.strata` (`128K`, `q4_0`, external control) | **128K** | `16.60 / 23.80` | — | `2.6×` | `rust_2k` / `code_edit`; our `Slim2` MTP `62.65` / DF2 `71.69` is **3.77× / 3.01× faster** |
 | `UD-IQ3_XXS` + `MTP` (original baseline) | **256K** | `6.42 tok/s` | — | `1.0×` | Initial 6 GB port |
 
 ## Quick Start
@@ -68,9 +70,9 @@ DEV_MODE=1 ./scripts/launch.sh 128k-iq2s-dflash2   # 50.94/54.79 tok/s, 1,152 Mi
 </picture>
 
 - **Sparse MoE + Lazy Engram:** `256` experts/layer (`8` active, `3B` active of `35B` trunk) plus `20.5B` n-gram table streamed lazily from NVMe via `mmap`.
-- **Dynamic KV (`Q4_0` + QSA):** `7.031 MiB/1K` tokens (`16K→128K`) via `LLAMA_KV_DYNAMIC=1`, returning unused KV VRAM to the expert cache.
-- **GPU-Only DFlash2 `Q4_0` + EcoSpec:** `222.78 MiB` drafter (`1.35 ms/cyc`), `64K` default vocab (`LLAMA_DFLASH2_VOCAB=65536`; `32K` hits `85.18 tok/s`), cost-aware `n-max 7` (`LLAMA_ECOSPEC=1`).
-- **Centurion GPU Pipeline (Waves 12–14):** `2,528 MiB` 40-layer weighted ClassLRU + S3-FIFO cold demotion + pinned ids D2H (`90.33%` hit, `62.17 MB/cyc`, `-10.5%` PCIe traffic), shrunk Multi-Key CUDA graphs, `LLAMA_HYBRID_COPY=1`, GDN replay fusion, 16-lane MMVQ.
+- **Phase 3A Tiered 16K QSA KV + 256K NVMe Spill (`050ce5f`):** `LLAMA_KV_RESIDENT=16384` + `LLAMA_KV_SPILL_DIR` unlocks `mc2816` (`71.69 tok/s` short-prompt `code_edit` @ 256K; `mc3072` `90.93%` MoE hit / `270.63 GB/s` @ 128K) and sustains **`39.52 / 38.52 / 36.42 tok/s`** at `35K / 65K / 96K` occupied via GPU `k_stage`/`v_stage` + zero dead trigger upload (`1.5 GiB` NVMe spill, `KEY_96K` needle **PASS**).
+- **Phase 3B Native MTP & DFlash2:** Native MTP `shared-Q4_0` (`mc2560`, `n_max=2`) sets a **new all-time `rust_2k` record at `62.65 tok/s`** (`63.83` `code_edit`, `5,535 / 291 MiB` free); `shared-Q2_K` (`mc2816`) hits `60.92 / 61.39 tok/s` with optional FlashHead (`4.95 MiB`, `C=1024, M=243`, `+1.44 tok/s` `code_edit` @ `mc2304`). GPU-only DFlash2 `Q4_0` (`222.78 MiB`, `1.35 ms/cyc`, `LLAMA_ECOSPEC=1`, `n-max 7`) hits `71.69` @ 256K and `85.18 tok/s` peak (`VOCAB=32768`).
+- **Centurion GPU Pipeline + Abliterated `Heretic-v2`:** 41-layer weighted ClassLRU + S3-FIFO + pinned ids D2H (`Slim2` + calibrated `Heretic-v2` 41-float weights in `launch.sh`), shrunk Multi-Key CUDA graphs, `LLAMA_HYBRID_COPY=1`, GDN replay fusion, 16-lane MMVQ. `Heretic-v2-GSQ-RCO-IQ2_S` achieves **`57.08 / 65.19 tok/s`** (`DF2 mc2816`), **`6/6` PASS**, **`PPL 1.843`**, and **`0/5` refusal**.
 
 <a id="profiles"></a>
 ## Launch Profiles
@@ -94,7 +96,7 @@ Evaluated on `Slim2` (`scripts/quality_check.py`) and official Qwen4 thinking sa
 
 | Benchmark | `llama.cpp` `GSQ-RCO` (`Slim2`) | `Strata Compact` | Official / BF16 Reference | Runner |
 | :--- | :---: | :---: | :--- | :--- |
-| **Quality Parity** (`Slim2`) | **6/6 PASS** (`PPL 1.930`, `72.41 t/s` coding) | — | `needle@16K` (`--no-thinking`): `52.39 t/s` tg / `422.5 t/s` pp | `scripts/quality_check.py` |
+| **Quality Parity** (`Slim2` / `Heretic-v2`) | **6/6 PASS** (`Slim2` `PPL 1.930`; **`Heretic-v2` `PPL 1.843`, `0/5` refusal**) | — | `needle@16K` (`--no-thinking`): `52.39 t/s`; `96K` spill needle `KEY_96K` (`CENTURION-96K-OK`) **PASS** | `scripts/quality_check.py` |
 | **BFCL v4** | **100.0%** *(smoke)* | **100.0%** *(smoke)* | `82.1%` *(community F16 n-gram)* | `scripts/bench_suite.py` |
 | **LiveCodeBench v6** | **100.0%** *(smoke)* | `50.0%` *(failed `min_ops`)* | `70.86%` BF16 · `71.24%` `IQ3_XXS` · `68.38%` `IQ2_S` | `scripts/eval_lcb_v6.py` |
 | **ContextBench** *(256K NIAH)* | **100.0%** (`192 tok/s` pp) | **100.0%** (`424.7 tok/s` pp) | — | `scripts/bench_suite.py` |

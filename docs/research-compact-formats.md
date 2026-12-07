@@ -1,6 +1,6 @@
 # Compact weight formats: where the bits go
 
-> **Centurion Wave 11 status:** `IQ2_S-Slim` + `DFlash2 Q4_0` (`222.78 MiB`, `1.63–1.79 ms/cyc`) + Dynamic `Q4_0`+QSA KV (`7.031 MiB/1K` `16K→128K`) is shipped and measured at **`56.48 tok/s`** sustained (`74.35 tok/s` code-edit peak) @ 128K.
+> **Centurion Phase 3A/3B status (`HEAD=050ce5f`):** `IQ2_S-Slim2` + Native MTP `shared-Q4_0` (`mc2560`, `LLAMA_KV_RESIDENT=16384`) sets a new `rust_2k` record at **`62.65 tok/s`** (`63.83` `code_edit`), while `Slim2 + DFlash2` Tiered 16K QSA KV + 256K NVMe Spill hits **`71.69 tok/s`** short-prompt `code_edit` and **`39.52 / 38.52 / 36.42 tok/s`** at `35K / 65K / 96K` occupied (`KEY_96K` needle **PASS**). Abliterated **`Heretic-v2-GSQ-RCO-IQ2_S`** reaches **`57.08 / 65.19 tok/s`** (`DF2 mc2816`) / `56.32 / 58.23 tok/s` (`MTP shared-Q2_K mc2304`) with **`6/6` PASS**, **`PPL 1.843`** (beating stock `Slim2` `1.930`), **`0/5` refusal**, and FlashHead (`4.95 MiB`, `mean_cos=0.5226`).
 
 Status: research note. Sizes and throughput outside the measured rows are
 estimates, labelled as such; the kernel and source references are the evidence.

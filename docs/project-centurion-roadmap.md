@@ -5,22 +5,21 @@
 
 ---
 
-## 0. Verified Wave 12–14 Baseline & Physics Roofline (`HEAD=8d2b5f8`)
+## 0. Verified Phase 3A/3B Baseline & Physics Roofline (`HEAD=050ce5f`)
 
-| Metric | Wave 14 Measured (`Slim2`, `dio`, `mc2528`, `VOCAB=65536`, 40L) | Rust-Dev Mode (`DEV_MODE=1`, `Slim2`, `mmap` + `32 MiB` ring, `mc2528`) |
+| Metric | Phase 3A/3B Measured (`Slim2`, `LLAMA_KV_RESIDENT=16384`, `dio`) | Wave 14 / Rust-Dev (`DEV_MODE=1`, `mmap` + `32 MiB` ring) |
 | :--- | :---: | :---: |
-| **128K `rust_2k` (2048 tok, 5-trial median)** | **`57.59 tok/s`** (`9.0×` vs `6.42`; min `55.81`, max `60.17`; trials `55.81, 57.59, 58.44, 60.17, 57.42`) | **`50.94 tok/s`** (`7.9×`, `cgroup 11G/12G`) |
-| **128K `code_edit` (1024 tok, 5-trial median)** | **`68.40 tok/s`** (`10.7×`; min `64.39`, max `77.24`; trials `68.40, 64.39, 77.24, 69.67, 65.63`) | **`54.79 tok/s`** (`8.5×`) |
-| **128K Code-Edit Peak (`Slim2`, `VOCAB=32768`)** | **`85.18 tok/s`** (`13.3×` vs `6.42`, `n-max 7`) | — |
-| **128K 16K Prefill / Decode (`needle@16384`, `--no-thinking`)** | **`422.5 tok/s` pp / `52.39 tok/s` tg** | `383.0 tok/s` pp |
-| **256K Warm Decode (`IQ2_S` + `DF2 Q4_0`, `mc512`)** | **`30.85 tok/s`** (`4.8×` vs `6.42`) | **`30.85 tok/s`** |
-| **VRAM Used (Free / `5,826 MiB`) & Thermals** | `5,611–5,655 MiB` (`171–215 MiB` free) · `79.7–86.6 °C @ 74.7–86.7 W` | `5,591 MiB` (`235 MiB` free) |
-| **Locked Private RAM (`RssAnon`) / `MemAvailable`** | `dio` pinned | **`1,152 MiB` `RssAnon` / `14,773 MiB` (`14.4 GiB`) free** |
-| **Quality Parity (`scripts/quality_check.py`, `Slim2`)** | **`6/6 PASS`** (`coding/merge_sorted` `72.41 tok/s`, `math`, `tool`, `structured`, `needle@4096/16384`, PPL `1.930`) | Same weights (`Slim2`) |
+| **128K `rust_2k` Record (Native MTP `shared-Q4_0`, `mc2560`, `n_max=2`)** | **`62.65 tok/s`** (`9.8×` vs `6.42`; **`+5.06 tok/s`** vs Wave 14 `57.59`; `77.03%` acc / `2.54` len) | Wave 14 DF2: `57.59` / `DEV_MODE=1`: **`50.94 tok/s`** (`cgroup 11G/12G`) |
+| **128K `code_edit` (MTP `shared-Q4_0` / `shared-Q2_K` `mc2816`)** | **`63.83 tok/s`** (`83.90%` / `2.68` len) · `Q2_K`: `60.92 / 61.39` (`75.99%` / `82.96%`) | Wave 14 DF2: `68.40` / `DEV_MODE=1`: **`54.79 tok/s`** |
+| **128K Code-Edit Peak (`Slim2` + `DF2`, `VOCAB=32768`)** | **`85.18 tok/s`** (`13.3×` vs `6.42`, `n-max 7`) | — |
+| **256K Tiered 16K QSA KV Short-Prompt (`Slim2 + DF2`, `mc2816`, `splits=42`)** | **`71.69 tok/s`** `code_edit` (`73.44%` / `4.44` len), `53.54` `rust_2k`; `128K mc3072`: `55.87 / 62.98` (`90.93%` MoE hit, `270.63 GB/s`) | Pre-3A 256K (`mc512`): `30.85 tok/s` |
+| **256K Spilled Occupied (`35K / 65K / 96K` tok, `splits=52/131`)** | **`39.52 / 38.52 / 36.42 tok/s`** (`pp 269.28 / 173.85 / 132.25`; **`+51.5%`** @ `35K` vs `26.09`; `96K` `1.5 GiB` NVMe spill, `KEY_96K` **PASS**) | — |
+| **`Heretic-v2-GSQ-RCO-IQ2_S` (`128K`, `KV_RES=16K`)** | **`57.08 / 65.19 tok/s`** (`DF2 mc2816`); `56.32 / 58.23` (`MTP Q2_K mc2304`); **`6/6` PASS**, **`PPL 1.843`**, **`0/5` refusal** | Calibrated 41-float weights in `launch.sh` |
+| **External Control (`Strata 0.1.75.1` Compact + `MTP.strata`, `128K q4_0`)** | `16.60` `rust_2k` / `23.80` `code_edit` (our `Slim2` MTP `62.65` / DF2 `71.69` is **3.77× / 3.01× faster**) | — |
+| **VRAM Used (Free / `5,826 MiB`) & Locked RAM** | MTP boot `5,535 / 291 MiB` free · `96K` spill `5,561 / 265 MiB` free | `DEV_MODE=1`: `5,591 / 235 MiB`, **`1,152 MiB` `RssAnon` / `14.4 GiB` free** |
 
-- **Steady-state (6,800 cycles):** `TGT 30.98 ms` (`28.58 ms` async + `2.40 ms` sync), GPU-only `DF2 1.35 ms`, `MoE 90.33%` hit, `62.17 MB/cyc` (`-10.5%` MoE PCIe traffic), `sync_wait 23.09 ms`, `eff_bw 256.5 GB/s`.
-- **Dynamic KV (`Q4_0` + QSA):** `7.031 MiB/1K` (`16K→128K`, `LLAMA_KV_DYNAMIC=1`).
-- **Remaining ceiling:** Pushing from **`57.59` sustained / `68.40` median (`85.18` peak)** toward **`100+ TPS`** shifts focus to **Phase 3** (SM 8.6 kernel fusion, mixed-bit hot/cold experts, and P/E-core hybrid CPU scheduling).
+- **FlashHead (`slim2-c1024-m243.fh.gguf`, `4.95 MiB`, `C=1024, M=243`, C-accel CPU build `~61.3s`):** shaves `~0.60 ms` sync (`+1.44 tok/s` on `code_edit` at `mc2304`), dense wins `rust_2k`; `Heretic-v2` index built (`4.95 MiB`, `mean_cos=0.5226`).
+- **Wave 14 steady-state reference (`6,800` cycles):** `TGT 30.98 ms` (`28.58 ms` async + `2.40 ms` sync), GPU-only `DF2 1.35 ms`, `MoE 90.33%` hit (`90.93%` @ `mc3072`, `eff_bw 270.63 GB/s`), `62.17 MB/cyc` (`-10.5%` MoE PCIe traffic).
 
 ---
 
@@ -60,14 +59,16 @@
   - **Wave 13:** Shrunk CUDA graph `node_properties` — fixed false EcoSpec warmup resets (`TGT 30.98 ms = 28.58 async + 2.40 sync`).
   - **Wave 14:** ClassLRU verify-batch hit weighting + S3-FIFO cold demotion + pinned ids D2H (**`-10.5%` MoE PCIe traffic**, `90.33%` hit, `62.17 MB/cyc`, `eff_bw 256.5 GB/s`); `scripts/launch.sh` updated to `Slim2` / `mc2528` / `VOCAB=65536` / GPU-only DF2 / 40-layer weights defaults.
 
-### Phase 3 — SM 8.6 Kernel Fusion, Mixed-Bit Experts & Hybrid Scheduling *(Target: **100+ TPS**)*
-- **3A. Ampere SM 8.6 Specialized CUDA Kernels:**
-  - Fuse 4-stream rank-256 hyper-connections, Gated DeltaNet state updates, QSA sparse index scoring, and `IQ2_S` dequantization; pre-warm dual-bank CUDA graphs to eliminate mid-generation `graph reallocs`.
-- **3B. Hot/Cold Expert-Specific Mixed-Bit Quantization:**
-  - Keep the top-20% hottest experts at `3.25–4.0 bpw` (VRAM-resident) while compressing cold/tail experts to `1.8–2.25 bpw` — cuts PCIe miss bytes by **~30%** without Strata Compact's global coding degradation (strictly gated on held-out LCB v6 / tool-calling evals).
-- **3C. P/E-Core-Aware Hybrid CPU Miss Execution (AVX-VNNI):**
-  - Pin latency-critical decode & CUDA launch threads to the **4 P-cores** (`i5-12450HX`) and schedule overflow CPU-miss matmuls + background n-gram/expert warming on the **4 E-cores** so CPU compute overlaps PCIe transfers without adding launch jitter.
-- **Exit Criteria:** `>= 100 TPS` sustained on target workloads (or empirically proved hardware ceiling per context/workload with full ablation table).
+### Phase 3 — Tiered QSA KV Spill, Native MTP I/O Sharing & FlashHead *(3A/3B Shipped @ `050ce5f`)*
+- [x] **3A. Tiered 16K QSA KV + 256K NVMe Spill (`9f3532c` → `050ce5f`):**
+  - `LLAMA_KV_RESIDENT=16384` + `LLAMA_KV_SPILL_DIR` with GPU `k_stage`/`v_stage`, `4 MiB` `rows_host`, and zero dead trigger upload (`splits=42` direct / `52` spilled decode / `131` prefill).
+  - Unlocks `mc2816` at 256K (**`71.69 tok/s`** `code_edit`, `53.54` `rust_2k`) and `mc3072` at 128K (`55.87 / 62.98 tok/s`, `90.93%` MoE hit, `270.63 GB/s`), and sustains **`39.52 tok/s`** @ `35K` (`+51.5%` vs `26.09`, needle **PASS**), **`38.52 tok/s`** @ `65K`, and **`36.42 tok/s`** @ `96K` (`1.5 GiB` NVMe spill, `5,561 / 265 MiB` free, needle `KEY_96K` **PASS** `CENTURION-96K-OK`).
+- [x] **3B. Native MTP I/O Sharing, FlashHead & `Heretic-v2`:**
+  - Native MTP `shared-Q4_0` (`mc2560`, `n_max=2`, `KV_RES=16K`, `dio`) sets a **new all-time `rust_2k` record at `62.65 tok/s`** (`+5.06` vs Wave 14 `57.59`, `77.03%` acc / `2.54` len) and `63.83 tok/s` `code_edit` (`83.90%` / `2.68` len, `5,535 / 291 MiB` free).
+  - Native MTP `shared-Q2_K` (`mc2816`): `60.92 / 61.39 tok/s`. FlashHead (`slim2-c1024-m243.fh.gguf`, `4.95 MiB`, `C=1024, M=243`, C-accel CPU build `~61.3s`) shaves `~0.60 ms` sync (`+1.44 tok/s` `code_edit` @ `mc2304`), dense wins `rust_2k`.
+  - Abliterated `Heretic-v2-GSQ-RCO-IQ2_S`: `57.08 / 65.19 tok/s` (`DF2 mc2816`), `56.32 / 58.23` (`MTP Q2_K mc2304`), **`6/6` PASS**, **`PPL 1.843`**, **`0/5` refusal**, FlashHead (`4.95 MiB`, `mean_cos=0.5226`), calibrated 41-float weights wired in `scripts/launch.sh`.
+- [ ] **3C. Remaining Ceiling Push (SM 8.6 Kernel Fusion, Mixed-Bit Hot/Cold Experts & P/E-Core Hybrid Scheduling):**
+  - Fuse 4-stream rank-256 hyper-connections, GDN updates, and `IQ2_S` dequant; compress tail experts to cut PCIe miss bytes; pin latency-critical threads to P-cores and overflow miss compute to E-cores (`i5-12450HX`).
 
 ### Phase 4 — Kinetic Migration *(Strictly Gated)*
 - **Rule:** Do **not** rewrite Qwen4 from scratch in `engines/kinetic` while `engines/llama.cpp` can express Phases 0–3.
@@ -75,7 +76,7 @@
 
 ---
 
-## 3. Immediate Next Action (Phase 3 Kickoff)
+## 3. Immediate Next Action (Post-Phase 3A/3B)
 
-1. Profile remaining `sm_86` kernel and `sync_wait` (`23.09 ms/cyc`) bottlenecks after Wave 14 (`57.59` sustained / `68.40` median / `85.18 tok/s` peak).
-2. Prototype **3B (Hot/Cold Mixed-Bit Experts)** and **3C (P/E-Core Hybrid CPU Miss Execution)** gated on held-out LCB v6 / BFCL v4 / `quality_check.py` parity.
+1. Profile remaining `sm_86` kernel and `sync_wait` bottlenecks after Phase 3A/3B (`62.65` `rust_2k` MTP record, `71.69` 256K / `36.42@96K` spill, `85.18` peak).
+2. Evaluate **3C (SM 8.6 Kernel Fusion, Hot/Cold Mixed-Bit Experts & P/E-Core Hybrid Scheduling)** gated on held-out LCB v6 / BFCL v4 / `quality_check.py` parity.

@@ -1,6 +1,6 @@
 # Strata techniques worth taking to Qwen4 on 6 GB
 
-> **Centurion Waves 12–14 status (`HEAD=8d2b5f8`):** Centurion has ported Dynamic `Q4_0`+QSA KV (`7.031 MiB/1K`, `LLAMA_KV_DYNAMIC=1`), GPU-only DFlash2 (`1.35 ms/cyc`) + cost-aware EcoSpec (`n-max 7`), and 40-layer weighted ClassLRU + S3-FIFO cold demotion + pinned ids D2H (`mc2528`, `-10.5%` MoE PCIe traffic, `90.33%` hit, `62.17 MB/cyc`), reaching **`57.59 tok/s`** 5-trial 2K Rust median, **`68.40 tok/s`** code-edit median, and **`85.18 tok/s`** peak (`VOCAB=32768`) @ 128K (`DEV_MODE=1`: `50.94 / 54.79 tok/s`, `14.4 GiB` free).
+> **Centurion Phase 3A/3B status (`HEAD=050ce5f`):** Centurion has shipped Tiered 16K QSA KV + 256K NVMe Spill (`LLAMA_KV_RESIDENT=16384`, `LLAMA_KV_SPILL_DIR`, GPU `k_stage`/`v_stage`, **`71.69 tok/s`** 256K `code_edit`, **`39.52 / 38.52 / 36.42 tok/s`** at `35K / 65K / 96K` occupied with `KEY_96K` needle **PASS**), Native MTP `shared-Q4_0` (**`62.65 tok/s`** all-time `rust_2k` record, `63.83` `code_edit`), and 41-layer weighted ClassLRU + S3-FIFO (`90.93%` MoE hit / `270.63 GB/s` @ `mc3072`). External control **Strata `0.1.75.1` Compact + `Qwen4-35B-A3B-MTP.strata` (`128K, q4_0`)** measures **`16.60 tok/s`** (`rust_2k`) and **`23.80 tok/s`** (`code_edit`) — our `Slim2` MTP `62.65` / DFlash2 `71.69` is **3.77× / 3.01× faster**.
 
 Status: historical Strata audit. All numbers marked
 "(Strata)" are the Strata authors' measurements on their hardware, not ours;
