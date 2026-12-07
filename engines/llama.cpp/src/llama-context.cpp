@@ -3190,9 +3190,34 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    static const bool centurion_prof = std::getenv("LLAMA_CENTURION_PROFILE") != nullptr;
+    const int64_t t_g0 = centurion_prof ? ggml_time_us() : 0;
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+    }
+    if (centurion_prof && status == GGML_STATUS_SUCCESS) {
+        const int64_t t_g1 = ggml_time_us();
+        ggml_backend_sched_synchronize(sched.get());
+        const int64_t t_g2 = ggml_time_us();
+        const int n_splits = ggml_backend_sched_get_n_splits(sched.get());
+        if (model.arch == LLM_ARCH_DFLASH) {
+            static int64_t df_n = 0, df_async = 0, df_sync = 0;
+            df_n++; df_async += (t_g1 - t_g0); df_sync += (t_g2 - t_g1);
+            if (df_n % 50 == 0) {
+                std::fprintf(stderr, "[CENTURION_CTX_DF2] n=%lld splits=%d async=%.2fms sync=%.2fms total=%.2fms\n",
+                    (long long) df_n, n_splits, (df_async / 1000.0) / df_n, (df_sync / 1000.0) / df_n, ((df_async + df_sync) / 1000.0) / df_n);
+                std::fflush(stderr);
+            }
+        } else {
+            static int64_t tg_n = 0, tg_async = 0, tg_sync = 0;
+            tg_n++; tg_async += (t_g1 - t_g0); tg_sync += (t_g2 - t_g1);
+            if (tg_n % 50 == 0) {
+                std::fprintf(stderr, "[CENTURION_CTX_TGT] n=%lld splits=%d async=%.2fms sync=%.2fms total=%.2fms\n",
+                    (long long) tg_n, n_splits, (tg_async / 1000.0) / tg_n, (tg_sync / 1000.0) / tg_n, ((tg_async + tg_sync) / 1000.0) / tg_n);
+                std::fflush(stderr);
+            }
+        }
     }
 
     // stop polling while the other backends wrap up
