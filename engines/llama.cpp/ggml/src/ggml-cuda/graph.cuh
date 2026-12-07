@@ -55,10 +55,18 @@ struct ggml_cuda_graph {
     uint64_t uid = 0;
     int64_t last_used_time = 0;
     struct node_properties {
-        ggml_tensor node;
-        void *   node_src_data_ptrs[GGML_MAX_SRC];
-        int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
-        size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
+        enum ggml_type type = GGML_TYPE_F32;
+        enum ggml_op   op = GGML_OP_NONE;
+        int32_t        flags = 0;
+        uint8_t        n_src = 0;
+        int64_t        ne[GGML_MAX_DIMS] = {};
+        size_t         nb[GGML_MAX_DIMS] = {};
+        int32_t        op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t)] = {};
+        size_t         view_offs = 0;
+        void *         data = nullptr;
+        void *         src_ptrs[GGML_MAX_SRC] = {};
+        int64_t        src_ne[GGML_MAX_SRC][GGML_MAX_DIMS] = {};
+        size_t         src_nb[GGML_MAX_SRC][GGML_MAX_DIMS] = {};
     };
     std::vector<node_properties> node_props;
 

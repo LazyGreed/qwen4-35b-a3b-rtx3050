@@ -3228,25 +3228,74 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     graph->uid = cgraph->uid;
 
     // Check if the graph size has changed
-    if ((int)graph->node_props.size() != cgraph->n_nodes) {
+    const bool resized = (int)graph->node_props.size() != cgraph->n_nodes;
+    if (resized) {
         res = true;
         graph->node_props.resize(cgraph->n_nodes);
     }
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
-        ggml_cuda_graph::node_properties prop = {};
-        memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
+        const ggml_tensor * node = cgraph->nodes[i];
+        ggml_cuda_graph::node_properties & p = graph->node_props[i];
 
+        uint8_t n_src = 0;
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            if (cgraph->nodes[i]->src[j]) {
-                prop.node_src_data_ptrs[j] = cgraph->nodes[i]->src[j]->data;
-                memcpy(prop.node_src_ne[j], cgraph->nodes[i]->src[j]->ne, sizeof(prop.node_src_ne[j]));
-                memcpy(prop.node_src_nb[j], cgraph->nodes[i]->src[j]->nb, sizeof(prop.node_src_nb[j]));
+            if (node->src[j]) {
+                n_src = (uint8_t) (j + 1);
             }
         }
 
-        if (res || memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
-            graph->node_props[i] = prop;
+        bool changed = resized;
+        if (!changed) {
+            if (p.type != node->type ||
+                p.op != node->op ||
+                p.flags != node->flags ||
+                p.n_src != n_src ||
+                p.view_offs != node->view_offs ||
+                p.data != node->data ||
+                memcmp(p.ne, node->ne, sizeof(p.ne)) != 0 ||
+                memcmp(p.nb, node->nb, sizeof(p.nb)) != 0 ||
+                memcmp(p.op_params, node->op_params, sizeof(p.op_params)) != 0) {
+                changed = true;
+            } else {
+                for (uint8_t j = 0; j < n_src; ++j) {
+                    const ggml_tensor * src = node->src[j];
+                    const void * src_data = src ? src->data : nullptr;
+                    if (p.src_ptrs[j] != src_data) {
+                        changed = true;
+                        break;
+                    }
+                    if (src && (memcmp(p.src_ne[j], src->ne, sizeof(p.src_ne[j])) != 0 ||
+                                memcmp(p.src_nb[j], src->nb, sizeof(p.src_nb[j])) != 0)) {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (changed) {
+            p.type      = node->type;
+            p.op        = node->op;
+            p.flags     = node->flags;
+            p.n_src     = n_src;
+            memcpy(p.ne, node->ne, sizeof(p.ne));
+            memcpy(p.nb, node->nb, sizeof(p.nb));
+            memcpy(p.op_params, node->op_params, sizeof(p.op_params));
+            p.view_offs = node->view_offs;
+            p.data      = node->data;
+            for (uint8_t j = 0; j < n_src; ++j) {
+                const ggml_tensor * src = node->src[j];
+                if (src) {
+                    p.src_ptrs[j] = src->data;
+                    memcpy(p.src_ne[j], src->ne, sizeof(p.src_ne[j]));
+                    memcpy(p.src_nb[j], src->nb, sizeof(p.src_nb[j]));
+                } else {
+                    p.src_ptrs[j] = nullptr;
+                    memset(p.src_ne[j], 0, sizeof(p.src_ne[j]));
+                    memset(p.src_nb[j], 0, sizeof(p.src_nb[j]));
+                }
+            }
             res = true;
         }
     }
