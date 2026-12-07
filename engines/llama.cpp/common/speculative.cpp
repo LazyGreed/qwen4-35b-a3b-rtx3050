@@ -1317,7 +1317,19 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
+        static const bool centurion_prof = std::getenv("LLAMA_CENTURION_PROFILE") != nullptr;
+        static int64_t df2_calls = 0;
+        static int64_t df2_us    = 0;
+        const int64_t t_df0 = centurion_prof ? ggml_time_us() : 0;
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (centurion_prof && ret == 0) {
+            df2_us += (ggml_time_us() - t_df0);
+            df2_calls++;
+            if (df2_calls % 25 == 0) {
+                std::fprintf(stderr, "[CENTURION_DF2] calls=%lld avg_draft=%.2fms\n",
+                    (long long) df2_calls, (df2_us / 1000.0) / df2_calls);
+            }
+        }
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;

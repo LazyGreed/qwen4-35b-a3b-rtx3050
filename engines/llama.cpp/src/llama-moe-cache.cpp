@@ -389,7 +389,11 @@ struct llama_moe_cache::impl {
         size_t misses = 0;
         size_t cpu    = 0; // misses computed on the CPU
         size_t bytes  = 0;
+        size_t calls  = 0;
+        int64_t plan_us   = 0;
+        int64_t upload_us = 0;
     };
+    bool centurion_prof = std::getenv("LLAMA_CENTURION_PROFILE") != nullptr;
 
     static constexpr int64_t max_batch = 32;
     static constexpr size_t  max_history = 64; // experts per layer kept for prefetch, bounds the madvise calls
@@ -1014,6 +1018,7 @@ struct llama_moe_cache::impl {
             l.cpu_acc = acc & 0xffff;
             return (size_t) (acc >> 16);
         };
+        const int64_t t_p0 = centurion_prof ? ggml_time_us() : 0;
         size_t n_hit = 0;
         if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
@@ -1034,6 +1039,7 @@ struct llama_moe_cache::impl {
             }
         }
 
+        const int64_t t_u0 = centurion_prof ? ggml_time_us() : 0;
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
@@ -1059,11 +1065,28 @@ struct llama_moe_cache::impl {
             }
         }
 
-        stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+        const int64_t t_u1 = centurion_prof ? ggml_time_us() : 0;
+        const bool is_small = ids.size() <= (size_t) 8*n_expert_used;
+        stats & st = is_small ? stats_small : stats_large;
         st.hits   += n_hit;
         st.misses += fills.size() + cpu.size();
         st.cpu    += cpu.size();
         st.bytes  += bytes;
+        st.calls  += 1;
+        if (centurion_prof) {
+            st.plan_us   += (t_u0 - t_p0);
+            st.upload_us += (t_u1 - t_u0);
+            if (is_small && st.calls % 400 == 0) {
+                const double n_tot = (double) (st.hits + st.misses);
+                const double cycles = st.calls / 40.0;
+                const double mb_cyc = (st.bytes / (1024.0 * 1024.0)) / cycles;
+                const double up_ms  = (st.upload_us / 1000.0) / cycles;
+                const double pl_ms  = (st.plan_us / 1000.0) / cycles;
+                std::fprintf(stderr, "[CENTURION_MOE] cycles=%.0f hit=%.2f%% miss/lyr=%.2f mb/cyc=%.2f plan=%.2fms upload_api=%.2fms eff_bw=%.2fGB/s\n",
+                    cycles, 100.0 * st.hits / std::max(1.0, n_tot), st.misses / (double) st.calls, mb_cyc, pl_ms, up_ms,
+                    up_ms > 0.001 ? (mb_cyc / 1024.0) / (up_ms / 1000.0) : 0.0);
+            }
+        }
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
