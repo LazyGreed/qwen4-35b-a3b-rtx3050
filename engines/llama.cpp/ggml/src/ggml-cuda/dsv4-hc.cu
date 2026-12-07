@@ -146,9 +146,11 @@ static __global__ void dsv4_hc_pre_f32(
 }
 
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
-template <bool has_comb, bool gated>
+// has_add: fuse ADD(x, add_x) in registers before post-scaling and residual accumulation
+template <bool has_comb, bool gated, bool has_add>
 static __global__ void dsv4_hc_post_f32(
         const float * x,
+        const float * add_x,
         const float * residual,
         const float * post,
         const float * comb,
@@ -158,6 +160,8 @@ static __global__ void dsv4_hc_post_f32(
         int64_t n_tokens,
         int64_t sx0,
         int64_t sx1,
+        int64_t sa0,
+        int64_t sa1,
         int64_t sr0,
         int64_t sr1,
         int64_t sr2,
@@ -190,7 +194,12 @@ static __global__ void dsv4_hc_post_f32(
         p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
     }
 
-    float sum = x[i0*sx0 + it*sx1] * p;
+    float xv = x[i0*sx0 + it*sx1];
+    if constexpr (has_add) {
+        xv += add_x[i0*sa0 + it*sa1];
+    }
+
+    float sum = xv * p;
     if constexpr (has_comb) {
         for (int64_t isrc = 0; isrc < hc; ++isrc) {
             sum += residual[i0*sr0 + isrc*sr1 + it*sr2] * comb[idst*sc0 + isrc*sc1 + it*sc2];
@@ -281,10 +290,20 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
-        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out) {
+        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out,
+        const ggml_tensor * add_src) {
     const ggml_tensor * x        = dst->src[0];
     const ggml_tensor * residual = dst->src[1];
     const ggml_tensor * comb     = dst->src[3];
+
+    if (add_src != nullptr && x->op == GGML_OP_ADD) {
+        if (add_src == x) {
+            add_src = x->src[1];
+            x       = x->src[0];
+        } else {
+            x = (x->src[0] == add_src) ? x->src[1] : x->src[0];
+        }
+    }
 
     // when fused, read the raw post weights from before the (SCALE ->) SIGMOID -> SCALE chain
     const bool          gated = gate_scale_out != nullptr;
@@ -294,6 +313,7 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const float gate_out = gated                    ? ggml_get_op_params_f32(gate_scale_out, 0) : 1.0f;
 
     GGML_ASSERT(x->type == GGML_TYPE_F32);
+    GGML_ASSERT(add_src == nullptr || (add_src->type == GGML_TYPE_F32 && ggml_are_same_shape(x, add_src)));
     GGML_ASSERT(residual->type == GGML_TYPE_F32);
     GGML_ASSERT(post->type == GGML_TYPE_F32);
     GGML_ASSERT(comb == nullptr || comb->type == GGML_TYPE_F32);
@@ -303,6 +323,9 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     GGML_TENSOR_LOCALS(size_t, nbr, residual, nb);
     GGML_TENSOR_LOCALS(size_t, nbp, post,     nb);
     GGML_TENSOR_LOCALS(size_t, nbd, dst,      nb);
+
+    const size_t nba0 = add_src ? add_src->nb[0] : 0;
+    const size_t nba1 = add_src ? add_src->nb[1] : 0;
 
     const size_t nbc0 = comb ? comb->nb[0] : 0;
     const size_t nbc1 = comb ? comb->nb[1] : 0;
@@ -318,13 +341,19 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    auto kernel = comb ? (gated ? dsv4_hc_post_f32<true,  true> : dsv4_hc_post_f32<true,  false>)
-                       : (gated ? dsv4_hc_post_f32<false, true> : dsv4_hc_post_f32<false, false>);
+    const bool has_add = add_src != nullptr;
+    auto kernel = has_add
+        ? (comb ? (gated ? dsv4_hc_post_f32<true,  true,  true>  : dsv4_hc_post_f32<true,  false, true>)
+                : (gated ? dsv4_hc_post_f32<false, true,  true>  : dsv4_hc_post_f32<false, false, true>))
+        : (comb ? (gated ? dsv4_hc_post_f32<true,  true,  false> : dsv4_hc_post_f32<true,  false, false>)
+                : (gated ? dsv4_hc_post_f32<false, true,  false> : dsv4_hc_post_f32<false, false, false>));
     ggml_cuda_kernel_launch(kernel, launch_params,
-            (const float *) x->data, (const float *) residual->data,
+            (const float *) x->data, add_src ? (const float *) add_src->data : nullptr,
+            (const float *) residual->data,
             (const float *) post->data, comb ? (const float *) comb->data : nullptr, (float *) dst->data,
             n_embd, hc, n_tokens,
             nbx0 / sizeof(float), nbx1 / sizeof(float),
+            nba0 / sizeof(float), nba1 / sizeof(float),
             nbr0 / sizeof(float), nbr1 / sizeof(float), nbr2 / sizeof(float),
             nbp0 / sizeof(float), nbp1 / sizeof(float),
             nbc0 / sizeof(float), nbc1 / sizeof(float), nbc2 / sizeof(float),

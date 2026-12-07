@@ -178,6 +178,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
 
     // [channels, n_conv + n_seq_tokens]: the window after the kept pending tokens, then the new tokens
     // (built channels first, a transposed concat is much slower than a concat and a transpose)
+    ggml_build_forward_expand(gf, x);
     ggml_tensor * cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, win_cols), x, 1);
 
     ggml_tensor * conv_input = ggml_transpose(ctx0, cols);

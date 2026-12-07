@@ -719,16 +719,137 @@ void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     }
 }
 
-/* fused unary + mul */
+/* fused unary + mul (with optional fused pre-add: unary(x + b) * m) */
+
+template <float (*op)(float), typename T>
+static __global__ void unary_add_mul_op_kernel(
+        const T * __restrict__ x,
+        const T * __restrict__ b,
+        const T * __restrict__ m,
+        T * __restrict__ dst,
+        const int64_t k,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2,
+        const size_t nbx0, const size_t nbx1, const size_t nbx2, const size_t nbx3,
+        const size_t nbb0, const size_t nbb1, const size_t nbb2, const size_t nbb3,
+        const size_t nbm0, const size_t nbm1, const size_t nbm2, const size_t nbm3) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    int64_t rem = i;
+    const int64_t i0 = rem % ne0; rem /= ne0;
+    const int64_t i1 = rem % ne1; rem /= ne1;
+    const int64_t i2 = rem % ne2;
+    const int64_t i3 = rem / ne2;
+
+    const T * xp = (const T *)((const char *) x + i0 * nbx0 + i1 * nbx1 + i2 * nbx2 + i3 * nbx3);
+    const T * bp = (const T *)((const char *) b + i0 * nbb0 + i1 * nbb1 + i2 * nbb2 + i3 * nbb3);
+    const T * mp = (const T *)((const char *) m + i0 * nbm0 + i1 * nbm1 + i2 * nbm2 + i3 * nbm3);
+
+    ggml_cuda_pdl_sync();
+    const float xv = ggml_cuda_cast<float>(*xp) + ggml_cuda_cast<float>(*bp);
+    dst[i] = ggml_cuda_cast<T>(op(xv) * ggml_cuda_cast<float>(*mp));
+}
+
+template <float (*op)(float), typename T>
+static void unary_add_mul_cuda(
+        const T * x, const T * b, const T * m, T * dst, const int64_t k,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2,
+        const size_t nbx0, const size_t nbx1, const size_t nbx2, const size_t nbx3,
+        const size_t nbb0, const size_t nbb1, const size_t nbb2, const size_t nbb3,
+        const size_t nbm0, const size_t nbm1, const size_t nbm2, const size_t nbm3,
+        cudaStream_t stream) {
+    const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3) num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
+    auto kernel = unary_add_mul_op_kernel<op, T>;
+    ggml_cuda_kernel_launch(kernel, launch_params,
+        x, b, m, dst, k, ne0, ne1, ne2,
+        nbx0, nbx1, nbx2, nbx3,
+        nbb0, nbb1, nbb2, nbb3,
+        nbm0, nbm1, nbm2, nbm3);
+}
 
 template <float (*op)(float)>
-static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
-    // unary_node: UNARY op applied to unary_node->src[0]
+static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
+        const ggml_tensor * add_src) {
+    // unary_node: UNARY op applied to unary_node->src[0] (or to ADD(x, b) when add_src != nullptr)
     // mul_node:   MUL(a, b) where one of a/b is unary_node
     // Output goes to mul_node->data
 
     const ggml_tensor * unary_src = unary_node->src[0];  // input to the unary op
     const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
+
+    cudaStream_t stream = ctx.stream();
+
+    if (add_src != nullptr) {
+        const ggml_tensor * bias_src = add_src;
+        if (unary_src->op == GGML_OP_ADD) {
+            if (add_src == unary_src) {
+                bias_src  = unary_src->src[1];
+                unary_src = unary_src->src[0];
+            } else {
+                unary_src = (unary_src->src[0] == add_src) ? unary_src->src[1] : unary_src->src[0];
+            }
+        }
+
+        GGML_ASSERT(ggml_is_contiguous(mul_node));
+        GGML_ASSERT(unary_src->type == GGML_TYPE_F32 || unary_src->type == GGML_TYPE_F16 || unary_src->type == GGML_TYPE_BF16);
+        GGML_ASSERT(unary_src->type == bias_src->type);
+        GGML_ASSERT(unary_src->type == other_src->type);
+        GGML_ASSERT(unary_src->type == mul_node->type);
+        for (int d = 0; d < 4; ++d) {
+            GGML_ASSERT(unary_src->ne[d] == mul_node->ne[d] || unary_src->ne[d] == 1);
+            GGML_ASSERT(bias_src->ne[d]  == mul_node->ne[d] || bias_src->ne[d]  == 1);
+            GGML_ASSERT(other_src->ne[d] == mul_node->ne[d] || other_src->ne[d] == 1);
+        }
+
+        const int64_t k   = ggml_nelements(mul_node);
+        const int64_t ne0 = mul_node->ne[0];
+        const int64_t ne1 = mul_node->ne[1];
+        const int64_t ne2 = mul_node->ne[2];
+
+        const size_t nbx0 = (unary_src->ne[0] == 1) ? 0 : unary_src->nb[0];
+        const size_t nbx1 = (unary_src->ne[1] == 1) ? 0 : unary_src->nb[1];
+        const size_t nbx2 = (unary_src->ne[2] == 1) ? 0 : unary_src->nb[2];
+        const size_t nbx3 = (unary_src->ne[3] == 1) ? 0 : unary_src->nb[3];
+
+        const size_t nbb0 = (bias_src->ne[0] == 1) ? 0 : bias_src->nb[0];
+        const size_t nbb1 = (bias_src->ne[1] == 1) ? 0 : bias_src->nb[1];
+        const size_t nbb2 = (bias_src->ne[2] == 1) ? 0 : bias_src->nb[2];
+        const size_t nbb3 = (bias_src->ne[3] == 1) ? 0 : bias_src->nb[3];
+
+        const size_t nbm0 = (other_src->ne[0] == 1) ? 0 : other_src->nb[0];
+        const size_t nbm1 = (other_src->ne[1] == 1) ? 0 : other_src->nb[1];
+        const size_t nbm2 = (other_src->ne[2] == 1) ? 0 : other_src->nb[2];
+        const size_t nbm3 = (other_src->ne[3] == 1) ? 0 : other_src->nb[3];
+
+        if (unary_src->type == GGML_TYPE_F16) {
+            unary_add_mul_cuda<op>((const half *) unary_src->data, (const half *) bias_src->data,
+                                   (const half *) other_src->data, (half *) mul_node->data,
+                                   k, ne0, ne1, ne2,
+                                   nbx0, nbx1, nbx2, nbx3,
+                                   nbb0, nbb1, nbb2, nbb3,
+                                   nbm0, nbm1, nbm2, nbm3, stream);
+        } else if (unary_src->type == GGML_TYPE_BF16) {
+            unary_add_mul_cuda<op>((const nv_bfloat16 *) unary_src->data, (const nv_bfloat16 *) bias_src->data,
+                                   (const nv_bfloat16 *) other_src->data, (nv_bfloat16 *) mul_node->data,
+                                   k, ne0, ne1, ne2,
+                                   nbx0, nbx1, nbx2, nbx3,
+                                   nbb0, nbb1, nbb2, nbb3,
+                                   nbm0, nbm1, nbm2, nbm3, stream);
+        } else {
+            unary_add_mul_cuda<op>((const float *) unary_src->data, (const float *) bias_src->data,
+                                   (const float *) other_src->data, (float *) mul_node->data,
+                                   k, ne0, ne1, ne2,
+                                   nbx0, nbx1, nbx2, nbx3,
+                                   nbb0, nbb1, nbb2, nbb3,
+                                   nbm0, nbm1, nbm2, nbm3, stream);
+        }
+        return;
+    }
 
     GGML_ASSERT(ggml_is_contiguous_1(unary_src));
     GGML_ASSERT(unary_src->nb[0] == ggml_element_size(unary_src));
@@ -738,8 +859,6 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     GGML_ASSERT(unary_src->type == GGML_TYPE_F32 || unary_src->type == GGML_TYPE_F16 || unary_src->type == GGML_TYPE_BF16);
     GGML_ASSERT(unary_src->type == other_src->type);
     GGML_ASSERT(unary_src->type == mul_node->type);
-
-    cudaStream_t stream = ctx.stream();
 
     const int64_t k  = ggml_nelements(mul_node);
     const int64_t nc = mul_node->ne[0];
@@ -779,16 +898,17 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     }
 }
 
-void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
+void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
+        const ggml_tensor * add_src) {
     switch (ggml_get_unary_op(unary_node)) {
         case GGML_UNARY_OP_SILU:
-            ggml_cuda_op_unary_mul_impl<op_silu>(ctx, unary_node, mul_node);
+            ggml_cuda_op_unary_mul_impl<op_silu>(ctx, unary_node, mul_node, add_src);
             break;
         case GGML_UNARY_OP_SIGMOID:
-            ggml_cuda_op_unary_mul_impl<op_sigmoid>(ctx, unary_node, mul_node);
+            ggml_cuda_op_unary_mul_impl<op_sigmoid>(ctx, unary_node, mul_node, add_src);
             break;
         case GGML_UNARY_OP_SOFTPLUS:
-            ggml_cuda_op_unary_mul_impl<op_softplus>(ctx, unary_node, mul_node);
+            ggml_cuda_op_unary_mul_impl<op_softplus>(ctx, unary_node, mul_node, add_src);
             break;
         default:
             GGML_ABORT("Unsupported unary op for fused unary+mul");
