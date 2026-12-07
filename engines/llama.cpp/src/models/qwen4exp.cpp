@@ -1503,13 +1503,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, cache_il);
 
-    ggml_tensor * z_2d = ggml_view_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
-            ggml_row_size(z->type, head_v_dim), z->nb[1], z->nb[1] * n_seq_tokens, 0);
-
-    // gated normalization, as self.norm(core_attn_out, z) in the reference
-    ggml_tensor * attn_out_norm = build_norm_gated(output, model.layers[il].ssm_norm, z_2d, il);
-
-    ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
+    // gated normalization: RMSNorm per head_v_dim, then flatten to 2D [head_v_dim*num_v_heads, T]
+    // so ggml_sigmoid(z) * normalized matches CUDA unary+mul fusion (z is 2D contiguous_1)
+    ggml_tensor * normalized = build_norm(output, model.layers[il].ssm_norm, nullptr, LLM_NORM_RMS, il);
+    normalized = ggml_reshape_2d(ctx0, normalized, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
+    ggml_tensor * gated = ggml_sigmoid(ctx0, z);
+    ggml_tensor * final_output = ggml_mul(ctx0, normalized, gated);
     cb(final_output, "final_output", il);
 
     cur = build_lora_mm(model.layers[il].ssm_out, final_output);
