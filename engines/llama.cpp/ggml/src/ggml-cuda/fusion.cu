@@ -823,7 +823,9 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                                  const int           node_count,
                                                  const int *         out_nodes,
                                                  const int           out_count,
-                                                 const bool          is_topk_moe = false) {
+                                                 const bool          is_topk_moe     = false,
+                                                 const ggml_tensor * allow_alias_dst = nullptr,
+                                                 const ggml_tensor * allow_alias_src = nullptr) {
     auto nodes_overlap = [&](const ggml_tensor * a, const ggml_tensor * b) {
         const int64_t a_start = (int64_t) a->data;
         const int64_t a_end   = a_start + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
@@ -856,7 +858,8 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
             for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
                 const ggml_tensor * src = cgraph->nodes[j]->src[src_idx];
 
-                if (!src || src->op == GGML_OP_NONE || src == logits_may_alias) {
+                if (!src || src->op == GGML_OP_NONE || src == logits_may_alias ||
+                    (allow_alias_dst != nullptr && dst == allow_alias_dst && src == allow_alias_src)) {
                     continue;
                 }
 
@@ -1114,6 +1117,35 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
         }
+    }
+
+    // ADD(moe_out, ffn_shexp) -> VIEW(inject) -> SIGMOID -> SCALE -> DSV4_HC_POST (5-op, merged hc_*_down_inject)
+    // VIEW(inject) aliases lo_inject (outside the subgraph), so exclude it from ggml_can_fuse_subgraph_ext.
+    std::initializer_list<enum ggml_op> hc_post_add_view_gate3_ops = {
+        GGML_OP_ADD, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST
+    };
+    if (is_equal(hc_post_add_view_gate3_ops, ops)) {
+        if (node_idx + 4 < cgraph->n_nodes && cgraph->nodes[node_idx + 1]->op == GGML_OP_VIEW) {
+            const int     idxs[4]     = { node_idx, node_idx + 2, node_idx + 3, node_idx + 4 };
+            const ggml_op sub_ops[4]  = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+            const int     out_nodes[] = { node_idx + 4 };
+            if (ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, sub_ops, out_nodes, 1)) {
+                const ggml_tensor * add       = cgraph->nodes[node_idx];
+                const ggml_tensor * sigmoid   = cgraph->nodes[node_idx + 2];
+                const ggml_tensor * scale_out = cgraph->nodes[node_idx + 3];
+
+                if (ggml_check_edges(cgraph, node_idx, {{2, 0, 1}, {3, 0, 2}, {4, 0, 0}, {4, 2, 3}}) &&
+                    add->src[0]->type == GGML_TYPE_F32 && add->src[1]->type == GGML_TYPE_F32 &&
+                    ggml_are_same_shape(add->src[0], add->src[1]) &&
+                    ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
+                    ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
+                    sigmoid->src[0]->type == GGML_TYPE_F32 && scale_out->type == GGML_TYPE_F32 &&
+                    ggml_are_same_shape(sigmoid->src[0], scale_out)) {
+                    return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int) ops.size(), out_nodes, 1);
+                }
+            }
+        }
+        return false;
     }
 
     // ADD(moe_out, ffn_shexp) -> SIGMOID -> SCALE -> DSV4_HC_POST (4-op)
@@ -2189,8 +2221,14 @@ static int ggml_cuda_try_fuse_ssm_conv_replay(ggml_backend_cuda_context * cuda_c
 
     const int n      = k - i;
     const int outs[] = { i + 5, k - 1 };
+    // hist and hist_dst both view conv_states_all at kv_head when from_cache=true; ssm_conv_replay_f32
+    // buffers all n_conv history values per (ch, seq) in registers before writing hist_dst, so in-place
+    // aliasing between cpy (hist_dst) and hist is safe when base pointer and strides match.
+    const bool hist_alias_ok = hist->data == hist_dst->data &&
+        hist->nb[0] == hist_dst->nb[0] && hist->nb[1] == hist_dst->nb[1] && hist->nb[2] == hist_dst->nb[2];
     if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops, outs, 2) ||
-        !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outs, 2)) {
+        !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outs, 2, /*is_topk_moe=*/ false,
+            hist_alias_ok ? cpy : nullptr, hist_alias_ok ? hist : nullptr)) {
         return 0;
     }
 
@@ -2715,6 +2753,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 2;
     }
 
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 4], nullptr, cgraph->nodes[i + 3], node->src[1]);
+        return 4;
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 4], cgraph->nodes[i + 1], cgraph->nodes[i + 3], node->src[1]);
         return 4;
@@ -2813,6 +2856,58 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                     params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
             }
             i += match.node_count - 1;
+        }
+
+        // Keep inputs alive across ssm_conv_replay so dst (conv/add/silu) cannot alias x or win_cols.
+        if (i + 7 < cgraph->n_nodes &&
+            cgraph->nodes[i + 0]->op == GGML_OP_GET_ROWS &&
+            cgraph->nodes[i + 1]->op == GGML_OP_CONCAT &&
+            cgraph->nodes[i + 2]->op == GGML_OP_VIEW &&
+            cgraph->nodes[i + 3]->op == GGML_OP_RESHAPE &&
+            cgraph->nodes[i + 4]->op == GGML_OP_VIEW &&
+            cgraph->nodes[i + 5]->op == GGML_OP_CPY &&
+            cgraph->nodes[i + 6]->op == GGML_OP_TRANSPOSE &&
+            cgraph->nodes[i + 7]->op == GGML_OP_SSM_CONV) {
+            int k = i + 8;
+            const ggml_tensor * last = cgraph->nodes[i + 7];
+            if (k < cgraph->n_nodes && cgraph->nodes[k]->op == GGML_OP_ADD &&
+                (cgraph->nodes[k]->src[0] == last || cgraph->nodes[k]->src[1] == last)) {
+                last = cgraph->nodes[k];
+                k++;
+            }
+            if (k < cgraph->n_nodes && cgraph->nodes[k]->op == GGML_OP_UNARY &&
+                ggml_get_unary_op(cgraph->nodes[k]) == GGML_UNARY_OP_SILU &&
+                cgraph->nodes[k]->src[0] == last) {
+                k++;
+            }
+            add_alloc_deps(i, k - 1);
+            i = k - 1;
+            continue;
+        }
+
+        // Keep ADD inputs and inject view source alive until DSV4_HC_POST so hc_post cannot alias them.
+        if (cgraph->nodes[i]->op == GGML_OP_ADD) {
+            if (i + 4 < cgraph->n_nodes &&
+                (cgraph->nodes[i + 1]->op == GGML_OP_VIEW || cgraph->nodes[i + 1]->op == GGML_OP_SCALE) &&
+                cgraph->nodes[i + 2]->op == GGML_OP_UNARY &&
+                cgraph->nodes[i + 3]->op == GGML_OP_SCALE &&
+                cgraph->nodes[i + 4]->op == GGML_OP_DSV4_HC_POST &&
+                cgraph->nodes[i + 4]->src[0] == cgraph->nodes[i] &&
+                cgraph->nodes[i + 4]->src[2] == cgraph->nodes[i + 3]) {
+                add_alloc_deps(i, i + 4);
+                i += 4;
+                continue;
+            }
+            if (i + 3 < cgraph->n_nodes &&
+                cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
+                cgraph->nodes[i + 2]->op == GGML_OP_SCALE &&
+                cgraph->nodes[i + 3]->op == GGML_OP_DSV4_HC_POST &&
+                cgraph->nodes[i + 3]->src[0] == cgraph->nodes[i] &&
+                cgraph->nodes[i + 3]->src[2] == cgraph->nodes[i + 2]) {
+                add_alloc_deps(i, i + 3);
+                i += 3;
+                continue;
+            }
         }
 
         if (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX ||
