@@ -1649,7 +1649,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
     // Centurion EcoSpec: online cost-aware optimal draft length k* = argmax_k E[committed(k)] / (T0 + k * c_tok)
     bool    ecospec_enabled       = false;
-    bool    ecospec_buckets       = true;  // quantize best_k to {0, min(3, n_max), n_max} to limit CUDA graph shapes
+    bool    ecospec_buckets       = false;  // quantize best_k to {0, min(3, n_max), n_max} to limit CUDA graph shapes
     double  ecospec_t0_ms         = 32.0;  // base verify+draft cycle ms at k=0
     double  ecospec_ctok_ms       =  6.0;  // marginal ms per extra drafted token (MoE misses + verify GEMM)
     double  ecospec_cal           =  0.88; // online EMA calibration factor for DFlash2 top-k softmax -> acceptance
