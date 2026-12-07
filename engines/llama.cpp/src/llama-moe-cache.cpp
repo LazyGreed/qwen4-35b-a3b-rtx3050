@@ -390,6 +390,7 @@ struct llama_moe_cache::impl {
         size_t cpu    = 0; // misses computed on the CPU
         size_t bytes  = 0;
         size_t calls  = 0;
+        int64_t sync_us   = 0;
         int64_t plan_us   = 0;
         int64_t upload_us = 0;
     };
@@ -1004,8 +1005,10 @@ struct llama_moe_cache::impl {
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
 
         ids.resize(ggml_nelements(sel));
+        const int64_t t_s0 = centurion_prof ? ggml_time_us() : 0;
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
+        const int64_t t_s1 = centurion_prof ? ggml_time_us() : 0;
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -1074,16 +1077,18 @@ struct llama_moe_cache::impl {
         st.bytes  += bytes;
         st.calls  += 1;
         if (centurion_prof) {
+            st.sync_us   += (t_s1 - t_s0);
             st.plan_us   += (t_u0 - t_p0);
             st.upload_us += (t_u1 - t_u0);
             if (is_small && st.calls % 400 == 0) {
                 const double n_tot = (double) (st.hits + st.misses);
                 const double cycles = st.calls / 40.0;
                 const double mb_cyc = (st.bytes / (1024.0 * 1024.0)) / cycles;
+                const double sy_ms  = (st.sync_us / 1000.0) / cycles;
                 const double up_ms  = (st.upload_us / 1000.0) / cycles;
                 const double pl_ms  = (st.plan_us / 1000.0) / cycles;
-                std::fprintf(stderr, "[CENTURION_MOE] cycles=%.0f hit=%.2f%% miss/lyr=%.2f mb/cyc=%.2f plan=%.2fms upload_api=%.2fms eff_bw=%.2fGB/s\n",
-                    cycles, 100.0 * st.hits / std::max(1.0, n_tot), st.misses / (double) st.calls, mb_cyc, pl_ms, up_ms,
+                std::fprintf(stderr, "[CENTURION_MOE] cycles=%.0f hit=%.2f%% miss/lyr=%.2f mb/cyc=%.2f sync_wait=%.2fms plan=%.2fms upload_api=%.2fms eff_bw=%.2fGB/s\n",
+                    cycles, 100.0 * st.hits / std::max(1.0, n_tot), st.misses / (double) st.calls, mb_cyc, sy_ms, pl_ms, up_ms,
                     up_ms > 0.001 ? (mb_cyc / 1024.0) / (up_ms / 1000.0) : 0.0);
             }
         }
