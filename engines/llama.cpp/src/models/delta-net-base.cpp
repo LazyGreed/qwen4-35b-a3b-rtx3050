@@ -239,9 +239,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
         return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, copy), c->ne[0], c->ne[1], c->ne[2], n_seqs);
     };
 
-    ggml_tensor * pk  = gather(spk,  ck,  true);
+    ggml_tensor * pk  = gather(spk,  ck,  false);
     ggml_tensor * pv  = gather(spv,  cv,  false);
-    ggml_tensor * pgb = gather(spgb, cgb, true);
+    ggml_tensor * pgb = gather(spgb, cgb, false);
 
     const bool keep = rs_replay_keep(cparams, n_seq_tokens);
 
