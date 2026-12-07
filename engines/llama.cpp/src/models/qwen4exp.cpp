@@ -1803,7 +1803,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
     ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
     ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
-    ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
+    // Centurion SM86 fix: avoid 8192-batch 1x4 BF16xF32 GEMM (~1.05ms/step) with broadcast mul + sum_rows (~0.01ms)
+    ggml_tensor * w_f32 = (w->type == GGML_TYPE_F32) ? w : ggml_cast(ctx0, w, GGML_TYPE_F32);
+    ggml_tensor * y = ggml_sum_rows(ctx0, ggml_mul(ctx0, x, w_f32));
     y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
     ggml_tensor * conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
 

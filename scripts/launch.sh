@@ -52,6 +52,7 @@ case "$PROFILE" in
     export LLAMA_ECOSPEC=${LLAMA_ECOSPEC:-1}
     export LLAMA_DFLASH2_VOCAB=${LLAMA_DFLASH2_VOCAB:-32768}
     export LLAMA_HYBRID_COPY=${LLAMA_HYBRID_COPY:-1}
+    export GGML_CUDA_GRAPH_MULTI_KEY=${GGML_CUDA_GRAPH_MULTI_KEY:-1}
     [ "$M" = "$MODELS/GSQ-RCO-IQ2_S-Slim/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-Slim-00001-of-00002.gguf" ] && MC_BASE=${MC_BASE:-2112} || MC_BASE=${MC_BASE:-1792}
     common+=( -ngl 99 -ncmoe 40 -c 131072 -b 2048 -ub 256 -ctk q4_0 -ctv q4_0 --spec-type draft-dflash2 -md "$DFLASH2_MODEL" -ngld 99 -otd "selector_(predecessor|successor)\.weight=CPU" -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 32 --spec-draft-n-max 7 --spec-draft-p-min 0.00 --moe-cache-mib "$MC_BASE" --no-warmup ) ;;
   256k)

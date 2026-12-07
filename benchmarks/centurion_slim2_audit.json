@@ -1,0 +1,104 @@
+{
+  "audit_slim1_mmap": {
+    "occ_32k": {
+      "prompt_n": 40331,
+      "pp_tps": 360.51,
+      "pred_n": 512,
+      "tg_tps": 32.49,
+      "draft_acc": 250,
+      "draft_n": 486,
+      "gpu": {
+        "vram_used_mib": 5321,
+        "vram_free_mib": 505,
+        "temp_c": 76.72,
+        "power_w": 70.32,
+        "sm_mhz": 1935
+      },
+      "needle_ok": false,
+      "txt_head": "```rust\\nuse std::cell::UnsafeCell;\\nuse std::sync::atomic::{AtomicUsize, AtomicBool, Ordering};\\nuse std::sync::Arc;\\n\\n/// Lock-free work-stealing deque (Chase-Lear style).\\n/// KEY_32K\\npub struct WorkStealer<T> {\\n    buffer: UnsafeCell<Vec<T>>"
+    }
+  },
+  "slim2_dio_mc2528": {
+    "rust_1k": {
+      "prompt_n": 75,
+      "pp_tps": 123.51,
+      "pred_n": 1024,
+      "tg_tps": 49.81,
+      "draft_acc": 559,
+      "draft_n": 1122,
+      "gpu": {
+        "vram_used_mib": 5613,
+        "vram_free_mib": 213,
+        "temp_c": 76.56,
+        "power_w": 72.92,
+        "sm_mhz": 1935
+      }
+    },
+    "code_edit": {
+      "prompt_n": 292,
+      "pp_tps": 271.03,
+      "pred_n": 343,
+      "tg_tps": 85.6,
+      "draft_acc": 275,
+      "draft_n": 359,
+      "gpu": {
+        "vram_used_mib": 5629,
+        "vram_free_mib": 197,
+        "temp_c": 77.0,
+        "power_w": 74.82,
+        "sm_mhz": 1942
+      }
+    },
+    "occ_32k": {
+      "prompt_n": 40318,
+      "pp_tps": 394.18,
+      "pred_n": 512,
+      "tg_tps": 35.07,
+      "draft_acc": 237,
+      "draft_n": 474,
+      "gpu": {
+        "vram_used_mib": 5689,
+        "vram_free_mib": 137,
+        "temp_c": 78.75,
+        "power_w": 74.03,
+        "sm_mhz": 1935
+      },
+      "needle_ok": true,
+      "txt_head": "# Lock-Free Work-Stealing Deque in Rust\\n\\n## Analysis of the Provided Code\\n\\nThe provided code is a degenerate \"codebase\" \u2014 it's the same `handle_frame` function repeated hundreds of times, plus a stray `KEY_32K = CENTURION-32K-OK` line. It w"
+    }
+  },
+  "slim2_mmap_mc2208": {
+    "rust_1k": {
+      "prompt_n": 75,
+      "pp_tps": 115.74,
+      "pred_n": 1024,
+      "tg_tps": 46.99,
+      "draft_acc": 569,
+      "draft_n": 1041,
+      "gpu": {
+        "vram_used_mib": 5273,
+        "vram_free_mib": 553,
+        "temp_c": 78.47,
+        "power_w": 73.62,
+        "sm_mhz": 1935
+      }
+    },
+    "occ_32k": {
+      "prompt_n": 40318,
+      "pp_tps": 353.41,
+      "pred_n": 512,
+      "tg_tps": 31.26,
+      "draft_acc": 228,
+      "draft_n": 476,
+      "gpu": {
+        "vram_used_mib": 5315,
+        "vram_free_mib": 511,
+        "temp_c": 78.31,
+        "power_w": 74.2,
+        "sm_mhz": 1935
+      },
+      "needle_ok": true,
+      "txt_head": "# Lock-Free Work-Stealing Deque in Rust\\n\\n## Analysis of the Provided Code\\n\\nThe provided code is a degenerate \"codebase\" \u2014 it's the same `handle_frame` function repeated hundreds of times, plus a stray `KEY_32K = CENTURION-32K-OK` line. It c"
+    }
+  }
+}

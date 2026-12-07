@@ -3130,7 +3130,19 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 }
 
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    static const bool multi_key = std::getenv("GGML_CUDA_GRAPH_MULTI_KEY") != nullptr;
+    if (!multi_key || cgraph->n_nodes <= 0) {
+        return cgraph->nodes[0];
+    }
+    uintptr_t h = (uintptr_t) cgraph->nodes[0];
+    h ^= (uintptr_t) cgraph->n_nodes * 0x9e3779b97f4a7c15ULL;
+    const ggml_tensor * n0 = cgraph->nodes[0];
+    h ^= ((uintptr_t) n0->ne[0] << 1) ^ ((uintptr_t) n0->ne[1] << 13) ^ ((uintptr_t) n0->ne[2] << 25);
+    if (cgraph->n_nodes > 1) {
+        const ggml_tensor * n1 = cgraph->nodes[cgraph->n_nodes - 1];
+        h ^= ((uintptr_t) n1->ne[1] << 7) ^ ((uintptr_t) n1->ne[2] << 19);
+    }
+    return (const void *) h;
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
@@ -3465,11 +3477,64 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+                static const bool cuda_op_prof = std::getenv("GGML_CUDA_OP_PROFILE") != nullptr;
+                cudaEvent_t prof_ev0 = nullptr, prof_ev1 = nullptr;
+                if (cuda_op_prof && !use_cuda_graph) {
+                    static cudaEvent_t s_ev0 = nullptr, s_ev1 = nullptr;
+                    if (!s_ev0) {
+                        cudaEventCreate(&s_ev0);
+                        cudaEventCreate(&s_ev1);
+                    }
+                    prof_ev0 = s_ev0;
+                    prof_ev1 = s_ev1;
+                    cudaEventRecord(prof_ev0, cuda_ctx->stream());
+                }
+
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+
+                if (prof_ev0) {
+                    cudaEventRecord(prof_ev1, cuda_ctx->stream());
+                    cudaEventSynchronize(prof_ev1);
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, prof_ev0, prof_ev1);
+                    struct op_stat { double ms = 0.0; int64_t calls = 0; };
+                    static std::unordered_map<std::string, op_stat> stats;
+                    static int64_t prof_nodes = 0;
+                    std::string key = ggml_op_name(node->op);
+                    if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
+                        key += ":";
+                        key += (node->src[0] ? ggml_type_name(node->src[0]->type) : "?");
+                        key += ":";
+                        std::string nm = node->src[0] ? node->src[0]->name : "";
+                        // strip blk.N. prefix for grouping
+                        if (nm.rfind("blk.", 0) == 0) {
+                            size_t dot = nm.find('.', 4);
+                            if (dot != std::string::npos) nm = nm.substr(dot + 1);
+                        }
+                        key += nm;
+                    }
+                    auto & st = stats[key];
+                    st.ms += ms;
+                    st.calls += 1;
+                    prof_nodes++;
+                    if (prof_nodes % 15000 == 0) {
+                        std::vector<std::pair<std::string, op_stat>> sorted(stats.begin(), stats.end());
+                        std::sort(sorted.begin(), sorted.end(), [](const auto & a, const auto & b) { return a.second.ms > b.second.ms; });
+                        double tot = 0.0;
+                        for (const auto & kv : sorted) tot += kv.second.ms;
+                        std::fprintf(stderr, "[CENTURION_CUDA_PROF] nodes=%lld total_gpu_ms=%.1f\n", (long long) prof_nodes, tot);
+                        for (size_t k = 0; k < std::min<size_t>(20, sorted.size()); ++k) {
+                            std::fprintf(stderr, "  %6.2f%% | %8.2f ms | %6lld calls | %s\n",
+                                100.0 * sorted[k].second.ms / std::max(1e-6, tot),
+                                sorted[k].second.ms, (long long) sorted[k].second.calls, sorted[k].first.c_str());
+                        }
+                        std::fflush(stderr);
+                    }
+                }
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
