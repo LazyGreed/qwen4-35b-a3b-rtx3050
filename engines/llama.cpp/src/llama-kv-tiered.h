@@ -34,7 +34,8 @@ struct llama_kv_tiered_stats {
 //     RssAnon = 0 and persistent conversation-state spill/restore is instant.
 class llama_kv_tiered {
 public:
-    static constexpr size_t BOUNCE_RING_BYTES = 16u * 1024u * 1024u; // 16 MiB pinned bounce ring
+    static constexpr size_t   BOUNCE_RING_BYTES = 16u * 1024u * 1024u; // 16 MiB pinned bounce ring
+    static constexpr uint32_t MAX_STAGE_TOKENS  = 512u;
 
     llama_kv_tiered(
             const llama_model & model,
@@ -69,16 +70,20 @@ public:
     bool          has_layer(int32_t il) const;
     ggml_tensor * get_k_vram(int32_t il) const;
     ggml_tensor * get_v_vram(int32_t il) const;
+    ggml_tensor * get_k_stage(int32_t il) const;
+    ggml_tensor * get_v_stage(int32_t il) const;
     ggml_tensor * get_rows_host(int32_t il) const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
-    // Register a per-layer host staging tensor (qsa_kv_rows_host) and optional top_k tensor
+    // Register a per-layer host staging tensor (qsa_kv_rows_host) and optional top_k/k_idxs tensors
     // so the scheduler copy callback (sched_copy_experts) can dispatch directly to stage_qsa_layer.
     void register_layer_staging(
             int32_t             il,
             ggml_tensor       * qsa_kv_rows_host,
-            const ggml_tensor * top_k_tensor = nullptr);
+            const ggml_tensor * top_k_tensor  = nullptr,
+            const ggml_tensor * k_idxs_tensor = nullptr,
+            bool                gpu_staged    = false);
 
     // D2Hs top_k into pinned host memory, deduplicates selected 4-token pool IDs, gathers any
     // cold misses from Tier 1/2 into the 16 MiB pinned bounce ring, uploads them into
@@ -129,9 +134,11 @@ private:
         size_t   k_block_bytes = 0; // block_size * k_row_bytes (1.125 KiB in Q4_0 for Qwen4)
         size_t   v_block_bytes = 0; // block_size * v_row_bytes (1.125 KiB in Q4_0 for Qwen4)
 
-        // Tier 0 (VRAM) hot resident pool
-        ggml_tensor * k_vram = nullptr;
-        ggml_tensor * v_vram = nullptr;
+        // Tier 0 (VRAM) hot resident pool + GPU staging buffers for spilled writes
+        ggml_tensor * k_vram  = nullptr;
+        ggml_tensor * v_vram  = nullptr;
+        ggml_tensor * k_stage = nullptr;
+        ggml_tensor * v_stage = nullptr;
 
         // Tier 1 (Host RAM) or Tier 2 (NVMe MAP_SHARED) authoritative backing
         uint8_t * k_backing = nullptr;
@@ -149,8 +156,10 @@ private:
         uint32_t             clock_hand = 0;
 
         // Staging bindings for scheduler copy-callback dispatch
-        ggml_tensor       * rows_host  = nullptr;
-        const ggml_tensor * last_top_k = nullptr;
+        ggml_tensor       * rows_host   = nullptr;
+        const ggml_tensor * last_top_k  = nullptr;
+        const ggml_tensor * last_k_idxs = nullptr;
+        bool                gpu_staged  = false;
     };
 
     const llama_kv_cache * mem_attn = nullptr;

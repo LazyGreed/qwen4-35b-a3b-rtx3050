@@ -1304,6 +1304,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                                 !tiered_kv->has_spilled());
 
     // store to KV cache
+    bool use_gpu_stage = false;
     {
         const auto & k_idxs = inp->get_k_idxs();
         const auto & v_idxs = inp->get_v_idxs();
@@ -1324,7 +1325,37 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             GGML_ASSERT(ggml_row_size(v_cur->type, n_embd_v_head) == v_cur->nb[1]);
             ggml_tensor * v_cur_2d = ggml_view_2d(ctx0, v_cur, n_embd_v_gqa, n_tok_v, v_cur->nb[2], 0);
             ggml_build_forward_expand(gf, ggml_set_rows(ctx0, v_vram, v_cur_2d, v_idxs));
-        } else {
+        } else if (k_vram != nullptr && v_vram != nullptr && cparams.flash_attn && top_k != nullptr &&
+                   n_tokens <= (int64_t) llama_kv_tiered::MAX_STAGE_TOKENS) {
+            ggml_tensor * k_stage = tiered_kv->get_k_stage(il);
+            ggml_tensor * v_stage = tiered_kv->get_v_stage(il);
+            if (k_stage != nullptr && v_stage != nullptr) {
+                const int64_t n_embd_k_head = k_cur->ne[0];
+                const int64_t n_head_k      = k_cur->ne[1];
+                const int64_t n_tok_k       = k_cur->ne[2];
+                const int64_t n_embd_k_gqa  = n_embd_k_head * n_head_k;
+                GGML_ASSERT(ggml_row_size(k_cur->type, n_embd_k_head) == k_cur->nb[1]);
+                ggml_tensor * k_cur_2d   = ggml_view_2d(ctx0, k_cur, n_embd_k_gqa, n_tok_k, k_cur->nb[2], 0);
+                ggml_tensor * k_stage_2d = ggml_view_2d(ctx0, k_stage, n_embd_k_gqa, n_tok_k, k_stage->nb[1], 0);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, k_cur_2d, k_stage_2d));
+
+                const int64_t n_embd_v_head = v_cur->ne[0];
+                const int64_t n_head_v      = v_cur->ne[1];
+                const int64_t n_tok_v       = v_cur->ne[2];
+                const int64_t n_embd_v_gqa  = n_embd_v_head * n_head_v;
+                GGML_ASSERT(ggml_row_size(v_cur->type, n_embd_v_head) == v_cur->nb[1]);
+                ggml_tensor * v_cur_2d   = ggml_view_2d(ctx0, v_cur, n_embd_v_gqa, n_tok_v, v_cur->nb[2], 0);
+                ggml_tensor * v_stage_2d = ggml_view_2d(ctx0, v_stage, n_embd_v_gqa, n_tok_v, v_stage->nb[1], 0);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, v_cur_2d, v_stage_2d));
+
+                // Keep k_idxs / v_idxs in gf->leafs so set_input() always has allocated host buffers
+                // and populates exact destination cell indices for stage_qsa_layer.
+                ggml_build_forward_expand(gf, k_idxs);
+                ggml_build_forward_expand(gf, v_idxs);
+                use_gpu_stage = true;
+            }
+        }
+        if (!tiered_direct && !use_gpu_stage) {
             ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
         }
@@ -1337,7 +1368,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         rows_host = tiered_kv->get_rows_host(il);
         GGML_ASSERT(rows_host != nullptr);
 
-        tiered_kv->register_layer_staging(il, rows_host, top_k);
+        tiered_kv->register_layer_staging(il, rows_host, top_k, inp->get_k_idxs(), use_gpu_stage);
 
         // Empty GET_ROWS trigger right after cpy_k/cpy_v (before build_attn_mha) so CPU KV writes
         // complete before sched_copy_experts stages cold 4-token blocks into VRAM.

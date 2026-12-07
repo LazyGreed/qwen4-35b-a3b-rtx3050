@@ -121,7 +121,7 @@ llama_kv_tiered::llama_kv_tiered(
             hparams.n_embd_v_gqa(il),
             buft,
         });
-        buft_tensor_counts[buft] += 2; // k_vram + v_vram
+        buft_tensor_counts[buft] += 4; // k_vram + v_vram + k_stage + v_stage
     }
 
     if (host_buft == nullptr && !model.devices.empty()) {
@@ -164,10 +164,14 @@ llama_kv_tiered::llama_kv_tiered(
         }
 
         ggml_context * ctx = vram_ctxs.at(sp.buft).get();
-        l.k_vram = ggml_new_tensor_2d(ctx, type_k, sp.n_embd_k, n_resident_cells);
-        l.v_vram = ggml_new_tensor_2d(ctx, type_v, sp.n_embd_v, n_resident_cells);
-        ggml_format_name(l.k_vram, "tiered_k_l%d", sp.il);
-        ggml_format_name(l.v_vram, "tiered_v_l%d", sp.il);
+        l.k_vram  = ggml_new_tensor_2d(ctx, type_k, sp.n_embd_k, n_resident_cells);
+        l.v_vram  = ggml_new_tensor_2d(ctx, type_v, sp.n_embd_v, n_resident_cells);
+        l.k_stage = ggml_new_tensor_2d(ctx, type_k, sp.n_embd_k, MAX_STAGE_TOKENS);
+        l.v_stage = ggml_new_tensor_2d(ctx, type_v, sp.n_embd_v, MAX_STAGE_TOKENS);
+        ggml_format_name(l.k_vram,  "tiered_k_l%d", sp.il);
+        ggml_format_name(l.v_vram,  "tiered_v_l%d", sp.il);
+        ggml_format_name(l.k_stage, "tiered_k_stage_l%d", sp.il);
+        ggml_format_name(l.v_stage, "tiered_v_stage_l%d", sp.il);
 
         l.block_to_vram.assign(n_blocks_max, -1);
         l.vram_to_block.assign(n_vram_blocks, -1);
@@ -256,7 +260,7 @@ llama_kv_tiered::llama_kv_tiered(
     // (ggml_backend_sched only invokes callback_copy when ggml_backend_sched_is_host_weight(input) is true)
     size_t rows_host_bytes = 0;
     if (!layers.empty()) {
-        static constexpr uint32_t MAX_ROWS_HOST_TOKENS = 2048u;
+        static constexpr uint32_t MAX_ROWS_HOST_TOKENS = 512u;
         const uint32_t n_top_pool_max = hparams.indexer_top_k > 0
             ? std::max<uint32_t>(1u, hparams.indexer_top_k / block_size)
             : 64u;
@@ -426,6 +430,16 @@ ggml_tensor * llama_kv_tiered::get_v_vram(int32_t il) const {
     return it == map_layer_ids.end() ? nullptr : layers[it->second].v_vram;
 }
 
+ggml_tensor * llama_kv_tiered::get_k_stage(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    return it == map_layer_ids.end() ? nullptr : layers[it->second].k_stage;
+}
+
+ggml_tensor * llama_kv_tiered::get_v_stage(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    return it == map_layer_ids.end() ? nullptr : layers[it->second].v_stage;
+}
+
 ggml_tensor * llama_kv_tiered::get_rows_host(int32_t il) const {
     const auto it = map_layer_ids.find(il);
     return it == map_layer_ids.end() ? nullptr : layers[it->second].rows_host;
@@ -453,7 +467,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_tiered::memory_breakdown()
 void llama_kv_tiered::register_layer_staging(
         int32_t             il,
         ggml_tensor       * qsa_kv_rows_host,
-        const ggml_tensor * top_k_tensor) {
+        const ggml_tensor * top_k_tensor,
+        const ggml_tensor * k_idxs_tensor,
+        bool                gpu_staged) {
     const auto it = map_layer_ids.find(il);
     if (it == map_layer_ids.end()) {
         return;
@@ -465,7 +481,9 @@ void llama_kv_tiered::register_layer_staging(
         }
         l.rows_host = qsa_kv_rows_host;
     }
-    l.last_top_k = top_k_tensor;
+    l.last_top_k  = top_k_tensor;
+    l.last_k_idxs = k_idxs_tensor;
+    l.gpu_staged  = gpu_staged;
     if (l.rows_host != nullptr) {
         rows_host_to_layer[l.rows_host] = il;
     }
@@ -656,6 +674,29 @@ bool llama_kv_tiered::stage_qsa_layer(
     const size_t nbytes = n_ids * sizeof(int32_t);
     ensure_topk_host(n_ids);
 
+    // Queue GPU-staged K/V D2H before the single backend synchronize below so top_k + k_stage + v_stage
+    // complete in one sync per QSA layer (zero extra CUDA0->CPU stalls).
+    const bool do_gpu_stage_d2h = l.gpu_staged &&
+        l.k_stage != nullptr && l.v_stage != nullptr &&
+        l.k_backing != nullptr && l.v_backing != nullptr &&
+        nt <= (int64_t) MAX_STAGE_TOKENS;
+    uint8_t * k_stage_tmp = nullptr;
+    uint8_t * v_stage_tmp = nullptr;
+    if (do_gpu_stage_d2h) {
+        const size_t k_bytes = (size_t) nt * l.k_row_bytes;
+        const size_t v_bytes = (size_t) nt * l.v_row_bytes;
+        uint8_t * kv_tmp = alloc_bounce(backend, k_bytes + v_bytes);
+        k_stage_tmp = kv_tmp;
+        v_stage_tmp = kv_tmp + k_bytes;
+        if (backend != nullptr) {
+            ggml_backend_tensor_get_async(backend, l.k_stage, k_stage_tmp, 0, k_bytes);
+            ggml_backend_tensor_get_async(backend, l.v_stage, v_stage_tmp, 0, v_bytes);
+        } else {
+            ggml_backend_tensor_get(l.k_stage, k_stage_tmp, 0, k_bytes);
+            ggml_backend_tensor_get(l.v_stage, v_stage_tmp, 0, v_bytes);
+        }
+    }
+
     // 1. D2H top_k into pinned host memory
     const ggml_backend_buffer_t topk_buf = top_k_tensor->view_src ? top_k_tensor->view_src->buffer : top_k_tensor->buffer;
     const bool topk_on_backend = topk_buf != nullptr && backend != nullptr &&
@@ -708,8 +749,73 @@ bool llama_kv_tiered::stage_qsa_layer(
         }
     }
 
-    // Invalidate current write block(s) so newly written tokens from cpy_k/cpy_v are always re-staged to VRAM
-    if (mem_attn != nullptr) {
+    // 1b. Commit newly written tokens into Tier 1/2 backing and invalidate touched 4-token VRAM blocks
+    if (do_gpu_stage_d2h) {
+        const int64_t * k_idxs_data = nullptr;
+        if (l.last_k_idxs != nullptr && l.last_k_idxs->data != nullptr &&
+            l.last_k_idxs->type == GGML_TYPE_I64 && l.last_k_idxs->ne[0] >= nt &&
+            l.last_k_idxs->buffer != nullptr && ggml_backend_buffer_is_host(l.last_k_idxs->buffer)) {
+            k_idxs_data = static_cast<const int64_t *>(l.last_k_idxs->data);
+        }
+
+        const bool mirror_mem = is_nvme_backed() &&
+            l.k_mem != nullptr && l.k_mem->data != nullptr && static_cast<uint8_t *>(l.k_mem->data) != l.k_backing &&
+            l.v_mem != nullptr && l.v_mem->data != nullptr && static_cast<uint8_t *>(l.v_mem->data) != l.v_backing;
+
+        if (k_idxs_data != nullptr) {
+            for (int64_t t = 0; t < nt; ++t) {
+                const int64_t cell_i64 = k_idxs_data[t];
+                if (cell_i64 < 0 || (uint64_t) cell_i64 >= (uint64_t) n_ctx) {
+                    continue;
+                }
+                const uint32_t c = (uint32_t) cell_i64;
+                const uint8_t * k_src_row = k_stage_tmp + (size_t) t * l.k_row_bytes;
+                const uint8_t * v_src_row = v_stage_tmp + (size_t) t * l.v_row_bytes;
+                std::memcpy(l.k_backing + (size_t) c * l.k_row_bytes, k_src_row, l.k_row_bytes);
+                std::memcpy(l.v_backing + (size_t) c * l.v_row_bytes, v_src_row, l.v_row_bytes);
+                if (mirror_mem) {
+                    std::memcpy(static_cast<uint8_t *>(l.k_mem->data) + (size_t) c * l.k_row_bytes, k_src_row, l.k_row_bytes);
+                    std::memcpy(static_cast<uint8_t *>(l.v_mem->data) + (size_t) c * l.v_row_bytes, v_src_row, l.v_row_bytes);
+                }
+                const uint32_t b = c / block_size;
+                if (b < n_blocks_max) {
+                    const int32_t old_slot = l.block_to_vram[b];
+                    if (old_slot >= 0) {
+                        l.vram_to_block[old_slot] = -1;
+                        l.ref_bit[old_slot]       = 0;
+                        l.step_pinned[old_slot]   = 0;
+                        l.block_to_vram[b]        = -1;
+                    }
+                }
+            }
+        } else if (mem_attn != nullptr) {
+            const uint32_t used_p1 = mem_attn->get_cells(0).used_max_p1();
+            if (used_p1 > 0) {
+                const uint32_t c_end  = std::min<uint32_t>(used_p1, n_ctx);
+                const uint32_t c_beg  = (uint32_t) nt < c_end ? c_end - (uint32_t) nt : 0u;
+                const uint32_t n_copy = c_end - c_beg;
+                std::memcpy(l.k_backing + (size_t) c_beg * l.k_row_bytes, k_stage_tmp, (size_t) n_copy * l.k_row_bytes);
+                std::memcpy(l.v_backing + (size_t) c_beg * l.v_row_bytes, v_stage_tmp, (size_t) n_copy * l.v_row_bytes);
+                if (mirror_mem) {
+                    std::memcpy(static_cast<uint8_t *>(l.k_mem->data) + (size_t) c_beg * l.k_row_bytes, k_stage_tmp, (size_t) n_copy * l.k_row_bytes);
+                    std::memcpy(static_cast<uint8_t *>(l.v_mem->data) + (size_t) c_beg * l.v_row_bytes, v_stage_tmp, (size_t) n_copy * l.v_row_bytes);
+                }
+                const uint32_t b0 = c_beg / block_size;
+                const uint32_t b1 = (c_end - 1u) / block_size;
+                for (uint32_t b = b0; b <= b1 && b < n_blocks_max; ++b) {
+                    const int32_t old_slot = l.block_to_vram[b];
+                    if (old_slot >= 0) {
+                        l.vram_to_block[old_slot] = -1;
+                        l.ref_bit[old_slot]       = 0;
+                        l.step_pinned[old_slot]   = 0;
+                        l.block_to_vram[b]        = -1;
+                    }
+                }
+            }
+        }
+    } else if (mem_attn != nullptr) {
+        // Legacy CPU cpy_k/cpy_v path (fallback when n_tokens > MAX_STAGE_TOKENS):
+        // Invalidate current write block(s) so newly written tokens from cpy_k/cpy_v are always re-staged to VRAM
         const uint32_t used_p1 = mem_attn->get_cells(0).used_max_p1();
         if (used_p1 > 0) {
             const uint32_t c_end = std::min<uint32_t>(used_p1, n_ctx);
@@ -946,6 +1052,12 @@ bool llama_kv_tiered::dispatch_copy(
     const int64_t n_tokens = top_k->ne[1];
     if (!stage_qsa_layer(backend, il, top_k, host_dst, n_tokens)) {
         return false;
+    }
+
+    // Skip dead-zero full rows_host upload for the 0-element trigger when kv_rows view uploads exact bytes
+    const int64_t row_width = std::min<int64_t>(host_dst->ne[0], top_k->ne[0] * (int64_t) block_size);
+    if (src == l.rows_host && ggml_nbytes(dst) > (size_t) (n_tokens * row_width * sizeof(int32_t))) {
+        return true;
     }
 
     // Upload populated physical VRAM cell indices to device destination tensor
