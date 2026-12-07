@@ -1443,6 +1443,18 @@ struct ggml_backend_cuda_context {
     int device;
     std::string name;
     cudaEvent_t copy_event = nullptr;
+    cudaStream_t moe_copy_stream = nullptr;
+    cudaEvent_t  moe_h2d_event   = nullptr;
+    bool         moe_h2d_wait_armed = false;
+
+    cudaStream_t copy_stream() {
+        if (moe_copy_stream == nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaStreamCreateWithFlags(&moe_copy_stream, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaEventCreateWithFlags(&moe_h2d_event, cudaEventDisableTiming));
+        }
+        return moe_copy_stream;
+    }
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};

@@ -667,7 +667,18 @@ struct llama_moe_cache::impl {
 
         std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
 
-        ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
+        ggml_backend_buffer_type_t buft_host = nullptr;
+        for (const device & d : devices) {
+            if (d.host_bytes > 0) {
+                buft_host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(d.backend));
+                if (buft_host != nullptr) {
+                    break;
+                }
+            }
+        }
+        if (buft_host == nullptr) {
+            buft_host = ggml_backend_cpu_buffer_type();
+        }
         const size_t alignment_host = ggml_backend_buft_get_alignment(buft_host);
 
         for (size_t ig = 0; ig < groups.size(); ++ig) {
@@ -1042,6 +1053,19 @@ struct llama_moe_cache::impl {
             }
         }
 
+        using set_copy_stream_fn = void (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t);
+        using moe_h2d_mark_fn    = void (*)(ggml_backend_t, bool);
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        auto set_copy_stream = reg ? (set_copy_stream_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_tensor_async_copy_stream") : nullptr;
+        auto moe_h2d_mark    = reg ? (moe_h2d_mark_fn)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_h2d_mark") : nullptr;
+        auto upload_async = [&](ggml_tensor * t, const void * src_data, size_t off, size_t sz) {
+            if (set_copy_stream != nullptr && moe_h2d_mark != nullptr) {
+                set_copy_stream(backend, t, src_data, off, sz);
+            } else {
+                ggml_backend_tensor_set_async(backend, t, src_data, off, sz);
+            }
+        };
+
         const int64_t t_u0 = centurion_prof ? ggml_time_us() : 0;
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
@@ -1054,18 +1078,21 @@ struct llama_moe_cache::impl {
                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
                     n++;
                 }
-                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
+                upload_async(bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
                 bytes += n*expert_size;
                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                     if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
                         const int64_t rows = g.scale_rows[ip][k];
                         const size_t scale_size = rows*sizeof(float);
-                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
+                        upload_async(scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
                         bytes += n*scale_size;
                     }
                 }
                 i += n;
             }
+        }
+        if (set_copy_stream != nullptr && moe_h2d_mark != nullptr) {
+            moe_h2d_mark(backend, !fills.empty());
         }
 
         const int64_t t_u1 = centurion_prof ? ggml_time_us() : 0;

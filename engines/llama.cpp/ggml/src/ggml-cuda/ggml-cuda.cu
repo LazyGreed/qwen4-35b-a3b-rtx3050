@@ -999,6 +999,12 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    if (moe_h2d_event != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(moe_h2d_event));
+    }
+    if (moe_copy_stream != nullptr) {
+        CUDA_CHECK(cudaStreamDestroy(moe_copy_stream));
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -2984,6 +2990,30 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 
+static void ggml_backend_cuda_set_tensor_async_copy_stream(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+
+    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+
+    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->copy_stream()));
+}
+
+static void ggml_backend_cuda_moe_h2d_mark(ggml_backend_t backend, bool has_copies) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cudaStream_t cs = cuda_ctx->copy_stream();
+    if (has_copies) {
+        CUDA_CHECK(cudaEventRecord(cuda_ctx->moe_h2d_event, cs));
+    }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11010
+    cuda_ctx->moe_h2d_wait_armed = true;
+#else
+    if (has_copies) {
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->moe_h2d_event, 0));
+    }
+#endif
+}
+
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
@@ -3086,6 +3116,9 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    if (cuda_ctx->moe_copy_stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->moe_copy_stream));
+    }
 
     GGML_UNUSED(backend);
 }
@@ -3448,6 +3481,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11010
+                if (cuda_ctx->moe_h2d_wait_armed && node->op == GGML_OP_MUL_MAT_ID) {
+                    CUDA_CHECK(cudaStreamWaitEvent(
+                        cuda_ctx->stream(), cuda_ctx->moe_h2d_event,
+                        use_cuda_graph ? cudaEventWaitExternal : 0));
+                    cuda_ctx->moe_h2d_wait_armed = false;
+                }
+#endif
+
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
@@ -3652,6 +3694,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11010
+    if (cuda_ctx->moe_h2d_wait_armed) {
+        if (!use_cuda_graph || cuda_graph_update_required) {
+            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->moe_h2d_event, 0));
+        }
+        cuda_ctx->moe_h2d_wait_armed = false;
+    }
+#endif
 
     return GGML_STATUS_SUCCESS;
 }
@@ -4943,6 +4994,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_cuda_set_tensor_async_copy_stream") == 0) {
+        return (void *)ggml_backend_cuda_set_tensor_async_copy_stream;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_h2d_mark") == 0) {
+        return (void *)ggml_backend_cuda_moe_h2d_mark;
     }
     return nullptr;
 }
