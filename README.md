@@ -2,12 +2,12 @@
 
 # Qwen4-35B-A3B on a 6 GB Laptop GPU
 
-**Run a 57-billion-parameter frontier AI model at up to `47.98 tok/s` decode and `422.2 tok/s` prefill at `128K` context — or `29.18 tok/s` at full `256K` context — on a single 6 GB RTX 3050 laptop.**
+**Run a 57-billion-parameter frontier AI model at up to `50.85 tok/s` decode and `422.2 tok/s` prefill at `128K` context — or `30.85 tok/s` at full `256K` context — on a single 6 GB RTX 3050 laptop.**
 
 [![GPU](https://img.shields.io/badge/GPU-RTX_3050_Laptop_6GB-76B900?style=flat-square&logo=nvidia&logoColor=white)](#hardware)
-[![128K Decode](https://img.shields.io/badge/128K_Decode-47.98_tok%2Fs-16A34A?style=flat-square)](#speed-leaderboard-128k--256k)
+[![128K Decode](https://img.shields.io/badge/128K_Decode-50.85_tok%2Fs-16A34A?style=flat-square)](#speed-leaderboard-128k--256k)
 [![128K Prefill](https://img.shields.io/badge/128K_Prefill-422.2_tok%2Fs-0891B2?style=flat-square)](#speed-leaderboard-128k--256k)
-[![256K Decode](https://img.shields.io/badge/256K_Decode-29.18_tok%2Fs-2563EB?style=flat-square)](#speed-leaderboard-128k--256k)
+[![256K Decode](https://img.shields.io/badge/256K_Decode-30.85_tok%2Fs-2563EB?style=flat-square)](#speed-leaderboard-128k--256k)
 [![BF16 Recovery](https://img.shields.io/badge/BF16_Recovery-96.8%25–99.6%25-7C3AED?style=flat-square)](#verified-benchmarks)
 [![License](https://img.shields.io/badge/Model_License-Apache_2.0-F59E0B?style=flat-square)](https://huggingface.co/Qwen/Qwen4-35B-A3B)
 
@@ -59,11 +59,14 @@ hf download foobarbif/Qwen4-35B-A3B-DFlash2-GGUF   dflash2-Qwen4-35B-A3B-Q8_0.gg
 
 ### 3. Launch the OpenAI-compatible API server
 ```bash
-# Fastest daily driver (128K ctx, 45.9 tok/s decode, 422 tok/s prefill, 407 MiB VRAM free):
+# Rust-dev / multitasking mode (128K ctx, 1.26 GiB locked RAM, ~13.4 GiB avail for cargo, 48.3 tok/s):
+DEV_MODE=1 ./scripts/launch.sh 128k-iq2s-dflash2
+
+# Default 128K mmap (50.09 tok/s warm, 379 MiB VRAM free, ~13.6 GiB avail RAM):
 ./scripts/launch.sh 128k-iq2s-dflash2
 
-# Peak 48.0 tok/s decode override (128K ctx, 319 MiB VRAM free):
-./scripts/launch.sh 128k-iq2s-dflash2 --moe-cache-mib 1664 -ub 256
+# Peak benchmark / chat-only mode (50.85 tok/s warm, 319 tok/s pp — pins 12 GiB RAM):
+./scripts/launch.sh 128k-iq2s-dflash2 --load-mode dio
 
 # Near-lossless coding (128K ctx, IQ3_XXS 99.6% BF16 recovery, 37.3 tok/s decode, 337 tok/s prefill):
 QUANT=GSQ-RCO-IQ3_XXS ./scripts/launch.sh 128k-dflash2
@@ -80,10 +83,12 @@ All measurements below are taken directly on the exact same **RTX 3050 Laptop 6 
 
 | Stack & Context | BF16 Recovery | VRAM Used (Free) | Cold → Warm `tg` | Long-Code `pp` | Accept Rate | Speedup |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`GSQ-RCO-IQ2_S` + `DFlash2` (`128K`, `mc1664`, `ub256`)** | `96.8%` | `5,507 MiB` (`319`) | `45.5 →` **`47.98 tok/s`** | `291.0 tok/s` | `88–91%` | **7.47×** |
+| **`GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`128K`, `mc1792`, `dio`)** | `96.8%` | `5,447 MiB` (`379`) | `48.8 →` **`50.85 tok/s`** | `318.9 tok/s` | `87.0%` | **7.92×** |
+| **`GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`128K`, `mc1792`, `mmap`)** | `96.8%` | `5,447 MiB` (`379`) | `45.6 →` **`50.09 tok/s`** | `250.5 tok/s` | `85–87%` | **7.80×** |
+| **`GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`128K`, `DEV_MODE=1`)** | `96.8%` | `5,447 MiB` (`379`) | `45.9 →` **`48.34 tok/s`** | `285.5 tok/s` | `87.0%` | **7.53×** |
 | **`GSQ-RCO-IQ2_S` + `DFlash2` (`128K`, `mc1408`, `ub512`)** | `96.8%` | `5,419 MiB` (`407`) | `43.8 →` **`45.91 tok/s`** | **`422.2 tok/s`** | `84–88%` | **7.15×** |
 | **`GSQ-RCO-IQ3_XXS` + `DFlash2` (`128K`, `mc1280`, `ub512`)** | **`99.6%`** | `5,419 MiB` (`407`) | `33.9 →` **`37.26 tok/s`** | `336.7 tok/s` | **`85–90%`** | **5.80×** |
-| **`GSQ-RCO-IQ2_S` + `DFlash2` (`256K`, `ncmoe 39`, `mc256`)** | `96.8%` | `5,567 MiB` (`259`) | `26.3 →` **`29.18 tok/s`** | `145.3 tok/s` | `83–88%` | **4.55×** |
+| **`GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`256K`, `mc512`, `ub128`)** | `96.8%` | `5,349 MiB` (`477`) | `30.2 →` **`30.85 tok/s`** | `162.5 tok/s` | **`84–94%`** | **4.81×** |
 | `Strata Compact` (`256K`, `int4` KV, no drafter) | `89.3%*` | `5,201 MiB` (`625`) | `27.9 → 28.00 tok/s` | `352–425 tok/s` | — | `4.36×` |
 | `GSQ-RCO-IQ3_XXS` + `DFlash2` (`256K`, `mc512`) | **`99.6%`** | `5,631 MiB` (`195`) | `18.6 → 25.07 tok/s` | `192.0 tok/s` | `69.1%` | `3.90×` |
 | `GSQ-RCO-IQ3_XXS` + `MTP` (`256K`, `mc320`) | **`99.6%`** | `5,581 MiB` (`245`) | `12.0 → 21.64 tok/s` | `151.7 tok/s` | `87.4%` | `3.37×` |
@@ -134,6 +139,9 @@ Real lessons learned so you don't waste hours hitting the same walls:
 - **Why `IQ2_S` (`13.39 GB`) stops intermittent `NV_ERR_NO_MEMORY` hangs on 20 GB RAM:** `IQ3_XXS` (`15.54 GB`) exceeds the ~13–14 GiB available system RAM once all 40 layers fault in, pushing `buff/cache` to `13.8 GiB` and starving NVIDIA's `NV01_MEMORY_SYSTEM` DMA allocator (`system_mem.c:555`). `IQ2_S` fits cleanly in RAM (~11.4 GB CPU side) with zero ZRAM thrash.
 - **Fixed: 256K + MTP OOM on 6 GB VRAM (`engines/llama.cpp/common/speculative.cpp`):** Capping MTP `n_ubatch <= 8` + `-ncmoe 41` (Qwen4 has 41 MoE layers including `blk.40`) + `-ctkd q4_0 -ctvd q4_0` unlocked 256K + MTP in `5.31 GiB` VRAM.
 - **Fixed: T=3 Looped Qwen4 5.3 GiB CUDA OOM (`engines/llama.cpp/ggml/src/ggml-backend.cpp`):** Scoped large (`>= 16 MiB`) host-weight scratch copies per graph split (`7/7` exact token match on RTX 3050).
+- **Quantize `DFlash2` `Q8_0 → Q4_0` (`-188 MiB` VRAM, +2.1 tok/s):** `llama-quantize --allow-requantize` shrinks DFlash2 from `412 → 223 MiB` with `87–94%` acceptance, freeing 188 MiB straight into `--moe-cache-mib` (`50.09 tok/s` @ 128K, `30.85 tok/s` @ 256K).
+- **Use `DEV_MODE=1` when compiling Rust (`cargo build`):** Under `mmap`, `128k-iq2s-dflash2` locks only **`1.26 GiB` private RAM (`RssAnon`)** and leaves **`13.4 GiB` available** for `rustc` (`48.34 tok/s`). Avoid `--load-mode dio` during builds (pins `12.1 GiB`, leaving only `2.7 GiB`), and never cap cgroups below `11.5 GiB` (`MemoryMax=8G` thrashes NVMe to `5.76 tok/s`).
+- **Avoid `-ctk iq4_nl -ctv iq4_nl`:** Saves 110 MiB VRAM but drops decode `50.09 → 27.58 tok/s` (slow CUDA FA path). Stick to `q4_0`.
 - **Avoid `-ub 512` at 256K (works great at 128K!):** At 256K, `-ub 512` adds `+402 MiB` VRAM and OOMs (`77 MiB` free). At 128K, `-ub 512` leaves `407 MiB` free and pushes prefill to **`422.2 tok/s`**.
 - **Avoid Strata Compact + MTP on 6 GB VRAM:** Adding `Qwen4-35B-A3B-MTP.strata` (`358 MiB`) *slowed* Strata from `28.0 → 25.4 tok/s` by stealing `282 MiB` from Strata's GPU expert cache.
 - **Avoid `--moe-prefetch-depth 2`, `--moe-cache-cpu-share > 0`, `ngram-map-k4v` stacking, and `n_max >= 5` on 6 GB:** Either hung or slowed decode on this laptop.

@@ -21,7 +21,7 @@
   <rect width="920" height="395" rx="14" fill="url(#bg2)" stroke="#30363D" stroke-width="1.5"/>
 
   <text x="28" y="34" fill="#F0F6FC" font-size="18" font-weight="700">Warm Decode Speed Progression — RTX 3050 Laptop 6 GB (tok/s)</text>
-  <text x="28" y="54" fill="#8B949E" font-size="12.5">Measured directly on one 6 GB laptop (i5-12450HX, 20 GB DDR5) • 7.47× speedup from baseline to 128K DFlash2</text>
+  <text x="28" y="54" fill="#8B949E" font-size="12.5">Measured directly on one 6 GB laptop (i5-12450HX, 20 GB DDR5) • 7.92× speedup from baseline to 128K DFlash2 Q4_0</text>
 
   <!-- Gridlines: x=330 (0) to x=830 (50 tok/s) => 10 px per tok/s -->
   <g stroke="#21262D" stroke-width="1">
@@ -42,9 +42,9 @@
   </g>
 
   <!-- Row 1: IQ2_S 128K mc1664 = 47.98 -->
-  <text x="318" y="100" fill="#F0F6FC" font-size="12.5" font-weight="700" text-anchor="end">GSQ-RCO IQ2_S + DFlash2 (128K, mc1664)</text>
-  <rect x="330" y="82" width="479.8" height="26" rx="6" fill="url(#barTop)"/>
-  <text x="818" y="100" fill="#7EE787" font-size="13" font-weight="700">47.98 (7.47×)</text>
+  <text x="318" y="100" fill="#F0F6FC" font-size="12.5" font-weight="700" text-anchor="end">GSQ-RCO IQ2_S + DF2 Q4_0 (128K, mc1792)</text>
+  <rect x="330" y="82" width="500.0" height="26" rx="6" fill="url(#barTop)"/>
+  <text x="818" y="100" fill="#7EE787" font-size="13" font-weight="700">50.85 (7.92×)</text>
 
   <!-- Row 2: IQ2_S 128K mc1408 ub512 = 45.91 -->
   <text x="318" y="140" fill="#E6EDF3" font-size="12.5" font-weight="600" text-anchor="end">GSQ-RCO IQ2_S + DFlash2 (128K, ub512)</text>
@@ -57,9 +57,9 @@
   <text x="711" y="180" fill="#79C0FF" font-size="12.5" font-weight="700">37.26 (337 pp)</text>
 
   <!-- Row 4: IQ2_S 256K ncmoe39 = 29.18 -->
-  <text x="318" y="220" fill="#E6EDF3" font-size="12.5" font-weight="600" text-anchor="end">GSQ-RCO IQ2_S + DFlash2 (256K, ncmoe39)</text>
-  <rect x="330" y="202" width="291.8" height="26" rx="6" fill="url(#barBlue)" fill-opacity="0.78"/>
-  <text x="630" y="220" fill="#79C0FF" font-size="12.5" font-weight="700">29.18 (4.55×)</text>
+  <text x="318" y="220" fill="#E6EDF3" font-size="12.5" font-weight="600" text-anchor="end">GSQ-RCO IQ2_S + DF2 Q4_0 (256K, mc512)</text>
+  <rect x="330" y="202" width="308.5" height="26" rx="6" fill="url(#barBlue)" fill-opacity="0.78"/>
+  <text x="630" y="220" fill="#79C0FF" font-size="12.5" font-weight="700">30.85 (4.81×)</text>
 
   <!-- Row 5: Strata Compact 256K = 28.00 -->
   <text x="318" y="260" fill="#C9D1D9" font-size="12" text-anchor="end">Strata Compact (256K, int4 KV, 89.3%)</text>

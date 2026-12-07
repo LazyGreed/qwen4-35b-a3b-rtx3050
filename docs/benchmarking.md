@@ -180,7 +180,10 @@ python3 -u scripts/eval_lcb_v6.py --effort high \
 
 | Run File | Model, Engine & Config | Context | Warm `tg` | Long-Code `pp` | VRAM (Free) | Quality / Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| `tps_128k_max_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DFlash2` (`mc1664`, `ub256`, `p_min 0.80`) | **128K** | **`47.98 tok/s`** | `291.0 tok/s` | `5,507 MiB` (`319`) | `96.8%` BF16 recovery · `88–91%` acc |
+| `ram_cap_128k_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`mc1792`, `dio`, `p_min 0.80`) | **128K** | **`50.85 tok/s`** | `318.9 tok/s` | `5,447 MiB` (`379`) | Peak TPS (`2.7 GiB` sys avail) |
+| `vram_tps_push_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`mc1792`, `mmap`, `p_min 0.80`) | **128K** | **`50.09 tok/s`** | `250.5 tok/s` | `5,447 MiB` (`379`) | Default `128k-iq2s-dflash2` (`13.6 GiB` avail) |
+| `ram_cap_128k_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`DEV_MODE=1`, `cgroup 11G/12G`) | **128K** | **`48.34 tok/s`** | `285.5 tok/s` | `5,447 MiB` (`379`) | **`1.26 GiB` locked RAM**, `13.4 GiB` avail for `cargo` |
+| `vram_tps_push_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`mc512`, `ub128`, `p_min 0.80`) | **256K** | **`30.85 tok/s`** | `162.5 tok/s` | `5,349 MiB` (`477`) | Default `256k-iq2s-dflash2` (`84–94%` acc) |
 | `tps_128k_max_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DFlash2` (`mc1408`, `ub512`, `p_min 0.80`) | **128K** | **`45.91 tok/s`** | **`422.2 tok/s`** | `5,419 MiB` (`407`) | Default `128k-iq2s-dflash2` profile |
 | `tps_128k_max_rtx3050.json` | `GSQ-RCO-IQ3_XXS` + `DFlash2` (`mc1280`, `ub512`, `p_min 0.80`) | **128K** | **`37.26 tok/s`** | `336.7 tok/s` | `5,419 MiB` (`407`) | **`99.6%` BF16 recovery** · `128k-dflash2` |
 | `iq2s_combo_256k_rtx3050.json` | `GSQ-RCO-IQ2_S` + `DFlash2` (`-ncmoe 39`, `mc256`, `p_min 0.80`) | **256K** | **`29.18 tok/s`** | `145.3 tok/s` | `5,567 MiB` (`259`) | Default `256k-iq2s-dflash2` · beats Strata |
