@@ -1,0 +1,157 @@
+{
+  "iq2s_128k_mc1408_ub512": {
+    "boot_s": 9.5,
+    "vram": "5419 MiB, 407 MiB",
+    "edit1": {
+      "pp_n": 211,
+      "pp_tps": 122.83,
+      "tg_tps": 43.81,
+      "tg_n": 220,
+      "acc_pct": 88.0,
+      "draft": "132/150",
+      "wall_s": 6.72
+    },
+    "edit2": {
+      "pp_n": 4,
+      "pp_tps": 36.28,
+      "tg_tps": 45.91,
+      "tg_n": 220,
+      "acc_pct": 88.0,
+      "draft": "132/150",
+      "wall_s": 4.9
+    },
+    "long_code": {
+      "pp_n": 1834,
+      "pp_tps": 422.2,
+      "tg_tps": 33.44,
+      "tg_n": 180,
+      "acc_pct": 83.8,
+      "draft": "83/99",
+      "wall_s": 9.7
+    }
+  },
+  "iq2s_128k_mc1536_ub256": {
+    "boot_s": 2.5,
+    "vram": "5375 MiB, 451 MiB",
+    "edit1": {
+      "pp_n": 211,
+      "pp_tps": 123.05,
+      "tg_tps": 43.53,
+      "tg_n": 220,
+      "acc_pct": 88.0,
+      "draft": "132/150",
+      "wall_s": 6.75
+    },
+    "edit2": {
+      "pp_n": 4,
+      "pp_tps": 34.58,
+      "tg_tps": 46.43,
+      "tg_n": 220,
+      "acc_pct": 88.0,
+      "draft": "132/150",
+      "wall_s": 4.86
+    },
+    "long_code": {
+      "pp_n": 1834,
+      "pp_tps": 272.01,
+      "tg_tps": 34.01,
+      "tg_n": 180,
+      "acc_pct": 91.0,
+      "draft": "81/89",
+      "wall_s": 12.01
+    }
+  },
+  "iq2s_128k_mc1664_ub256": {
+    "boot_s": 2.5,
+    "vram": "5507 MiB, 319 MiB",
+    "edit1": {
+      "pp_n": 211,
+      "pp_tps": 128.95,
+      "tg_tps": 45.53,
+      "tg_n": 220,
+      "acc_pct": 88.0,
+      "draft": "132/150",
+      "wall_s": 6.45
+    },
+    "edit2": {
+      "pp_n": 4,
+      "pp_tps": 37.12,
+      "tg_tps": 47.98,
+      "tg_n": 220,
+      "acc_pct": 88.0,
+      "draft": "132/150",
+      "wall_s": 4.7
+    },
+    "long_code": {
+      "pp_n": 1834,
+      "pp_tps": 290.98,
+      "tg_tps": 35.86,
+      "tg_n": 180,
+      "acc_pct": 91.0,
+      "draft": "81/89",
+      "wall_s": 11.3
+    }
+  },
+  "iq3xxs_128k_mc1408_ub256": {
+    "boot_s": 13.0,
+    "vram": "5379 MiB, 447 MiB",
+    "edit1": {
+      "pp_n": 211,
+      "pp_tps": 36.81,
+      "tg_tps": 35.15,
+      "tg_n": 220,
+      "acc_pct": 90.1,
+      "draft": "127/141",
+      "wall_s": 11.98
+    },
+    "edit2": {
+      "pp_n": 4,
+      "pp_tps": 21.39,
+      "tg_tps": 36.61,
+      "tg_n": 220,
+      "acc_pct": 90.1,
+      "draft": "127/141",
+      "wall_s": 6.26
+    },
+    "long_code": {
+      "pp_n": 1834,
+      "pp_tps": 227.78,
+      "tg_tps": 31.38,
+      "tg_n": 180,
+      "acc_pct": 85.3,
+      "draft": "87/102",
+      "wall_s": 13.77
+    }
+  },
+  "iq3xxs_128k_mc1280_ub512": {
+    "boot_s": 4.0,
+    "vram": "5419 MiB, 407 MiB",
+    "edit1": {
+      "pp_n": 211,
+      "pp_tps": 88.51,
+      "tg_tps": 33.85,
+      "tg_n": 220,
+      "acc_pct": 90.1,
+      "draft": "127/141",
+      "wall_s": 8.86
+    },
+    "edit2": {
+      "pp_n": 4,
+      "pp_tps": 30.18,
+      "tg_tps": 37.26,
+      "tg_n": 220,
+      "acc_pct": 90.1,
+      "draft": "127/141",
+      "wall_s": 6.03
+    },
+    "long_code": {
+      "pp_n": 1834,
+      "pp_tps": 336.7,
+      "tg_tps": 33.11,
+      "tg_n": 180,
+      "acc_pct": 85.4,
+      "draft": "105/123",
+      "wall_s": 10.86
+    }
+  }
+}

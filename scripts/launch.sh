@@ -2,7 +2,7 @@
 # Launch Qwen4-35B-A3B as an OpenAI-compatible API server on this laptop
 # (RTX 3050 Laptop 6 GB SM 8.6, i5-12450HX, 20 GB RAM).
 #
-# Usage: launch.sh [fast|balanced|quality|256k|256k-mtp|256k-dflash2|256k-iq2s-dflash2] [extra llama-server args...]
+# Usage: launch.sh [fast|balanced|quality|128k-dflash2|128k-iq2s-dflash2|256k|256k-mtp|256k-dflash2|256k-iq2s-dflash2] [extra args...]
 #
 # fast     : 6 expert layers in VRAM, 16K context, q8_0 KV, MTP speculative decoding
 # balanced : 4 expert layers in VRAM, 32K context, q8_0 KV, MTP speculative decoding
@@ -39,6 +39,14 @@ case "$PROFILE" in
     common+=( -ngl 99 -ncmoe 36 -c 32768 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2 ) ;;
   quality)
     common+=( -ngl 99 -ncmoe 38 -c 65536 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2 ) ;;
+  128k-dflash2)
+    DFLASH2_MODEL=${DFLASH2_MODEL:-$MODELS/DFlash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf}
+    common+=( -ngl 99 -ncmoe 40 -c 131072 -b 2048 -ub 512 -ctk q4_0 -ctv q4_0 --spec-type draft-dflash2 -md "$DFLASH2_MODEL" -ngld 99 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 128 --spec-draft-p-min 0.80 --moe-cache-mib 1280 --no-warmup ) ;;
+  128k-iq2s-dflash2)
+    M=${IQ2S_MODEL:-$MODELS/GSQ-RCO-IQ2_S/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf}
+    common[1]="$M"
+    DFLASH2_MODEL=${DFLASH2_MODEL:-$MODELS/DFlash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf}
+    common+=( -ngl 99 -ncmoe 40 -c 131072 -b 2048 -ub 512 -ctk q4_0 -ctv q4_0 --spec-type draft-dflash2 -md "$DFLASH2_MODEL" -ngld 99 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 128 --spec-draft-p-min 0.80 --moe-cache-mib 1408 --no-warmup ) ;;
   256k)
     common+=( -ngl 99 -ncmoe 38 -c 262144 -ctk q4_0 -ctv q4_0 --no-warmup ) ;;
   256k-mtp)
