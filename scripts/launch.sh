@@ -45,8 +45,9 @@ case "$PROFILE" in
   128k-iq2s-dflash2)
     M=${IQ2S_MODEL:-$MODELS/GSQ-RCO-IQ2_S/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf}
     common[1]="$M"
-    DFLASH2_MODEL=${DFLASH2_MODEL:-$MODELS/DFlash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf}
-    common+=( -ngl 99 -ncmoe 40 -c 131072 -b 2048 -ub 512 -ctk q4_0 -ctv q4_0 --spec-type draft-dflash2 -md "$DFLASH2_MODEL" -ngld 99 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 128 --spec-draft-p-min 0.80 --moe-cache-mib 1408 --no-warmup ) ;;
+    [ -f "$MODELS/DFlash2/dflash2-Qwen4-35B-A3B-Q4_0.gguf" ] && DF2_DEF="$MODELS/DFlash2/dflash2-Qwen4-35B-A3B-Q4_0.gguf" || DF2_DEF="$MODELS/DFlash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf"
+    DFLASH2_MODEL=${DFLASH2_MODEL:-$DF2_DEF}
+    common+=( -ngl 99 -ncmoe 40 -c 131072 -b 2048 -ub 256 -ctk q4_0 -ctv q4_0 --spec-type draft-dflash2 -md "$DFLASH2_MODEL" -ngld 99 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 128 --spec-draft-p-min 0.80 --moe-cache-mib 1792 --no-warmup ) ;;
   256k)
     common+=( -ngl 99 -ncmoe 38 -c 262144 -ctk q4_0 -ctv q4_0 --no-warmup ) ;;
   256k-mtp)
@@ -57,8 +58,9 @@ case "$PROFILE" in
   256k-iq2s-dflash2)
     M=${IQ2S_MODEL:-$MODELS/GSQ-RCO-IQ2_S/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf}
     common[1]="$M"
-    DFLASH2_MODEL=${DFLASH2_MODEL:-$MODELS/DFlash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf}
-    common+=( -ngl 99 -ncmoe 39 -c 262144 -ctk q4_0 -ctv q4_0 --spec-type draft-dflash2 -md "$DFLASH2_MODEL" -ngld 99 -ctkd q4_0 -ctvd q4_0 --spec-draft-p-min 0.80 --moe-cache-mib 256 --no-warmup ) ;;
+    [ -f "$MODELS/DFlash2/dflash2-Qwen4-35B-A3B-Q4_0.gguf" ] && DF2_DEF="$MODELS/DFlash2/dflash2-Qwen4-35B-A3B-Q4_0.gguf" || DF2_DEF="$MODELS/DFlash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf"
+    DFLASH2_MODEL=${DFLASH2_MODEL:-$DF2_DEF}
+    common+=( -ngl 99 -ncmoe 40 -c 262144 -ctk q4_0 -ctv q4_0 --spec-type draft-dflash2 -md "$DFLASH2_MODEL" -ngld 99 -ctkd q4_0 -ctvd q4_0 --spec-draft-p-min 0.80 --moe-cache-mib 512 --no-warmup ) ;;
   *)
     echo "unknown profile: $PROFILE" >&2
     exit 1 ;;
