@@ -93,11 +93,28 @@ def completion_with_logprobs(base, prompt, n_predict, timeout):
     payload = {"prompt": prompt, "n_predict": n_predict, "temperature": 0,
                "logprobs": True, "top_logprobs": 1}
     t0 = time.monotonic()
-    j = http_json(base + "/v1/completions", payload, timeout=timeout)
-    seconds = time.monotonic() - t0
-    choice = (j.get("choices") or [{}])[0]
-    logprobs = ((choice.get("logprobs") or {}).get("content") or [])
-    return {"seconds": seconds, "logprobs": logprobs, "text": choice.get("text") or "",
+    try:
+        j = http_json(base + "/v1/completions", payload, timeout=timeout)
+        seconds = time.monotonic() - t0
+        choice = (j.get("choices") or [{}])[0]
+        logprobs = ((choice.get("logprobs") or {}).get("content") or [])
+        text = choice.get("text") or ""
+    except RuntimeError:
+        chat_payload = {
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": f"Continue the following text verbatim without commentary:\n\n{prompt}"}],
+            "max_tokens": n_predict,
+            "temperature": 0,
+            "logprobs": True,
+            "top_logprobs": 1,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        j = http_json(base + "/v1/chat/completions", chat_payload, timeout=timeout)
+        seconds = time.monotonic() - t0
+        choice = (j.get("choices") or [{}])[0]
+        logprobs = ((choice.get("logprobs") or {}).get("content") or [])
+        text = ((choice.get("message") or {}).get("content")) or ""
+    return {"seconds": seconds, "logprobs": logprobs, "text": text,
             "usage": j.get("usage") or {}, "timings": j.get("timings") or {}}
 
 
