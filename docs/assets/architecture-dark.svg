@@ -33,7 +33,7 @@
   <text x="258" y="226" text-anchor="end" fill="#8B949E" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-variant-numeric="tabular-nums">~1,262 MiB</text>
   <line x1="38" y1="240" x2="258" y2="240" stroke="#30363D" stroke-width="1"/>
   <text x="38" y="256" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-size="11">• 41L Weighted ClassLRU + S3-FIFO</text>
-  <text x="38" y="271" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-size="11">• 90.93% MoE hit · 270.63 GB/s BW</text>
+  <text x="38" y="271" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-size="11">• 90.93% MoE hit · up to 284.6 GB/s BW</text>
   <text x="38" y="286" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-size="11">• Native MTP Q4_0 (62.65) / DF2 (71.69)</text>
   <text x="38" y="301" fill="#8B949E" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-size="11">• GPU k_stage/v_stage (36.4–39.5 t/s)</text>
   <rect x="356" y="74" width="248" height="242" rx="6" fill="#161B22" stroke="#30363D" stroke-width="1"/>

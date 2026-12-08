@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 478" width="920" height="478" role="img" aria-label="128K and 256K Decode Throughput on RTX 3050 Laptop 6 GB">
-  <rect x="0.5" y="0.5" width="919" height="477" rx="8" fill="#FFFFFF" stroke="#D0D7DE" stroke-width="1"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 514" width="920" height="514" role="img" aria-label="128K and 256K Decode Throughput on RTX 3050 Laptop 6 GB">
+  <rect x="0.5" y="0.5" width="919" height="513" rx="8" fill="#FFFFFF" stroke="#D0D7DE" stroke-width="1"/>
   <text x="28" y="38" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-size="16" font-weight="600">128K &amp; 256K Decode Throughput (tok/s)</text>
-  <text x="28" y="58" fill="#656D76" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-size="12">RTX 3050 Laptop 6 GB · Qwen4-35B-A3B (Phase 3A/3B) · 62.65 rust_2k · 71.69 256K · 85.18 peak</text>
+  <text x="28" y="58" fill="#656D76" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-size="12">RTX 3050 Laptop 6 GB · Qwen4-35B-A3B (Phase 3A/3B) · 62.65 rust_2k · 70.54 Heretic-v2 · 71.69 256K · 85.18 peak</text>
   <rect x="616" y="28" width="10" height="10" rx="2" fill="#8C959F"/>
   <text x="631" y="37" fill="#656D76" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-size="11">Control / Base</text>
   <rect x="720" y="28" width="10" height="10" rx="2" fill="#0969DA"/>
@@ -13,17 +13,17 @@
   <text x="846" y="90" text-anchor="end" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" letter-spacing="0.06em">SPEEDUP</text>
   <text x="894" y="90" text-anchor="end" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" letter-spacing="0.06em">CTX</text>
   <line x1="28" y1="100" x2="894" y2="100" stroke="#D0D7DE" stroke-width="1"/>
-  <line x1="356.0" y1="100" x2="356.0" y2="436" stroke="#D0D7DE" stroke-width="1" stroke-opacity="0.55"/>
+  <line x1="356.0" y1="100" x2="356.0" y2="472" stroke="#D0D7DE" stroke-width="1" stroke-opacity="0.55"/>
   <text x="356.0" y="90" text-anchor="middle" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">0</text>
-  <line x1="424.0" y1="100" x2="424.0" y2="436" stroke="#D0D7DE" stroke-width="1" stroke-opacity="0.55"/>
+  <line x1="424.0" y1="100" x2="424.0" y2="472" stroke="#D0D7DE" stroke-width="1" stroke-opacity="0.55"/>
   <text x="424.0" y="90" text-anchor="middle" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">20</text>
-  <line x1="492.0" y1="100" x2="492.0" y2="436" stroke="#D0D7DE" stroke-width="1" stroke-opacity="0.55"/>
+  <line x1="492.0" y1="100" x2="492.0" y2="472" stroke="#D0D7DE" stroke-width="1" stroke-opacity="0.55"/>
   <text x="492.0" y="90" text-anchor="middle" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">40</text>
-  <line x1="560.0" y1="100" x2="560.0" y2="436" stroke="#D0D7DE" stroke-width="1" stroke-opacity="0.55"/>
+  <line x1="560.0" y1="100" x2="560.0" y2="472" stroke="#D0D7DE" stroke-width="1" stroke-opacity="0.55"/>
   <text x="560.0" y="90" text-anchor="middle" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">60</text>
-  <line x1="628.0" y1="100" x2="628.0" y2="436" stroke="#D0D7DE" stroke-width="1" stroke-opacity="0.55"/>
+  <line x1="628.0" y1="100" x2="628.0" y2="472" stroke="#D0D7DE" stroke-width="1" stroke-opacity="0.55"/>
   <text x="628.0" y="90" text-anchor="middle" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">80</text>
-  <line x1="696.0" y1="100" x2="696.0" y2="436" stroke="#D0D7DE" stroke-width="1" stroke-opacity="0.55"/>
+  <line x1="696.0" y1="100" x2="696.0" y2="472" stroke="#D0D7DE" stroke-width="1" stroke-opacity="0.55"/>
   <text x="696.0" y="90" text-anchor="middle" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">100</text>
   <rect x="356" y="120" width="340" height="20" rx="4" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1"/>
   <rect x="356" y="120" width="21.8" height="20" rx="4" fill="#8C959F"/>
@@ -59,10 +59,10 @@
   <text x="894" y="278" text-anchor="end" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">128K</text>
   <rect x="24" y="292" width="874" height="36" rx="4" fill="#F6F8FA" fill-opacity="0.7"/>
   <rect x="356" y="300" width="340" height="20" rx="4" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1"/>
-  <rect x="356" y="300" width="194.1" height="20" rx="4" fill="#1A7F37"/>
-  <text x="28" y="314" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-size="12" font-weight="400">128K Heretic-v2 + DF2 (PPL 1.843, 0/5 ref)</text>
-  <text x="782" y="314" text-anchor="end" fill="#1F2328" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600" font-variant-numeric="tabular-nums">57.08</text>
-  <text x="846" y="314" text-anchor="end" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600" font-variant-numeric="tabular-nums">8.9×</text>
+  <rect x="356" y="300" width="191.7" height="20" rx="4" fill="#1A7F37"/>
+  <text x="28" y="314" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-size="12" font-weight="400">128K Heretic-v2 cal + DF2 (rust_2k, 1.843)</text>
+  <text x="782" y="314" text-anchor="end" fill="#1F2328" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600" font-variant-numeric="tabular-nums">56.37</text>
+  <text x="846" y="314" text-anchor="end" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600" font-variant-numeric="tabular-nums">8.8×</text>
   <text x="894" y="314" text-anchor="end" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">128K</text>
   <rect x="356" y="336" width="340" height="20" rx="4" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1"/>
   <rect x="356" y="336" width="213.0" height="20" rx="4" fill="#1A7F37"/>
@@ -72,16 +72,23 @@
   <text x="894" y="350" text-anchor="end" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">128K</text>
   <rect x="24" y="364" width="874" height="36" rx="4" fill="#F6F8FA" fill-opacity="0.7"/>
   <rect x="356" y="372" width="340" height="20" rx="4" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1"/>
-  <rect x="356" y="372" width="243.7" height="20" rx="4" fill="#0969DA"/>
-  <text x="28" y="386" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-size="12" font-weight="400">256K Tiered 16K KV + DF2 (code_edit)</text>
-  <text x="782" y="386" text-anchor="end" fill="#1F2328" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600" font-variant-numeric="tabular-nums">71.69</text>
-  <text x="846" y="386" text-anchor="end" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600" font-variant-numeric="tabular-nums">11.2×</text>
-  <text x="894" y="386" text-anchor="end" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">256K</text>
+  <rect x="356" y="372" width="239.8" height="20" rx="4" fill="#1A7F37"/>
+  <text x="28" y="386" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-size="12" font-weight="400">128K Heretic-v2 cal + DF2 (code_edit, +5.35)</text>
+  <text x="782" y="386" text-anchor="end" fill="#1F2328" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600" font-variant-numeric="tabular-nums">70.54</text>
+  <text x="846" y="386" text-anchor="end" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600" font-variant-numeric="tabular-nums">11.0×</text>
+  <text x="894" y="386" text-anchor="end" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">128K</text>
   <rect x="356" y="408" width="340" height="20" rx="4" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1"/>
-  <rect x="356" y="408" width="289.6" height="20" rx="4" fill="#1A7F37"/>
-  <text x="28" y="422" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-size="12" font-weight="600">128K Slim2 + DF2 (VOCAB=32K peak)</text>
-  <text x="782" y="422" text-anchor="end" fill="#1A7F37" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" font-variant-numeric="tabular-nums">85.18</text>
-  <text x="846" y="422" text-anchor="end" fill="#1A7F37" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" font-variant-numeric="tabular-nums">13.3×</text>
-  <text x="894" y="422" text-anchor="end" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">128K</text>
-  <text x="28" y="460" fill="#656D76" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-size="11">Measured on NVIDIA RTX 3050 Laptop (6 GB VRAM) · 20 GB DDR5 · NVMe Gen4 · Committed output tokens only (commit 050ce5f)</text>
+  <rect x="356" y="408" width="243.7" height="20" rx="4" fill="#0969DA"/>
+  <text x="28" y="422" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-size="12" font-weight="400">256K Tiered 16K KV + DF2 (code_edit)</text>
+  <text x="782" y="422" text-anchor="end" fill="#1F2328" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600" font-variant-numeric="tabular-nums">71.69</text>
+  <text x="846" y="422" text-anchor="end" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600" font-variant-numeric="tabular-nums">11.2×</text>
+  <text x="894" y="422" text-anchor="end" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">256K</text>
+  <rect x="24" y="436" width="874" height="36" rx="4" fill="#F6F8FA" fill-opacity="0.7"/>
+  <rect x="356" y="444" width="340" height="20" rx="4" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1"/>
+  <rect x="356" y="444" width="289.6" height="20" rx="4" fill="#1A7F37"/>
+  <text x="28" y="458" fill="#1F2328" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-size="12" font-weight="600">128K Slim2 + DF2 (VOCAB=32K peak)</text>
+  <text x="782" y="458" text-anchor="end" fill="#1A7F37" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" font-variant-numeric="tabular-nums">85.18</text>
+  <text x="846" y="458" text-anchor="end" fill="#1A7F37" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700" font-variant-numeric="tabular-nums">13.3×</text>
+  <text x="894" y="458" text-anchor="end" fill="#656D76" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">128K</text>
+  <text x="28" y="496" fill="#656D76" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif" font-size="11">Measured on NVIDIA RTX 3050 Laptop (6 GB VRAM) · 20 GB DDR5 · NVMe Gen4 · Committed output tokens only (commit 050ce5f)</text>
 </svg>

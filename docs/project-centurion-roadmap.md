@@ -14,7 +14,7 @@
 | **128K Code-Edit Peak (`Slim2` + `DF2`, `VOCAB=32768`)** | **`85.18 tok/s`** (`13.3×` vs `6.42`, `n-max 7`) | — |
 | **256K Tiered 16K QSA KV Short-Prompt (`Slim2 + DF2`, `mc2816`, `splits=42`)** | **`71.69 tok/s`** `code_edit` (`73.44%` / `4.44` len), `53.54` `rust_2k`; `128K mc3072`: `55.87 / 62.98` (`90.93%` MoE hit, `270.63 GB/s`) | Pre-3A 256K (`mc512`): `30.85 tok/s` |
 | **256K Spilled Occupied (`35K / 65K / 96K` tok, `splits=52/131`)** | **`39.52 / 38.52 / 36.42 tok/s`** (`pp 269.28 / 173.85 / 132.25`; **`+51.5%`** @ `35K` vs `26.09`; `96K` `1.5 GiB` NVMe spill, `KEY_96K` **PASS**) | — |
-| **`Heretic-v2-GSQ-RCO-IQ2_S` (`128K`, `KV_RES=16K`)** | **`57.08 / 65.19 tok/s`** (`DF2 mc2816`); `56.32 / 58.23` (`MTP Q2_K mc2304`); **`6/6` PASS**, **`PPL 1.843`**, **`0/5` refusal** | Calibrated 41-float weights in `launch.sh` |
+| **`Heretic-v2-GSQ-RCO-IQ2_S` (`128K`, `KV_RES=16K`, cal 41L)** | **`56.37 / 70.54 tok/s`** (`DF2 Q4_0 mc2816`, `dio`, **`+5.35` / `+8.21%`** `code_edit` vs uncal `65.19`, `eff_bw 284.61 GB/s`, boot `5,557 / 269 MiB` free); `56.32 / 58.23` (`MTP Q2_K mc2304`); **`6/6` PASS**, **`PPL 1.843`**, **`0/5` refusal** | Calibrated 41-float weights in `launch.sh` (uncal `57.08 / 65.19`) |
 | **External Control (`Strata 0.1.75.1` Compact + `MTP.strata`, `128K q4_0`)** | `16.60` `rust_2k` / `23.80` `code_edit` (our `Slim2` MTP `62.65` / DF2 `71.69` is **3.77× / 3.01× faster**) | — |
 | **VRAM Used (Free / `5,826 MiB`) & Locked RAM** | MTP boot `5,535 / 291 MiB` free · `96K` spill `5,561 / 265 MiB` free | `DEV_MODE=1`: `5,591 / 235 MiB`, **`1,152 MiB` `RssAnon` / `14.4 GiB` free** |
 
@@ -66,7 +66,7 @@
 - [x] **3B. Native MTP I/O Sharing, FlashHead & `Heretic-v2`:**
   - Native MTP `shared-Q4_0` (`mc2560`, `n_max=2`, `KV_RES=16K`, `dio`) sets a **new all-time `rust_2k` record at `62.65 tok/s`** (`+5.06` vs Wave 14 `57.59`, `77.03%` acc / `2.54` len) and `63.83 tok/s` `code_edit` (`83.90%` / `2.68` len, `5,535 / 291 MiB` free).
   - Native MTP `shared-Q2_K` (`mc2816`): `60.92 / 61.39 tok/s`. FlashHead (`slim2-c1024-m243.fh.gguf`, `4.95 MiB`, `C=1024, M=243`, C-accel CPU build `~61.3s`) shaves `~0.60 ms` sync (`+1.44 tok/s` `code_edit` @ `mc2304`), dense wins `rust_2k`.
-  - Abliterated `Heretic-v2-GSQ-RCO-IQ2_S`: `57.08 / 65.19 tok/s` (`DF2 mc2816`), `56.32 / 58.23` (`MTP Q2_K mc2304`), **`6/6` PASS**, **`PPL 1.843`**, **`0/5` refusal**, FlashHead (`4.95 MiB`, `mean_cos=0.5226`), calibrated 41-float weights wired in `scripts/launch.sh`.
+  - Abliterated `Heretic-v2-GSQ-RCO-IQ2_S` (calibrated 41-float `LLAMA_MOE_CACHE_WEIGHTS` wired in `scripts/launch.sh`): **`56.37 / 70.54 tok/s`** (`DF2 Q4_0 mc2816`, `KV_RES=16K`, `dio`; **`+5.35 tok/s` / `+8.21%`** `code_edit` vs uncal `65.19`, `eff_bw 281.04 / 284.61 GB/s`, boot `5,557 / 269 MiB` free), `56.32 / 58.23` (`MTP Q2_K mc2304`), **`6/6` PASS**, **`PPL 1.843`**, **`0/5` refusal**, FlashHead `heretic-v2-c1024-m243.fh.gguf` (`4.95 MiB`, `mean_cos=0.5226`).
 - [ ] **3C. Remaining Ceiling Push (SM 8.6 Kernel Fusion, Mixed-Bit Hot/Cold Experts & P/E-Core Hybrid Scheduling):**
   - Fuse 4-stream rank-256 hyper-connections, GDN updates, and `IQ2_S` dequant; compress tail experts to cut PCIe miss bytes; pin latency-critical threads to P-cores and overflow miss compute to E-cores (`i5-12450HX`).
 

@@ -42,8 +42,9 @@ BENCHMARKS = [
     ("256K Tiered KV @ 96K occ (Slim2 + DF2)", 36.42, "5.7×", "256K", "secondary"),
     ("256K Tiered KV @ 35K occ (Slim2 + DF2)", 39.52, "6.2×", "256K", "secondary"),
     ("128K DEV_MODE (Slim2, 14.4 GiB free)", 50.94, "7.9×", "128K", "hero"),
-    ("128K Heretic-v2 + DF2 (PPL 1.843, 0/5 ref)", 57.08, "8.9×", "128K", "hero"),
+    ("128K Heretic-v2 cal + DF2 (rust_2k, 1.843)", 56.37, "8.8×", "128K", "hero"),
     ("128K Slim2 + MTP Q4_0 (rust_2k record)", 62.65, "9.8×", "128K", "hero"),
+    ("128K Heretic-v2 cal + DF2 (code_edit, +5.35)", 70.54, "11.0×", "128K", "hero"),
     ("256K Tiered 16K KV + DF2 (code_edit)", 71.69, "11.2×", "256K", "secondary"),
     ("128K Slim2 + DF2 (VOCAB=32K peak)", 85.18, "13.3×", "128K", "hero"),
 ]
@@ -72,7 +73,7 @@ def render_benchmarks_svg(theme_name: str) -> str:
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="128K and 256K Decode Throughput on RTX 3050 Laptop 6 GB">',
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="8" fill="{t["bg"]}" stroke="{t["border"]}" stroke-width="1"/>',
         f'  <text x="{label_x}" y="38" fill="{t["text"]}" font-family="{escape(SANS)}" font-size="16" font-weight="600">128K &amp; 256K Decode Throughput (tok/s)</text>',
-        f'  <text x="{label_x}" y="58" fill="{t["muted"]}" font-family="{escape(SANS)}" font-size="12">RTX 3050 Laptop 6 GB · Qwen4-35B-A3B (Phase 3A/3B) · 62.65 rust_2k · 71.69 256K · 85.18 peak</text>',
+        f'  <text x="{label_x}" y="58" fill="{t["muted"]}" font-family="{escape(SANS)}" font-size="12">RTX 3050 Laptop 6 GB · Qwen4-35B-A3B (Phase 3A/3B) · 62.65 rust_2k · 70.54 Heretic-v2 · 71.69 256K · 85.18 peak</text>',
         # Legend (top-right, zero overlap)
         f'  <rect x="616" y="28" width="10" height="10" rx="2" fill="{t["baseline"]}"/>',
         f'  <text x="631" y="37" fill="{t["muted"]}" font-family="{escape(SANS)}" font-size="11">Control / Base</text>',
@@ -230,7 +231,7 @@ def render_architecture_svg(theme_name: str) -> str:
     )
     bullets = [
         "• 41L Weighted ClassLRU + S3-FIFO",
-        "• 90.93% MoE hit · 270.63 GB/s BW",
+        "• 90.93% MoE hit · up to 284.6 GB/s BW",
         "• Native MTP Q4_0 (62.65) / DF2 (71.69)",
         "• GPU k_stage/v_stage (36.4–39.5 t/s)",
     ]
