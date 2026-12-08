@@ -65,6 +65,11 @@ __host__ __device__ float unpack(const uint8_t* row, int i) {
     } else if constexpr (type == QUANT_Q8_0) {
         const auto* block = row + size_t(i / 32) * 34;
         return half_at(block) * static_cast<int8_t>(block[2 + i % 32]);
+    } else if constexpr (type == QUANT_Q4_0) {
+        const auto* block = row + size_t(i / 32) * 18;
+        const int j = i % 32;
+        const int q = (block[2 + (j & 15)] >> (4 * (j >> 4))) & 15;
+        return half_at(block) * static_cast<float>(q - 8);
     } else if constexpr (type == QUANT_Q5_0) {
         const auto* block = row + size_t(i / 32) * 22;
         const int j = i % 32;
@@ -189,6 +194,7 @@ template <typename F> void dispatch(uint32_t type, F&& f) {
         case QUANT_F32: return f(Format<QUANT_F32>{});
         case QUANT_F16: return f(Format<QUANT_F16>{});
         case QUANT_BF16: return f(Format<QUANT_BF16>{});
+        case QUANT_Q4_0: return f(Format<QUANT_Q4_0>{});
         case QUANT_Q5_0: return f(Format<QUANT_Q5_0>{});
         case QUANT_Q8_0: return f(Format<QUANT_Q8_0>{});
         case QUANT_Q2_K: return f(Format<QUANT_Q2_K>{});

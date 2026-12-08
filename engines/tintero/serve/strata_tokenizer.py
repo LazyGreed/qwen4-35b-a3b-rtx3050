@@ -176,12 +176,23 @@ class Tokenizer:
         for s, i in vocab.items():
             tokens[i] = s
         special_ids = dict(meta.get("special_ids") or {})
+        types = json.loads((t / "token_type.json").read_text()) if (t / "token_type.json").exists() else None
+        if types is None and added:
+            types = [1] * (max_id + 1)
         for a in added:
             aid = int(a["id"])
             tokens[aid] = a["content"]
             if a.get("special"):
                 special_ids[a["content"]] = aid
-        types = json.loads((t / "token_type.json").read_text()) if (t / "token_type.json").exists() else None
+                if types is not None:
+                    types[aid] = 3
+            elif types is not None:
+                types[aid] = 4
+        if "eos" not in special_ids:
+            if "<|im_end|>" in special_ids:
+                special_ids["eos"] = special_ids["<|im_end|>"]
+            elif "<|endoftext|>" in special_ids:
+                special_ids["eos"] = special_ids["<|endoftext|>"]
         tk = cls(tokens, (t / "merges.txt").read_text(encoding="utf-8").split("\n"), types,
                  meta.get("pre", "qwen35"), special_ids or None)
         # Output aliases affect decoding only. Prompts still encode each literal by its vocabulary spelling.

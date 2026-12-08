@@ -38,6 +38,11 @@ __device__ __forceinline__ float unpack_elem(const uint8_t* row, int i) {
         const uint16_t bits = static_cast<uint16_t>(row[size_t(i) * 2]) |
                               (static_cast<uint16_t>(row[size_t(i) * 2 + 1]) << 8);
         return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+    } else if constexpr (Q == QUANT_Q4_0) {
+        const uint8_t* blk = row + size_t(i >> 5) * 18;
+        const int j = i & 31;
+        const int q = (blk[2 + (j & 15)] >> (4 * (j >> 4))) & 15;
+        return load_f16_u8(blk) * static_cast<float>(q - 8);
     } else if constexpr (Q == QUANT_Q8_0) {
         const uint8_t* blk = row + size_t(i >> 5) * 34;
         return load_f16_u8(blk) * static_cast<float>(static_cast<int8_t>(blk[2 + (i & 31)]));

@@ -251,6 +251,19 @@ void unpack_host_row(uint32_t type, const uint8_t* row, int width, float scale, 
             }
             return;
         }
+        case QUANT_Q4_0: {
+            const int nb = width / 32;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* blk = row + size_t(b) * 18;
+                const float d = host_half_to_float(blk);
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t byte = blk[2 + j];
+                    dst[b * 32 + j] = (d * static_cast<float>(int(byte & 15) - 8)) * scale;
+                    dst[b * 32 + j + 16] = (d * static_cast<float>(int(byte >> 4) - 8)) * scale;
+                }
+            }
+            return;
+        }
         case QUANT_Q5_0: {
             const int nb = width / 32;
             for (int b = 0; b < nb; ++b) {
@@ -624,6 +637,16 @@ __device__ __forceinline__ float dot_quant_row_bytewise(const uint8_t* __restric
         const __half* w = reinterpret_cast<const __half*>(row);
         for (int i = start_b * 32 + lane; i < K; i += stride_b * 32) {
             sum = fmaf(__half2float(w[i]), x[i], sum);
+        }
+    } else if constexpr (Q == QUANT_Q4_0) {
+        const int nb = K >> 5;
+        const int q_idx = 2 + (lane & 15);
+        const int q_shift = (lane >> 4) << 2;
+        for (int b = start_b; b < nb; b += stride_b) {
+            const uint8_t* blk = row + size_t(b) * 18;
+            const float d = load_half_u8(blk);
+            const int q = (blk[q_idx] >> q_shift) & 15;
+            sum = fmaf(d * static_cast<float>(q - 8), x[(b << 5) + lane], sum);
         }
     } else if constexpr (Q == QUANT_Q5_0) {
         const int nb = K >> 5;
@@ -1806,6 +1829,13 @@ __global__ void dequant_to_f32_kernel(const uint8_t* __restrict__ w, size_t row_
             const uint8_t* blk = src + size_t(b) * 34;
             dst[(b << 5) + lane] = load_half_u8(blk) * static_cast<float>(static_cast<int8_t>(blk[2 + lane]));
         }
+    } else if constexpr (Q == QUANT_Q4_0) {
+        const int nb = K >> 5;
+        const int q_idx = 2 + (lane & 15), q_shift = (lane >> 4) << 2;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src + size_t(b) * 18;
+            dst[(b << 5) + lane] = load_half_u8(blk) * static_cast<float>(((blk[q_idx] >> q_shift) & 15) - 8);
+        }
     } else if constexpr (Q == QUANT_Q5_0) {
         const int nb = K >> 5;
         const int lo_idx = 6 + (lane & 15);
@@ -1985,6 +2015,7 @@ void dispatch_quant(uint32_t type, F&& f) {
         case QUANT_F32:  f(QTag<QUANT_F32>{});  break;
         case QUANT_F16:  f(QTag<QUANT_F16>{});  break;
         case QUANT_BF16: f(QTag<QUANT_BF16>{}); break;
+        case QUANT_Q4_0: f(QTag<QUANT_Q4_0>{}); break;
         case QUANT_Q5_0: f(QTag<QUANT_Q5_0>{}); break;
         case QUANT_Q8_0: f(QTag<QUANT_Q8_0>{}); break;
         case QUANT_Q2_K: f(QTag<QUANT_Q2_K>{}); break;
@@ -2251,6 +2282,13 @@ __global__ void dequant_to_f16_kernel(const uint8_t* __restrict__ w, size_t row_
             const uint8_t* blk = src + size_t(b) * 34;
             dst[(b << 5) + lane] = __float2half_rn(load_half_u8(blk) * static_cast<float>(static_cast<int8_t>(blk[2 + lane])));
         }
+    } else if constexpr (Q == QUANT_Q4_0) {
+        const int nb = K >> 5;
+        const int q_idx = 2 + (lane & 15), q_shift = (lane >> 4) << 2;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = src + size_t(b) * 18;
+            dst[(b << 5) + lane] = __float2half_rn(load_half_u8(blk) * static_cast<float>(((blk[q_idx] >> q_shift) & 15) - 8));
+        }
     } else if constexpr (Q == QUANT_Q5_0) {
         const int nb = K >> 5;
         const int lo_idx = 6 + (lane & 15), lo_shift = (lane >> 4) << 2;
@@ -2467,6 +2505,15 @@ __global__ void embed_broadcast_kernel(const uint8_t* __restrict__ table, size_t
         for (int b = warp; b < nb; b += nwarps) {
             const uint8_t* blk = src + size_t(b) * 34;
             float v = load_half_u8(blk) * float(static_cast<int8_t>(blk[2 + lane]));
+            const int i = (b << 5) + lane;
+            for (int st = 0; st < streams; ++st) dst_base[st * width + i] = v;
+        }
+    } else if constexpr (Q == QUANT_Q4_0) {
+        const int nb = width >> 5;
+        const int q_idx = 2 + (lane & 15), q_shift = (lane >> 4) << 2;
+        for (int b = warp; b < nb; b += nwarps) {
+            const uint8_t* blk = src + size_t(b) * 18;
+            float v = load_half_u8(blk) * float(((blk[q_idx] >> q_shift) & 15) - 8);
             const int i = (b << 5) + lane;
             for (int st = 0; st < streams; ++st) dst_base[st * width + i] = v;
         }
@@ -3288,7 +3335,14 @@ __global__ void ple_gather_kernel(const uint8_t* __restrict__ table, size_t row_
     const int warp = threadIdx.x >> 5;
     const int nwarps = blockDim.x >> 5;
 
-    if constexpr (Q == QUANT_Q5_0) {
+    if constexpr (Q == QUANT_Q4_0) {
+        const int nb = head_dim >> 5;
+        const int q_idx = 2 + (lane & 15), q_shift = (lane >> 4) << 2;
+        for (int b = warp; b < nb; b += nwarps) {
+            const uint8_t* blk = src + size_t(b) * 18;
+            dst[(b << 5) + lane] = load_half_u8(blk) * float(((blk[q_idx] >> q_shift) & 15) - 8) * table_scale;
+        }
+    } else if constexpr (Q == QUANT_Q5_0) {
         const int nb = head_dim >> 5;
         const int lo_idx = 6 + (lane & 15), lo_shift = (lane >> 4) << 2;
         const int hi_idx = 2 + (lane >> 3), hi_shift = lane & 7;
@@ -13010,7 +13064,7 @@ struct GpuModel::Impl {
         }
         auto launch_walk = [&](auto tag) {
             constexpr Quant Q = decltype(tag)::value;
-            if constexpr (Q == QUANT_Q8_0 || Q == QUANT_F16 || Q == QUANT_BF16 || Q == QUANT_F32) {
+            if constexpr (Q == QUANT_Q4_0 || Q == QUANT_Q8_0 || Q == QUANT_F16 || Q == QUANT_BF16 || Q == QUANT_F32) {
                 dflash2_k::selector_walk_kernel<Q><<<1, 16 * 32, 0, stream>>>(
                     ranked.as<RankedLogit>(), shortlist, d_df_gate.as<float>(),
                     df_sel_pred.data, df_sel_pred.row_bytes,

@@ -175,21 +175,24 @@ void cpu_moe_q4k_forward(
     const size_t down_row_bytes = size_t(nb_ff) * 144;
     const size_t gate_bytes = size_t(ff_dim) * gate_row_bytes;
 
-    // Pre-allocated scratch buffers (zero malloc/free per layer)
-    static thread_local std::vector<BlockQ8K> qx;
-    static thread_local std::vector<float> mid_f;
-    static thread_local std::vector<BlockQ8K> qmid;
-    static thread_local std::vector<float> thread_out;
+    // Pre-allocated scratch buffers on caller thread; pass raw pointers into OpenMP!
+    struct Scratch {
+        std::vector<BlockQ8K> qx;
+        std::vector<float> mid_f;
+        std::vector<BlockQ8K> qmid;
+        std::vector<float> thread_out;
+    };
+    static thread_local Scratch sc;
 
-    if (qx.size() < size_t(M) * nb_w) qx.resize(size_t(M) * nb_w);
+    if (sc.qx.size() < size_t(M) * nb_w) sc.qx.resize(size_t(M) * nb_w);
     for (int m = 0; m < M; ++m) {
-        quantize_q8k(x_host + size_t(m) * width, qx.data() + size_t(m) * nb_w, width);
+        quantize_q8k(x_host + size_t(m) * width, sc.qx.data() + size_t(m) * nb_w, width);
     }
 
     const size_t mid_need = size_t(n_uniq) * M * ff_dim;
     const size_t qmid_need = size_t(n_uniq) * M * nb_ff;
-    if (mid_f.size() < mid_need) mid_f.resize(mid_need);
-    if (qmid.size() < qmid_need) qmid.resize(qmid_need);
+    if (sc.mid_f.size() < mid_need) sc.mid_f.resize(mid_need);
+    if (sc.qmid.size() < qmid_need) sc.qmid.resize(qmid_need);
 
     const int total_gu = n_uniq * ff_dim;
     const int total_dn = n_uniq * width;
@@ -197,9 +200,13 @@ void cpu_moe_q4k_forward(
     const int n_threads = std::min(16, omp_get_max_threads());
     if (n_uniq > 1) {
         const size_t tout_need = size_t(n_threads) * M * width;
-        if (thread_out.size() < tout_need) thread_out.resize(tout_need);
-        std::memset(thread_out.data(), 0, tout_need * sizeof(float));
+        if (sc.thread_out.size() < tout_need) sc.thread_out.resize(tout_need);
+        std::memset(sc.thread_out.data(), 0, tout_need * sizeof(float));
     }
+    const BlockQ8K* __restrict__ qx_ptr = sc.qx.data();
+    float* __restrict__ mid_ptr = sc.mid_f.data();
+    BlockQ8K* __restrict__ qmid_ptr = sc.qmid.data();
+    float* __restrict__ tout_ptr = sc.thread_out.data();
 
     #pragma omp parallel num_threads(n_threads)
     {
@@ -214,10 +221,10 @@ void cpu_moe_q4k_forward(
             const uint8_t* w_up_row   = uniq[u].ptr + gate_bytes + size_t(r) * gate_row_bytes;
             for (int ti = 0; ti < uniq[u].n_tok; ++ti) {
                 const int m = uniq[u].tok_idx[ti];
-                const BlockQ8K* xm = qx.data() + size_t(m) * nb_w;
+                const BlockQ8K* xm = qx_ptr + size_t(m) * nb_w;
                 const float g = vec_dot_q4k_q8k(w_gate_row, xm, nb_w);
                 const float up = vec_dot_q4k_q8k(w_up_row, xm, nb_w);
-                mid_f[(size_t(u) * M + ti) * ff_dim + r] = (g / (1.0f + std::exp(-g))) * up;
+                mid_ptr[(size_t(u) * M + ti) * ff_dim + r] = (g / (1.0f + std::exp(-g))) * up;
             }
         }
 
@@ -228,14 +235,14 @@ void cpu_moe_q4k_forward(
             const int ti = ut & 7;
             if (ti < uniq[u].n_tok) {
                 quantize_q8k(
-                    mid_f.data() + (size_t(u) * M + ti) * ff_dim,
-                    qmid.data() + (size_t(u) * M + ti) * nb_ff,
+                    mid_ptr + (size_t(u) * M + ti) * ff_dim,
+                    qmid_ptr + (size_t(u) * M + ti) * nb_ff,
                     ff_dim);
             }
         }
 
         // Phase 3: down projection
-        float* dst_buf = (n_uniq == 1) ? out_host : (thread_out.data() + size_t(tid) * M * width);
+        float* dst_buf = (n_uniq == 1) ? out_host : (tout_ptr + size_t(tid) * M * width);
         #pragma omp for schedule(static)
         for (int idx = 0; idx < total_dn; ++idx) {
             const int u = idx / width;
@@ -243,7 +250,7 @@ void cpu_moe_q4k_forward(
             const uint8_t* w_down_row = uniq[u].ptr + 2 * gate_bytes + size_t(r) * down_row_bytes;
             for (int ti = 0; ti < uniq[u].n_tok; ++ti) {
                 const int m = uniq[u].tok_idx[ti];
-                const float d = vec_dot_q4k_q8k(w_down_row, qmid.data() + (size_t(u) * M + ti) * nb_ff, nb_ff);
+                const float d = vec_dot_q4k_q8k(w_down_row, qmid_ptr + (size_t(u) * M + ti) * nb_ff, nb_ff);
                 dst_buf[size_t(m) * width + r] += d * uniq[u].tok_w[ti];
             }
         }
@@ -251,7 +258,7 @@ void cpu_moe_q4k_forward(
 
     if (n_uniq > 1) {
         for (int t = 0; t < n_threads; ++t) {
-            const float* src = thread_out.data() + size_t(t) * M * width;
+            const float* src = tout_ptr + size_t(t) * M * width;
             for (int i = 0; i < M * width; ++i) {
                 out_host[i] += src[i];
             }

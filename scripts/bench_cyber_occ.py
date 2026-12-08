@@ -174,7 +174,7 @@ def main():
             occ.append(rec)
             print(f"OCC[{label}]: prompt={r['prompt_tokens']} gen={r['completion_tokens']} tps={r['tps']} ttft={r['ttft_s']}s needle={rec['needle_pass']}", flush=True)
 
-    qc = subprocess.run([sys.executable, "scripts/quality_check.py", "--url", args.url, "--no-thinking"], capture_output=True, text=True)
+    qc = subprocess.run([sys.executable, "scripts/quality_check.py", "--url", args.url], capture_output=True, text=True)
     qc_sum = {}
     for line in qc.stdout.splitlines():
         if line.strip().startswith("summary:"):

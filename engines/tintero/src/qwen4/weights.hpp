@@ -16,6 +16,7 @@ struct LoraPair;
 enum Quant : uint32_t {
     QUANT_F32     = 0,
     QUANT_F16     = 1,
+    QUANT_Q4_0    = 2,
     QUANT_Q5_0    = 6,
     QUANT_Q8_0    = 8,
     QUANT_Q2_K    = 10,
