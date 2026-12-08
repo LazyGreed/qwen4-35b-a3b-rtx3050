@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -222,7 +223,7 @@ llama_kv_tiered::llama_kv_tiered(
         const uint32_t n_top_pool_max = hparams.indexer_top_k > 0
             ? std::max<uint32_t>(1u, hparams.indexer_top_k / block_size)
             : 64u;
-        const uint32_t rows_host_width = block_size * n_top_pool_max;
+        const uint32_t rows_host_width = block_size * n_top_pool_max + (block_size - 1u);
 
         struct ggml_init_params rparams = {
             /*.mem_size   =*/ ggml_tensor_overhead() * layers.size(),
@@ -475,7 +476,11 @@ void llama_kv_tiered::register_layer_staging(
         ggml_tensor       * qsa_kv_rows_host,
         const ggml_tensor * top_k_tensor,
         const ggml_tensor * k_idxs_tensor,
-        bool                gpu_staged) {
+        bool                gpu_staged,
+        const ggml_tensor * pool_idxs_tensor,
+        const ggml_tensor * tail_idxs_tensor,
+        ggml_tensor       * sel_tensor,
+        uint32_t            n_kv) {
     const auto it = map_layer_ids.find(il);
     if (it == map_layer_ids.end()) {
         return;
@@ -487,9 +492,13 @@ void llama_kv_tiered::register_layer_staging(
         }
         l.rows_host = qsa_kv_rows_host;
     }
-    l.last_top_k  = top_k_tensor;
-    l.last_k_idxs = k_idxs_tensor;
-    l.gpu_staged  = gpu_staged;
+    l.last_top_k     = top_k_tensor;
+    l.last_k_idxs    = k_idxs_tensor;
+    l.last_pool_idxs = pool_idxs_tensor;
+    l.last_tail_idxs = tail_idxs_tensor;
+    l.last_sel       = sel_tensor;
+    l.last_n_kv      = n_kv;
+    l.gpu_staged     = gpu_staged;
     if (l.rows_host != nullptr) {
         rows_host_to_layer[l.rows_host] = il;
     }
@@ -554,16 +563,8 @@ int32_t llama_kv_tiered::alloc_clock_slot(layer_state & l) {
         return (int32_t) slot;
     }
 
-    // Fallback if every VRAM slot is pinned in the same step (pathological large-batch case)
-    const uint32_t slot = l.clock_hand;
-    l.clock_hand = (l.clock_hand + 1u) % n_vram_blocks;
-    const int32_t cur_block = l.vram_to_block[slot];
-    if (cur_block >= 0) {
-        l.block_to_vram[cur_block] = -1;
-        l.vram_to_block[slot]      = -1;
-        stats.evictions++;
-    }
-    return (int32_t) slot;
+    // Never evict a step_pinned slot; return -1 so stage_qsa_layer masks unstaged entries to -INFINITY.
+    return -1;
 }
 
 void llama_kv_tiered::ensure_spilled_from_vram(ggml_backend_t backend, uint32_t max_cells) {
@@ -849,7 +850,30 @@ bool llama_kv_tiered::stage_qsa_layer(
         }
     }
 
-    // 2. Deduplicate selected 4-token pool IDs and partition into Tier 0 hits vs cold misses
+    // Resolve host pool_idxs (pool_id -> physical cells) and tail_idxs (per-token incomplete tail cells)
+    const int32_t * pool_idxs_data = nullptr;
+    int64_t         n_pool_map     = 0;
+    if (l.last_pool_idxs != nullptr && l.last_pool_idxs->data != nullptr &&
+        l.last_pool_idxs->type == GGML_TYPE_I32 &&
+        l.last_pool_idxs->ne[0] == (int64_t) block_size &&
+        l.last_pool_idxs->buffer != nullptr && ggml_backend_buffer_is_host(l.last_pool_idxs->buffer)) {
+        pool_idxs_data = static_cast<const int32_t *>(l.last_pool_idxs->data);
+        n_pool_map     = l.last_pool_idxs->ne[1];
+    }
+
+    const int32_t * tail_idxs_data = nullptr;
+    const int64_t   n_tail_expect  = (int64_t) (block_size - 1u);
+    if (n_tail_expect > 0 &&
+        l.last_tail_idxs != nullptr && l.last_tail_idxs->data != nullptr &&
+        l.last_tail_idxs->type == GGML_TYPE_I32 &&
+        l.last_tail_idxs->ne[0] == n_tail_expect && l.last_tail_idxs->ne[1] >= nt &&
+        l.last_tail_idxs->buffer != nullptr && ggml_backend_buffer_is_host(l.last_tail_idxs->buffer)) {
+        tail_idxs_data = static_cast<const int32_t *>(l.last_tail_idxs->data);
+    }
+    const int64_t  n_tail_cols = tail_idxs_data != nullptr ? n_tail_expect : 0;
+    const uint32_t n_kv_limit  = (l.last_n_kv > 0 && l.last_n_kv < n_ctx) ? l.last_n_kv : n_ctx;
+
+    // 2. Deduplicate selected 4-token physical blocks (tail cells first, then top_k pools via pool_idxs)
     if (++cur_gen == 0) {
         std::fill(seen_gen.begin(), seen_gen.end(), 0);
         cur_gen = 1;
@@ -857,46 +881,78 @@ bool llama_kv_tiered::stage_qsa_layer(
     unique_pools.clear();
     cold_pools.clear();
 
-    for (size_t i = 0; i < n_ids; ++i) {
-        const int32_t pool_id = topk_host_ptr[i];
-        if (pool_id < 0 || (uint32_t) pool_id >= n_blocks_max) {
-            continue;
+    auto register_cell = [&](int32_t cell_id) {
+        if (cell_id < 0 || (uint32_t) cell_id >= n_kv_limit) {
+            return;
         }
-        if (seen_gen[pool_id] == cur_gen) {
-            continue;
+        const uint32_t block_id = (uint32_t) cell_id / block_size;
+        if (block_id >= n_blocks_max) {
+            return;
         }
-        seen_gen[pool_id] = cur_gen;
-        unique_pools.push_back(pool_id);
+        if (seen_gen[block_id] == cur_gen) {
+            return;
+        }
+        seen_gen[block_id] = cur_gen;
+        unique_pools.push_back((int32_t) block_id);
 
-        const int32_t slot = l.block_to_vram[pool_id];
+        const int32_t slot = l.block_to_vram[block_id];
         if (slot >= 0) {
             l.ref_bit[slot]     = 1;
             l.step_pinned[slot] = 1;
             stats.hot_hits++;
         } else {
-            cold_pools.push_back(pool_id);
+            cold_pools.push_back((int32_t) block_id);
+        }
+    };
+
+    if (tail_idxs_data != nullptr) {
+        const size_t n_tail_ids = (size_t) (nt * n_tail_cols);
+        for (size_t i = 0; i < n_tail_ids; ++i) {
+            register_cell(tail_idxs_data[i]);
         }
     }
 
-    // 3. Prefetch Tier 2 NVMe pages, CLOCK-evict Tier 0 slots, gather into pinned bounce ring, H2D upload
-    if (!cold_pools.empty()) {
-        if (is_nvme_backed()) {
-            for (const int32_t pool_id : cold_pools) {
-                advise_willneed(l.k_backing + (size_t) pool_id * l.k_block_bytes, l.k_block_bytes);
-                advise_willneed(l.v_backing + (size_t) pool_id * l.v_block_bytes, l.v_block_bytes);
+    for (size_t i = 0; i < n_ids; ++i) {
+        const int32_t pool_id = topk_host_ptr[i];
+        if (pool_idxs_data != nullptr) {
+            if (pool_id < 0 || pool_id >= n_pool_map) {
+                continue;
             }
+            const int32_t * cells = pool_idxs_data + (size_t) pool_id * block_size;
+            for (uint32_t k = 0; k < block_size; ++k) {
+                register_cell(cells[k]);
+            }
+        } else {
+            if (pool_id < 0 || (uint32_t) pool_id >= n_blocks_max) {
+                continue;
+            }
+            register_cell(pool_id * (int32_t) block_size);
         }
+    }
 
+    // 3. CLOCK-evict Tier 0 slots (never evicting step_pinned), prefetch NVMe pages, gather into bounce ring, H2D upload
+    if (!cold_pools.empty()) {
         cold_assignments.clear();
         cold_assignments.reserve(cold_pools.size());
 
-        for (const int32_t pool_id : cold_pools) {
+        for (const int32_t block_id : cold_pools) {
             const int32_t slot = alloc_clock_slot(l);
-            l.block_to_vram[pool_id] = slot;
-            l.vram_to_block[slot]    = pool_id;
-            l.ref_bit[slot]          = 1;
-            l.step_pinned[slot]      = 1;
-            cold_assignments.emplace_back(slot, pool_id);
+            if (slot < 0) {
+                break; // All Tier 0 slots are step_pinned; remaining blocks stay cold and are masked to -INFINITY
+            }
+            l.block_to_vram[block_id] = slot;
+            l.vram_to_block[slot]     = block_id;
+            l.ref_bit[slot]           = 1;
+            l.step_pinned[slot]       = 1;
+            cold_assignments.emplace_back(slot, block_id);
+        }
+
+        if (is_nvme_backed()) {
+            for (const auto & ca : cold_assignments) {
+                const int32_t block_id = ca.second;
+                advise_willneed(l.k_backing + (size_t) block_id * l.k_block_bytes, l.k_block_bytes);
+                advise_willneed(l.v_backing + (size_t) block_id * l.v_block_bytes, l.v_block_bytes);
+            }
         }
 
         // Sort by VRAM slot so contiguous slots coalesce into a single async H2D transfer
@@ -924,12 +980,12 @@ bool llama_kv_tiered::stage_qsa_layer(
             uint8_t * v_bounce = alloc_bounce(backend, v_run_bytes);
 
             for (size_t r = 0; r < run; ++r) {
-                const int32_t pool_id = cold_assignments[i + r].second;
+                const int32_t block_id = cold_assignments[i + r].second;
                 std::memcpy(k_bounce + r * l.k_block_bytes,
-                            l.k_backing + (size_t) pool_id * l.k_block_bytes,
+                            l.k_backing + (size_t) block_id * l.k_block_bytes,
                             l.k_block_bytes);
                 std::memcpy(v_bounce + r * l.v_block_bytes,
-                            l.v_backing + (size_t) pool_id * l.v_block_bytes,
+                            l.v_backing + (size_t) block_id * l.v_block_bytes,
                             l.v_block_bytes);
             }
 
@@ -951,11 +1007,28 @@ bool llama_kv_tiered::stage_qsa_layer(
     }
 
     // 4. Write exact physical VRAM cell indices into qsa_kv_rows_host (packed to active row_width)
-    const int64_t row_width     = std::min<int64_t>(qsa_kv_rows_host->ne[0], n_top_pool * (int64_t) block_size);
+    const int64_t pool_cols     = n_top_pool * (int64_t) block_size;
+    const int64_t row_width     = std::min<int64_t>(qsa_kv_rows_host->ne[0], pool_cols + n_tail_cols);
     const size_t  row_stride_b  = (size_t) row_width * sizeof(int32_t);
     uint8_t     * out_base      = static_cast<uint8_t *>(qsa_kv_rows_host->data);
-    const bool    expand_cells  = row_width >= n_top_pool * (int64_t) block_size;
+    const bool    expand_cells  = row_width >= pool_cols;
     const int32_t sentinel_cell = 0;
+
+    unstaged_mask_positions.clear();
+
+    auto map_cell_to_vram = [&](int32_t cell_id, int64_t t, int64_t col) -> int32_t {
+        if (cell_id < 0 || (uint32_t) cell_id >= n_kv_limit) {
+            return sentinel_cell; // padding/sentinel entry, already masked to -INFINITY in sel_tiered
+        }
+        const uint32_t block_id = (uint32_t) cell_id / block_size;
+        const uint32_t intra    = (uint32_t) cell_id % block_size;
+        const int32_t  slot     = block_id < n_blocks_max ? l.block_to_vram[block_id] : -1;
+        if (slot >= 0) {
+            return slot * (int32_t) block_size + (int32_t) intra;
+        }
+        unstaged_mask_positions.push_back((size_t) (t * row_width + col));
+        return sentinel_cell;
+    };
 
     for (int64_t t = 0; t < nt; ++t) {
         int32_t * row_out = reinterpret_cast<int32_t *>(out_base + (size_t) t * row_stride_b);
@@ -964,42 +1037,127 @@ bool llama_kv_tiered::stage_qsa_layer(
         if (expand_cells) {
             for (int64_t j = 0; j < n_top_pool; ++j) {
                 const int32_t pool_id = tok_pools[j];
-                const int32_t slot    = (pool_id >= 0 && (uint32_t) pool_id < n_blocks_max)
-                    ? l.block_to_vram[pool_id]
-                    : -1;
-                if (slot >= 0) {
-                    const int32_t cell_base = slot * (int32_t) block_size;
+                if (pool_idxs_data != nullptr) {
+                    const bool valid_pool = pool_id >= 0 && pool_id < n_pool_map;
+                    const int32_t * cells = valid_pool ? (pool_idxs_data + (size_t) pool_id * block_size) : nullptr;
                     for (uint32_t k = 0; k < block_size; ++k) {
-                        row_out[j * (int64_t) block_size + (int64_t) k] = cell_base + (int32_t) k;
+                        const int64_t col = j * (int64_t) block_size + (int64_t) k;
+                        row_out[col] = valid_pool ? map_cell_to_vram(cells[k], t, col) : sentinel_cell;
                     }
                 } else {
-                    for (uint32_t k = 0; k < block_size; ++k) {
-                        row_out[j * (int64_t) block_size + (int64_t) k] = sentinel_cell;
+                    const int32_t slot = (pool_id >= 0 && (uint32_t) pool_id < n_blocks_max)
+                        ? l.block_to_vram[pool_id]
+                        : -1;
+                    if (slot >= 0) {
+                        const int32_t cell_base = slot * (int32_t) block_size;
+                        for (uint32_t k = 0; k < block_size; ++k) {
+                            row_out[j * (int64_t) block_size + (int64_t) k] = cell_base + (int32_t) k;
+                        }
+                    } else {
+                        const bool real_pool = pool_id >= 0 && (uint32_t) pool_id < n_blocks_max;
+                        for (uint32_t k = 0; k < block_size; ++k) {
+                            const int64_t col = j * (int64_t) block_size + (int64_t) k;
+                            row_out[col] = sentinel_cell;
+                            if (real_pool) {
+                                unstaged_mask_positions.push_back((size_t) (t * row_width + col));
+                            }
+                        }
                     }
+                }
+            }
+            if (tail_idxs_data != nullptr && row_width >= pool_cols + n_tail_cols) {
+                const int32_t * tok_tail = tail_idxs_data + (size_t) (t * n_tail_cols);
+                for (int64_t k = 0; k < n_tail_cols; ++k) {
+                    const int64_t col = pool_cols + k;
+                    row_out[col] = map_cell_to_vram(tok_tail[k], t, col);
                 }
             }
         } else {
             const int64_t n_write = std::min<int64_t>(row_width, n_top_pool);
             for (int64_t j = 0; j < n_write; ++j) {
                 const int32_t pool_id = tok_pools[j];
-                const int32_t slot    = (pool_id >= 0 && (uint32_t) pool_id < n_blocks_max)
-                    ? l.block_to_vram[pool_id]
-                    : -1;
-                row_out[j] = slot >= 0 ? slot * (int32_t) block_size : sentinel_cell;
+                if (pool_idxs_data != nullptr && pool_id >= 0 && pool_id < n_pool_map) {
+                    row_out[j] = map_cell_to_vram(pool_idxs_data[(size_t) pool_id * block_size], t, j);
+                } else {
+                    const int32_t slot = (pool_id >= 0 && (uint32_t) pool_id < n_blocks_max)
+                        ? l.block_to_vram[pool_id]
+                        : -1;
+                    row_out[j] = slot >= 0 ? slot * (int32_t) block_size : sentinel_cell;
+                }
             }
         }
     }
 
+    // 4b. If Tier 0 VRAM overflowed (unique blocks > n_vram_blocks), mask unstaged entries to -INFINITY in sel_tiered
+    if (!unstaged_mask_positions.empty() && l.last_sel != nullptr &&
+        l.last_sel->type == GGML_TYPE_F16 && l.last_sel->ne[0] == row_width &&
+        l.last_sel->ne[3] >= nt && ggml_is_contiguous(l.last_sel)) {
+        const size_t n_sel_elems = (size_t) (row_width * nt);
+        const size_t n_sel_bytes = n_sel_elems * sizeof(ggml_fp16_t);
+        const ggml_fp16_t neg_inf_f16 = ggml_fp32_to_fp16(-INFINITY);
+
+        const ggml_backend_buffer_t sel_buf = l.last_sel->view_src ? l.last_sel->view_src->buffer : l.last_sel->buffer;
+        const bool sel_is_host = sel_buf != nullptr && ggml_backend_buffer_is_host(sel_buf);
+
+        if (sel_is_host && l.last_sel->data != nullptr) {
+            auto * sel_ptr = static_cast<ggml_fp16_t *>(l.last_sel->data);
+            for (const size_t idx : unstaged_mask_positions) {
+                if (idx < n_sel_elems) {
+                    sel_ptr[idx] = neg_inf_f16;
+                }
+            }
+        } else if (sel_buf != nullptr) {
+            ggml_fp16_t * sel_tmp = nullptr;
+            const bool use_bounce = n_sel_bytes <= bounce_size / 2;
+            if (use_bounce) {
+                sel_tmp = reinterpret_cast<ggml_fp16_t *>(alloc_bounce(backend, n_sel_bytes));
+            } else {
+                sel_patch_scratch.resize(n_sel_elems);
+                sel_tmp = sel_patch_scratch.data();
+            }
+
+            const bool sel_on_backend = backend != nullptr &&
+                                        ggml_backend_supports_buft(backend, ggml_backend_buffer_get_type(sel_buf));
+            if (sel_on_backend) {
+                ggml_backend_tensor_get_async(backend, l.last_sel, sel_tmp, 0, n_sel_bytes);
+                ggml_backend_synchronize(backend);
+            } else {
+                ggml_backend_tensor_get(l.last_sel, sel_tmp, 0, n_sel_bytes);
+            }
+
+            for (const size_t idx : unstaged_mask_positions) {
+                if (idx < n_sel_elems) {
+                    sel_tmp[idx] = neg_inf_f16;
+                }
+            }
+
+            if (sel_on_backend && use_bounce) {
+                ggml_backend_tensor_set_async(backend, l.last_sel, sel_tmp, 0, n_sel_bytes);
+            } else {
+                ggml_backend_tensor_set(l.last_sel, sel_tmp, 0, n_sel_bytes);
+            }
+        }
+
+        LLAMA_LOG_WARN(
+            "%s: [CENTURION_TIERED_KV] layer %d VRAM pool overflow (%zu unique blocks > %u slots, nt=%lld): "
+            "masked %zu unstaged entries to -inf\n",
+            __func__, il, unique_pools.size(), n_vram_blocks, (long long) nt, unstaged_mask_positions.size());
+    }
+
     // Clear per-step pins in O(|unique_pools|)
-    for (const int32_t pool_id : unique_pools) {
-        const int32_t slot = l.block_to_vram[pool_id];
+    for (const int32_t block_id : unique_pools) {
+        const int32_t slot = l.block_to_vram[block_id];
         if (slot >= 0) {
             l.step_pinned[slot] = 0;
         }
     }
 
-    l.last_top_k  = nullptr;
-    l.last_k_idxs = nullptr;
+    l.last_top_k     = nullptr;
+    l.last_k_idxs    = nullptr;
+    l.last_pool_idxs = nullptr;
+    l.last_tail_idxs = nullptr;
+    l.last_sel       = nullptr;
+    l.last_n_kv      = 0;
 
     stats.kv_h2d_ms += (double) (ggml_time_us() - t0) / 1000.0;
     return true;
@@ -1059,12 +1217,13 @@ bool llama_kv_tiered::dispatch_copy(
 
     ggml_tensor * host_dst = l.rows_host != nullptr ? l.rows_host : const_cast<ggml_tensor *>(src);
     const int64_t n_tokens = top_k->ne[1];
+    const int64_t n_tail_cols = l.last_tail_idxs != nullptr ? (int64_t) (block_size - 1u) : 0;
     if (!stage_qsa_layer(backend, il, top_k, host_dst, n_tokens)) {
         return false;
     }
 
     // Skip dead-zero full rows_host upload for the 0-element trigger when kv_rows view uploads exact bytes
-    const int64_t row_width = std::min<int64_t>(host_dst->ne[0], top_k->ne[0] * (int64_t) block_size);
+    const int64_t row_width = std::min<int64_t>(host_dst->ne[0], top_k->ne[0] * (int64_t) block_size + n_tail_cols);
     if (src == l.rows_host && ggml_nbytes(dst) > (size_t) (n_tokens * row_width * sizeof(int32_t))) {
         return true;
     }
@@ -1164,6 +1323,9 @@ void llama_kv_tiered::mirror_written_blocks(
             int32_t slot = l.block_to_vram[b];
             if (slot < 0) {
                 slot = alloc_clock_slot(l);
+                if (slot < 0) {
+                    continue;
+                }
                 l.block_to_vram[b]    = slot;
                 l.vram_to_block[slot] = (int32_t) b;
             }

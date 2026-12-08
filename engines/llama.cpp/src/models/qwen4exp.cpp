@@ -1176,15 +1176,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
                                    cparams.flash_attn && mctx_hyb->get_n_stream() == 1 &&
                                    n_kv_attn <= tiered_kv->get_n_resident_cells() && !tiered_kv->has_spilled());
     if (tiered_kv != nullptr && tiered_kv->has_layer(cache_il) && cparams.flash_attn && !tiered_direct) {
-        const int64_t row_width = kpool * n_top_pool;
+        const int64_t n_tail    = kpool - 1;
+        const int64_t row_width = kpool * n_top_pool + n_tail;
 
         // Per-token F16 mask [row_width, 1, 1, n_tokens] matching kv_rows for ggml_flash_attn_ext_rows:
-        // visible pools (score >= 0) -> 0.0f, invisible pools (score == -inf) -> -INFINITY.
+        // visible pools (score >= 0) -> 0.0f, invisible pools (score == -inf) -> -INFINITY;
+        // live tail cells (tail_idx < n_kv) -> 0.0f, sentinel tail cells (tail_idx >= n_kv) -> -INFINITY.
         ggml_tensor * top_score     = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k);
         ggml_tensor * pool_mask_sel = ggml_clamp(ctx0, top_score, -INFINITY, 0.0f);
         pool_mask_sel = ggml_repeat_4d(ctx0, pool_mask_sel, kpool, n_top_pool, n_tokens, 1);
-        pool_mask_sel = ggml_reshape_4d(ctx0, pool_mask_sel, row_width, 1, 1, n_tokens);
-        ggml_tensor * sel_tiered = ggml_cast(ctx0, pool_mask_sel, GGML_TYPE_F16);
+        pool_mask_sel = ggml_reshape_2d(ctx0, pool_mask_sel, kpool * n_top_pool, n_tokens);
+
+        ggml_tensor * mask_sel = pool_mask_sel;
+        if (n_tail > 0) {
+            ggml_tensor * live_tail = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);
+            live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_tail, -1.0f, (float) inp_kpool->n_kv), 0.0f, 1.0f);
+            // -131072.0f overflows F16 cleanly to -INFINITY without 0 * (-inf) NaN
+            ggml_tensor * tail_mask_sel = ggml_scale_bias(ctx0, live_tail, 131072.0f, -131072.0f);
+            mask_sel = ggml_concat(ctx0, pool_mask_sel, tail_mask_sel, 0);
+        }
+
+        mask_sel = ggml_reshape_4d(ctx0, mask_sel, row_width, 1, 1, n_tokens);
+        ggml_tensor * sel_tiered = ggml_cast(ctx0, mask_sel, GGML_TYPE_F16);
         cb(sel_tiered, "indexer_sel", il);
 
         return sel_tiered;
@@ -1269,7 +1282,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         int64_t                   n_sel,
         float                     kq_scale,
         int                       il,
-        ggml_tensor *             top_k) {
+        ggml_tensor *             top_k,
+        const llm_graph_input_kpool * inp_kpool) {
     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
     // has already scored with its own query in build_qsa_sel, so the selection is unaffected.
     if (inp->self_k_rot[il]) {
@@ -1366,7 +1380,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         rows_host = tiered_kv->get_rows_host(il);
         GGML_ASSERT(rows_host != nullptr);
 
-        tiered_kv->register_layer_staging(il, rows_host, top_k, inp->get_k_idxs(), use_gpu_stage);
+        tiered_kv->register_layer_staging(
+                il,
+                rows_host,
+                top_k,
+                inp->get_k_idxs(),
+                use_gpu_stage,
+                inp_kpool ? inp_kpool->pool_idxs : nullptr,
+                inp_kpool ? inp_kpool->tail_idxs : nullptr,
+                sel,
+                inp_kpool ? inp_kpool->n_kv : 0);
+
+        // Ensure sel_tiered is evaluated in an earlier split before trigger runs stage_qsa_layer(),
+        // so any VRAM-overflow mask patches applied in stage_qsa_layer() are not overwritten.
+        ggml_build_forward_expand(gf, sel);
 
         // Empty GET_ROWS trigger right after cpy_k/cpy_v (before build_attn_mha) so CPU KV writes
         // complete before sched_copy_experts stages cold 4-token blocks into VRAM.
@@ -1585,7 +1612,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
     if (sel) {
-        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, cache_il, qsa_top_k);
+        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, cache_il, qsa_top_k, inp_kpool);
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr,

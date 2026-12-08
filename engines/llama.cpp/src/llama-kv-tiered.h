@@ -81,9 +81,13 @@ public:
     void register_layer_staging(
             int32_t             il,
             ggml_tensor       * qsa_kv_rows_host,
-            const ggml_tensor * top_k_tensor  = nullptr,
-            const ggml_tensor * k_idxs_tensor = nullptr,
-            bool                gpu_staged    = false);
+            const ggml_tensor * top_k_tensor     = nullptr,
+            const ggml_tensor * k_idxs_tensor    = nullptr,
+            bool                gpu_staged       = false,
+            const ggml_tensor * pool_idxs_tensor = nullptr,
+            const ggml_tensor * tail_idxs_tensor = nullptr,
+            ggml_tensor       * sel_tensor       = nullptr,
+            uint32_t            n_kv             = 0);
 
     // D2Hs top_k into pinned host memory, deduplicates selected 4-token pool IDs, gathers any
     // cold misses from Tier 1/2 into the 16 MiB pinned bounce ring, uploads them into
@@ -156,10 +160,14 @@ private:
         uint32_t             clock_hand = 0;
 
         // Staging bindings for scheduler copy-callback dispatch
-        ggml_tensor       * rows_host   = nullptr;
-        const ggml_tensor * last_top_k  = nullptr;
-        const ggml_tensor * last_k_idxs = nullptr;
-        bool                gpu_staged  = false;
+        ggml_tensor       * rows_host      = nullptr;
+        const ggml_tensor * last_top_k     = nullptr;
+        const ggml_tensor * last_k_idxs    = nullptr;
+        const ggml_tensor * last_pool_idxs = nullptr;
+        const ggml_tensor * last_tail_idxs = nullptr;
+        ggml_tensor       * last_sel       = nullptr;
+        uint32_t            last_n_kv      = 0;
+        bool                gpu_staged     = false;
     };
 
     const llama_kv_cache * mem_attn = nullptr;
@@ -212,6 +220,8 @@ private:
     std::vector<int32_t>  unique_pools;
     std::vector<int32_t>  cold_pools;
     std::vector<std::pair<int32_t, int32_t>> cold_assignments; // (vram_slot, block_id)
+    std::vector<size_t>      unstaged_mask_positions;
+    std::vector<ggml_fp16_t> sel_patch_scratch;
 
     llama_kv_tiered_stats stats;
 
