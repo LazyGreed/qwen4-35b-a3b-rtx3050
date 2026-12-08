@@ -1683,6 +1683,8 @@ struct llama_model_dflash : public llama_model_base {
         llm_graph_input_attn_kv      * inp_attn      = nullptr;
         llm_graph_input_attn_kv_iswa * inp_attn_iswa = nullptr;
 
+        ggml_tensor * dflash2_vocab_map = nullptr;
+
         graph_base(const llm_graph_params & params);
 
         ggml_tensor * build_inject();

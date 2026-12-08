@@ -1191,6 +1191,13 @@ extern "C" {
     // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
     LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
 
+    // Set dynamic extra vocabulary token IDs (>= LLAMA_DFLASH2_VOCAB) for DFlash2 listed-vocab LM head.
+    // Pass n_ids == 0 or ids == NULL to clear.
+    LLAMA_API void llama_set_dflash2_dyn_vocab(
+            struct llama_context * ctx,
+            const llama_token    * ids,
+            int32_t                n_ids);
+
     // Select which appended NextN block the DECODER_MTP graph runs (offset past
     // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
     // chain multiple trained NextN heads. Default 0 (first head).

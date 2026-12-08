@@ -580,11 +580,40 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
             const char * v = std::getenv("LLAMA_DFLASH2_VOCAB");
             return v ? std::max<int64_t>(0, std::atoll(v)) : 0;
         }();
+        static const int64_t df2_dyn_rows_env = []() -> int64_t {
+            const char * v = std::getenv("LLAMA_DFLASH2_DYN_ROWS");
+            return v ? std::clamp<int64_t>(std::atoll(v), 0, 4096) : 1024;
+        }();
         if (model.dflash_selector_hidden && !model.d2t && df2_vocab_cap > 0 && df2_vocab_cap < output->ne[1]) {
             // Zero-copy frequency-ordered prefix view of target's output.weight (Qwen BPE 0..N-1)
-            output = ggml_view_2d(ctx0, output, output->ne[0], df2_vocab_cap, output->nb[1], 0);
+            ggml_tensor * output_base = ggml_view_2d(ctx0, output, output->ne[0], df2_vocab_cap, output->nb[1], 0);
+            ggml_tensor * logits_base = build_lora_mm(output_base, cur);
+            const int64_t df2_dyn_rows = std::min<int64_t>(df2_dyn_rows_env, output->ne[1] - df2_vocab_cap);
+            if (df2_dyn_rows > 0 && dflash2_dyn_ids != nullptr) {
+                auto inp = std::make_unique<llm_graph_input_dflash2_vocab>(df2_vocab_cap, df2_dyn_rows, dflash2_dyn_ids);
+                inp->dyn_ids   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, df2_dyn_rows);
+                inp->dyn_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, df2_dyn_rows, 1);
+                inp->vocab_map = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, df2_vocab_cap + df2_dyn_rows);
+                ggml_set_input(inp->dyn_ids);
+                ggml_set_input(inp->dyn_mask);
+                ggml_set_input(inp->vocab_map);
+
+                ggml_tensor * dyn_ids  = inp->dyn_ids;
+                ggml_tensor * dyn_mask = inp->dyn_mask;
+                dflash2_vocab_map      = inp->vocab_map;
+                res->add_input(std::move(inp));
+
+                // Gather <= 1,024 dynamic special + context rows from output.weight and score them
+                ggml_tensor * output_dyn = ggml_get_rows(ctx0, output, dyn_ids);
+                ggml_tensor * logits_dyn = ggml_mul_mat(ctx0, output_dyn, cur);
+                logits_dyn = ggml_add(ctx0, logits_dyn, dyn_mask);
+                cur = ggml_concat(ctx0, logits_base, logits_dyn, 0);
+            } else {
+                cur = logits_base;
+            }
+        } else {
+            cur = build_lora_mm(output, cur);
         }
-        cur = build_lora_mm(output, cur);
     }
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary

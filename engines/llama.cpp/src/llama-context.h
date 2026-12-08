@@ -123,6 +123,7 @@ struct llama_context {
 
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
+    void set_dflash2_dyn_vocab(const llama_token * ids, int32_t n_ids);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
 
@@ -510,6 +511,9 @@ private:
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
 
     bool has_evaluated_once = false;
+
+    // Basalt #4: per-step dynamic extra vocab token IDs (>= LLAMA_DFLASH2_VOCAB) for DFlash2 LM head
+    std::vector<int32_t> dflash2_dyn_ids;
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;

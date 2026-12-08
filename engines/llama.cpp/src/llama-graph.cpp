@@ -400,6 +400,41 @@ bool llm_graph_input_out_ids::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+void llm_graph_input_dflash2_vocab::set_input(const llama_ubatch * /*ubatch*/) {
+    GGML_ASSERT(dyn_ids && dyn_mask && vocab_map && src_ids);
+
+    const int64_t n_active = std::min<int64_t>(n_dyn, (int64_t) src_ids->size());
+
+    std::vector<int32_t> host_ids((size_t) n_dyn, 0);
+    std::vector<float>   host_mask((size_t) n_dyn, -1e30f);
+    for (int64_t i = 0; i < n_active; ++i) {
+        host_ids[(size_t) i]  = (*src_ids)[(size_t) i];
+        host_mask[(size_t) i] = 0.0f;
+    }
+
+    ggml_backend_tensor_set(dyn_ids,  host_ids.data(),  0, (size_t) n_dyn * sizeof(int32_t));
+    ggml_backend_tensor_set(dyn_mask, host_mask.data(), 0, (size_t) n_dyn * sizeof(float));
+
+    if (!base_initialized) {
+        std::vector<int32_t> base_ids((size_t) n_base);
+        for (int64_t i = 0; i < n_base; ++i) {
+            base_ids[(size_t) i] = (int32_t) i;
+        }
+        ggml_backend_tensor_set(vocab_map, base_ids.data(), 0, (size_t) n_base * sizeof(int32_t));
+        base_initialized = true;
+    }
+    ggml_backend_tensor_set(vocab_map, host_ids.data(),
+            (size_t) n_base * sizeof(int32_t), (size_t) n_dyn * sizeof(int32_t));
+}
+
+bool llm_graph_input_dflash2_vocab::can_reuse(const llm_graph_params & params) {
+    if (params.dflash2_dyn_ids == nullptr) {
+        return false;
+    }
+    src_ids = params.dflash2_dyn_ids;
+    return true;
+}
+
 void llm_graph_input_moe_ids::set_input(const llama_ubatch * ubatch) {
     GGML_ASSERT(ggml_backend_buffer_is_host(ids->buffer));
 
@@ -1803,6 +1838,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
     w_scales         (params.w_scales),
+    dflash2_dyn_ids  (params.dflash2_dyn_ids),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),

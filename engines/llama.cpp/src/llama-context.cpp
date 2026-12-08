@@ -1520,6 +1520,17 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
     }
 }
 
+void llama_context::set_dflash2_dyn_vocab(const llama_token * ids, int32_t n_ids) {
+    if (!ids || n_ids <= 0) {
+        dflash2_dyn_ids.clear();
+        return;
+    }
+    dflash2_dyn_ids.resize((size_t) n_ids);
+    for (int32_t i = 0; i < n_ids; ++i) {
+        dflash2_dyn_ids[(size_t) i] = (int32_t) ids[i];
+    }
+}
+
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
 
@@ -3232,6 +3243,7 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
+        /*.dflash2_dyn_ids =*/ &dflash2_dyn_ids,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -4977,6 +4989,10 @@ float * llama_get_embeddings_pool_span(llama_context * ctx, int32_t span) {
 
 void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
     ctx->set_embeddings_nextn(value, masked);
+}
+
+void llama_set_dflash2_dyn_vocab(llama_context * ctx, const llama_token * ids, int32_t n_ids) {
+    ctx->set_dflash2_dyn_vocab(ids, n_ids);
 }
 
 bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {

@@ -116,7 +116,7 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
 
 // DFlash2 selector: top-k candidates per block position plus the pairwise
 // transition scores, packed into the nextn output slot for the CPU-side walk.
-static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens) {
+static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, ggml_tensor * vocab_map) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -140,10 +140,16 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
-    ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
+    ggml_tensor * raw_candidates = ggml_top_k(ctx0, res->t_logits, top_k);
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_logit_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_logit_tokens);
+            ggml_get_rows(ctx0, logits_rows, raw_candidates), top_k, n_logit_tokens);
+    ggml_tensor * candidates  = raw_candidates;
+    if (vocab_map) {
+        ggml_tensor * flat_raw = ggml_reshape_1d(ctx0, raw_candidates, top_k * n_logit_tokens);
+        ggml_tensor * flat_tok = ggml_get_rows(ctx0, vocab_map, flat_raw);
+        candidates = ggml_reshape_2d(ctx0, flat_tok, top_k, n_logit_tokens);
+    }
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
     // Everything below indexes [.., n_active, n_blocks]: the block
@@ -240,7 +246,7 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
         build_logits(cur);
     }
 
-    build_dflash2_selector(*this, model, inp_tokens);
+    build_dflash2_selector(*this, model, inp_tokens, dflash2_vocab_map);
     if (res->t_logits && res->t_logits->ne[0] < (int64_t) model.vocab.n_tokens()) {
         res->t_logits = nullptr;
     }

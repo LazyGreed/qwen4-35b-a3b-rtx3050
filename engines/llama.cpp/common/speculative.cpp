@@ -1660,12 +1660,63 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     bool    hybrid_copy_override  = false;
     int32_t hybrid_copy_max       =  7;
 
+    // Basalt #4: DFlash2 listed draft vocab (0..df2_vocab_cap-1) + up to df2_dyn_rows dynamic context rows
+    int32_t               df2_vocab_cap = 0;
+    int32_t               df2_dyn_rows  = 1024;
+    int32_t               df2_n_vocab   = 0;
+    std::vector<int32_t>  df2_static_extra_ids;
+    std::vector<int32_t>  df2_dyn_ids_buf;
+    std::vector<uint32_t> df2_seen_gen;
+    uint32_t              df2_gen_epoch = 0;
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         ecospec_enabled = std::getenv("LLAMA_ECOSPEC") != nullptr;
         hybrid_copy_enabled = std::getenv("LLAMA_HYBRID_COPY") != nullptr;
+        if (const char * v = std::getenv("LLAMA_DFLASH2_VOCAB")) {
+            df2_vocab_cap = std::max(0, std::atoi(v));
+        }
+        if (const char * v = std::getenv("LLAMA_DFLASH2_DYN_ROWS")) {
+            df2_dyn_rows = std::clamp(std::atoi(v), 0, 4096);
+        }
+        if (df2_vocab_cap > 0 && df2_dyn_rows > 0) {
+            const llama_model * model_dft = llama_get_model(this->params.ctx_dft);
+            const llama_vocab * vocab     = llama_model_get_vocab(model_dft);
+            df2_n_vocab = llama_vocab_n_tokens(vocab);
+            if (df2_vocab_cap < df2_n_vocab) {
+                df2_seen_gen.assign((size_t) df2_n_vocab, 0);
+                // Always include control/special tokens >= df2_vocab_cap (<|im_end|>, </think>, <tool_call>, ...)
+                for (int32_t tid = df2_vocab_cap; tid < df2_n_vocab; ++tid) {
+                    if (llama_vocab_is_control(vocab, (llama_token) tid)) {
+                        df2_static_extra_ids.push_back(tid);
+                    }
+                }
+                // Optional extra listed token IDs file (one integer token ID per line, e.g. Basalt qwen4-mtp.txt)
+                if (const char * list_path = std::getenv("LLAMA_DFLASH2_VOCAB_LIST")) {
+                    std::ifstream fin(list_path);
+                    int32_t tid = -1;
+                    while (fin >> tid) {
+                        if (tid >= df2_vocab_cap && tid < df2_n_vocab) {
+                            if (std::find(df2_static_extra_ids.begin(), df2_static_extra_ids.end(), tid) == df2_static_extra_ids.end()) {
+                                df2_static_extra_ids.push_back(tid);
+                            }
+                        }
+                    }
+                }
+                if ((int32_t) df2_static_extra_ids.size() > df2_dyn_rows) {
+                    df2_static_extra_ids.resize((size_t) df2_dyn_rows);
+                }
+                df2_dyn_ids_buf.reserve((size_t) df2_dyn_rows);
+                llama_set_dflash2_dyn_vocab(this->params.ctx_dft,
+                        df2_static_extra_ids.data(), (int32_t) df2_static_extra_ids.size());
+                LOG_INF("%s: DFlash2 listed vocab enabled (base=%d, dyn_rows=%d, static_extra=%zu)\n",
+                        __func__, df2_vocab_cap, df2_dyn_rows, df2_static_extra_ids.size());
+            } else {
+                df2_vocab_cap = 0;
+            }
+        }
         if (hybrid_copy_enabled) {
             if (const char * v = std::getenv("LLAMA_HYBRID_COPY_MAX")) {
                 hybrid_copy_max      = std::clamp(std::atoi(v), 4, 16);
@@ -1784,6 +1835,41 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
         if (batch.size() == 0) {
             return;
+        }
+
+        // Basalt #4: populate up to df2_dyn_rows unique special + recent context token IDs >= df2_vocab_cap
+        if (df2_vocab_cap > 0 && df2_dyn_rows > 0) {
+            if (++df2_gen_epoch == 0) {
+                std::fill(df2_seen_gen.begin(), df2_seen_gen.end(), 0);
+                df2_gen_epoch = 1;
+            }
+            df2_dyn_ids_buf.clear();
+            auto push_dyn = [&](llama_token tid) {
+                if (tid >= df2_vocab_cap && tid < df2_n_vocab && (int32_t) df2_dyn_ids_buf.size() < df2_dyn_rows) {
+                    if (df2_seen_gen[(size_t) tid] != df2_gen_epoch) {
+                        df2_seen_gen[(size_t) tid] = df2_gen_epoch;
+                        df2_dyn_ids_buf.push_back((int32_t) tid);
+                    }
+                }
+            };
+            for (int32_t tid : df2_static_extra_ids) {
+                push_dyn((llama_token) tid);
+            }
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq && (int32_t) df2_dyn_ids_buf.size() < df2_dyn_rows; ++seq_id) {
+                if (i_block_beg[seq_id] < 0) {
+                    continue;
+                }
+                const auto & dp = dparams[seq_id];
+                push_dyn(dp.id_last);
+                if (dp.prompt) {
+                    const auto & pr = *dp.prompt;
+                    const int64_t beg = std::max<int64_t>(0, (int64_t) pr.size() - 16384);
+                    for (int64_t j = (int64_t) pr.size() - 1; j >= beg && (int32_t) df2_dyn_ids_buf.size() < df2_dyn_rows; --j) {
+                        push_dyn(pr[(size_t) j]);
+                    }
+                }
+            }
+            llama_set_dflash2_dyn_vocab(ctx_dft, df2_dyn_ids_buf.data(), (int32_t) df2_dyn_ids_buf.size());
         }
 
         // decode all sequence's noise block in a single batch

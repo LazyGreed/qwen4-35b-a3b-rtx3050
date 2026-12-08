@@ -268,6 +268,27 @@ public:
     const uint32_t n_outputs;
 };
 
+// Basalt #4: fixed-shape dynamic context rows + row->token_id map for DFlash2 listed-vocab LM head
+class llm_graph_input_dflash2_vocab : public llm_graph_input_i {
+public:
+    llm_graph_input_dflash2_vocab(int64_t n_base, int64_t n_dyn, const std::vector<int32_t> * src_ids)
+        : n_base(n_base), n_dyn(n_dyn), src_ids(src_ids) {}
+    virtual ~llm_graph_input_dflash2_vocab() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * dyn_ids   = nullptr; // I32 [n_dyn]
+    ggml_tensor * dyn_mask  = nullptr; // F32 [n_dyn, 1] (0.0f active, -1e30f pad)
+    ggml_tensor * vocab_map = nullptr; // I32 [1, n_base + n_dyn]
+
+    const int64_t n_base;
+    const int64_t n_dyn;
+    const std::vector<int32_t> * src_ids = nullptr;
+    bool base_initialized = false;
+};
+
 // random expert ids for the MoE GEMMs, for benchmarks only (env: LLAMA_MOE_RANDOM_ROUTING)
 class llm_graph_input_moe_ids : public llm_graph_input_i {
 public:
@@ -897,6 +918,7 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
+    const std::vector<int32_t> * dflash2_dyn_ids = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1176,6 +1198,7 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
     const llama_weight_scales * w_scales;
+    const std::vector<int32_t> * dflash2_dyn_ids;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
