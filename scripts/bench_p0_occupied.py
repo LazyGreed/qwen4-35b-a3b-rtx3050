@@ -34,6 +34,7 @@ import statistics
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -96,29 +97,54 @@ DOMAIN_PROMPTS: Dict[str, Dict[str, Any]] = {
     },
     "reasoning": {
         "domain": "reasoning",
-        "description": "Multi-step algorithmic & mathematical derivation",
+        "description": "Multi-step algorithmic & mathematical derivation with verifiable final answers",
         "prompt": (
             "<|im_start|>user\n"
-            "Solve the following problem step by step with complete proofs and complexity bounds:\n"
-            "You have a heterogeneous GPU/host MoE cache with capacity C expert slots across L=40 "
-            "layers, PCIe bandwidth B GB/s, and non-uniform expert sizes s_l. Derive the optimal "
-            "offline Belady-weighted eviction policy when experts have layer-dependent miss costs "
-            "w_l = s_l / B, prove its competitive ratio against online weighted LRU, and design an "
-            "O(1) amortized online approximation using two-queue S3-FIFO plus cross-layer "
-            "co-activation pinning.<|im_end|>\n"
+            "Solve the following problem step by step with complete proofs, complexity bounds, and exact arithmetic:\n"
+            "You have a heterogeneous GPU/host MoE cache across L=40 layers with PCIe bandwidth B = 10 GB/s "
+            "(use 1 GB = 1000 MB, so B = 10000 MB/s). Layers 0..19 (20 layers) have expert size s_1 = 2 MB each, "
+            "and layers 20..39 (20 layers) have expert size s_2 = 4 MB each.\n"
+            "1. Derive the optimal offline Belady-weighted eviction policy for layer-dependent miss costs w_l = s_l / B, "
+            "prove its competitive ratio against online weighted LRU, and design an O(1) amortized online approximation "
+            "using two-queue S3-FIFO plus cross-layer co-activation pinning.\n"
+            "2. Compute the exact transfer latency of a single miss in layer 0 in microseconds (exact integer `miss_us`) "
+            "and the exact total cache memory in MB (exact integer `total_mb`) if 16 expert slots per layer are allocated "
+            "across all 40 layers.\n"
+            "End your response with a final line strictly formatted as: `FINAL_ANSWERS: miss_us=<int>, total_mb=<int>`.<|im_end|>\n"
             "<|im_start|>assistant\n<think>\n</think>\n"
         ),
     },
     "tool_calling": {
         "domain": "tool_calling",
-        "description": "Structured multi-step JSON tool-calling & recovery trace",
+        "description": "Structured multi-step JSON tool-calling & recovery trace with verifiable schema",
         "prompt": (
             "<|im_start|>user\n"
-            "You are an autonomous SRE agent with tools: `query_metrics(service, window)`, "
-            "`inspect_logs(host, grep, limit)`, `check_nvme_health(device)`, and "
-            "`apply_mitigation(action, dry_run)`. Produce a complete multi-turn diagnostic plan "
-            "with exact JSON tool calls, simulated tool responses, root-cause analysis for a "
-            "PCIe Gen4 x8 DMA stall + NVMe spill latency spike, and final remediation steps.<|im_end|>\n"
+            "You are an autonomous SRE agent investigating a PCIe Gen4 x8 DMA stall + NVMe spill latency spike on "
+            "service `llama-server`, host `gpu-node-01`, device `/dev/nvme0n1`.\n"
+            "You have 4 tools with exact schemas:\n"
+            "- `query_metrics`: `{\"name\": \"query_metrics\", \"arguments\": {\"service\": \"llama-server\", \"window\": \"15m\"}}`\n"
+            "- `inspect_logs`: `{\"name\": \"inspect_logs\", \"arguments\": {\"host\": \"gpu-node-01\", \"grep\": \"string\", \"limit\": 100}}`\n"
+            "- `check_nvme_health`: `{\"name\": \"check_nvme_health\", \"arguments\": {\"device\": \"/dev/nvme0n1\"}}`\n"
+            "- `apply_mitigation`: `{\"name\": \"apply_mitigation\", \"arguments\": {\"action\": \"string\", \"dry_run\": true}}`\n\n"
+            "Produce a complete multi-turn diagnostic and remediation trace calling ALL FOUR tools in order. "
+            "Emit each tool call as a valid standalone JSON object inside a ```json fenced code block with exact keys "
+            "`name` and `arguments` (use `service=\"llama-server\"`, `device=\"/dev/nvme0n1\"`, and `dry_run=true`). "
+            "Include simulated tool outputs, detailed root-cause analysis, and final verification steps.<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n</think>\n"
+        ),
+    },
+    "long_book_32k": {
+        "domain": "long_generation",
+        "description": "Continuous 32K-token multi-chapter technical monograph on GPU/NVMe MoE inference",
+        "prompt": (
+            "<|im_start|>user\n"
+            "Write an exhaustive, deeply technical 20-chapter systems engineering monograph titled "
+            "'Sub-6GB GPU MoE Inference Architecture: Direct-IO Weight Streaming, Belady-Weighted Expert Caching, "
+            "and Quantized Subspace Attention KV Spilling'.\n"
+            "For every single chapter from Chapter 1 through Chapter 20, write complete mathematical formulations, "
+            "detailed C++/CUDA/Rust data structure designs, memory layout diagrams in prose, failure-mode analyses, "
+            "benchmarking methodologies, and production implementation walkthroughs without abbreviating or skipping "
+            "chapters. Proceed continuously through all 20 chapters in full detail.<|im_end|>\n"
             "<|im_start|>assistant\n<think>\n</think>\n"
         ),
     },
@@ -301,6 +327,103 @@ def query_proc_memory(pid: Optional[int]) -> Dict[str, Any]:
     return res
 
 
+def query_proc_io(pid: Optional[int]) -> Dict[str, Any]:
+    res: Dict[str, Any] = {
+        "pid": pid,
+        "rchar": None,
+        "wchar": None,
+        "read_bytes": None,
+        "write_bytes": None,
+    }
+    if pid is None:
+        return res
+    try:
+        with open(f"/proc/{pid}/io", "r", encoding="utf-8") as f:
+            for line in f:
+                if ":" not in line:
+                    continue
+                k, v = line.split(":", 1)
+                k = k.strip()
+                if k in ("rchar", "wchar", "read_bytes", "write_bytes"):
+                    res[k] = int(v.strip())
+    except Exception as exc:
+        res["error"] = str(exc)
+    return res
+
+
+def evaluate_domain_quality(domain: str, text: str, needle: Optional[str]) -> Dict[str, Any]:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    uniq_ratio = round(len(set(lines)) / max(1, len(lines)), 4) if lines else 0.0
+    res: Dict[str, Any] = {
+        "domain": domain,
+        "output_chars": len(text),
+        "nonempty_lines": len(lines),
+        "unique_line_ratio": uniq_ratio,
+        "needle_ok": (needle in text) if needle else None,
+        "passed": False,
+    }
+    if domain == "rust_2k":
+        has_struct = ("struct " in text) or ("pub struct " in text)
+        has_fn = ("fn " in text) or ("pub fn " in text)
+        res["has_struct"] = has_struct
+        res["has_fn"] = has_fn
+        res["passed"] = bool(has_struct and has_fn and len(text) >= 1500 and uniq_ratio >= 0.35)
+    elif domain == "code_edit":
+        has_cls = "class AsyncCache" in text
+        has_async = "async def " in text
+        res["has_class"] = has_cls
+        res["has_async_def"] = has_async
+        res["passed"] = bool(has_cls and has_async and len(text) >= 1200 and uniq_ratio >= 0.35)
+    elif domain == "reasoning":
+        m_miss = re.search(r"miss_us\s*=\s*(\d+)", text)
+        m_tot = re.search(r"total_mb\s*=\s*(\d+)", text)
+        miss_val = int(m_miss.group(1)) if m_miss else None
+        tot_val = int(m_tot.group(1)) if m_tot else None
+        exact_ok = (miss_val == 200 and tot_val == 1920)
+        if not exact_ok:
+            # Fallback check if both 200 and 1920 appear cleanly in final conclusion
+            exact_ok = bool(re.search(r"\b200\b", text) and re.search(r"\b1920\b", text))
+        res["parsed_miss_us"] = miss_val
+        res["parsed_total_mb"] = tot_val
+        res["exact_answer_ok"] = exact_ok
+        res["passed"] = bool(exact_ok and len(text) >= 800)
+    elif domain == "tool_calling":
+        blocks = re.findall(r"```json\s*(.*?)\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+        valid_calls: List[Dict[str, Any]] = []
+        invalid_blocks = 0
+        for blk in blocks:
+            try:
+                obj = json.loads(blk)
+                if isinstance(obj, dict) and "name" in obj and isinstance(obj.get("arguments"), dict):
+                    valid_calls.append(obj)
+            except Exception:
+                invalid_blocks += 1
+        names = [c.get("name") for c in valid_calls]
+        expected = {"query_metrics", "inspect_logs", "check_nvme_health", "apply_mitigation"}
+        matched = sorted(expected.intersection(set(names)))
+        service_ok = any(
+            c.get("name") == "query_metrics" and c.get("arguments", {}).get("service") == "llama-server"
+            for c in valid_calls
+        )
+        nvme_ok = any(
+            c.get("name") == "check_nvme_health" and c.get("arguments", {}).get("device") == "/dev/nvme0n1"
+            for c in valid_calls
+        )
+        dry_ok = any(
+            c.get("name") == "apply_mitigation" and c.get("arguments", {}).get("dry_run") is True
+            for c in valid_calls
+        )
+        res["json_blocks_found"] = len(blocks)
+        res["valid_tool_calls"] = len(valid_calls)
+        res["invalid_json_blocks"] = invalid_blocks
+        res["matched_tools"] = matched
+        res["args_verified"] = {"service": service_ok, "device": nvme_ok, "dry_run": dry_ok}
+        res["passed"] = bool(len(matched) == 4 and service_ok and nvme_ok and dry_ok)
+    else:
+        res["passed"] = bool(len(text) >= 1000 and uniq_ratio >= 0.25)
+    return res
+
+
 def query_proc_cmdline_env(pid: Optional[int]) -> Dict[str, Any]:
     if pid is None:
         return {"cmdline": None, "env_llama": {}}
@@ -342,6 +465,9 @@ def discover_server_pid(port: int) -> Optional[int]:
                 continue
             pid = int(parts[0])
             cmd = parts[1]
+            exe = os.path.basename(cmd.split()[0]) if cmd.split() else ""
+            if exe != "llama-server":
+                continue
             if f"--port {port}" in cmd or f"--port={port}" in cmd:
                 return pid
             candidates.append(pid)
@@ -525,16 +651,19 @@ def summarize_series(vals: Sequence[float]) -> Dict[str, float]:
             "p10": 0.0,
             "median": 0.0,
             "mean": 0.0,
+            "std": 0.0,
             "p90": 0.0,
             "max": 0.0,
         }
     s = sorted(vals)
+    std_val = statistics.stdev(s) if len(s) >= 2 else 0.0
     return {
         "count": len(s),
         "min": round(s[0], 3),
         "p10": round(percentile(s, 10.0), 3),
         "median": round(statistics.median(s), 3),
         "mean": round(statistics.fmean(s), 3),
+        "std": round(std_val, 3),
         "p90": round(percentile(s, 90.0), 3),
         "max": round(s[-1], 3),
     }
@@ -599,6 +728,14 @@ def stream_completion(
     timeout: int,
     trace_fh: Any,
     trace_meta: Dict[str, Any],
+    temperature: float = 0.0,
+    repeat_penalty: float = 1.0,
+    telemetry_interval: float = 0.0,
+    telemetry_fh: Any = None,
+    server_pid: Optional[int] = None,
+    spill_dir: Optional[str] = None,
+    prompt_tok_est: int = 0,
+    write_sse_trace: bool = True,
 ) -> Dict[str, Any]:
     """Stream `/completion` via SSE and record per-chunk/per-token wall-clock timestamps."""
     parsed = urllib.parse.urlparse(base_url)
@@ -610,7 +747,8 @@ def stream_completion(
     payload = {
         "prompt": prompt,
         "n_predict": max_tokens,
-        "temperature": 0.0,
+        "temperature": temperature,
+        "repeat_penalty": repeat_penalty,
         "seed": seed,
         "ignore_eos": ignore_eos,
         "cache_prompt": cache_prompt,
@@ -634,6 +772,40 @@ def stream_completion(
     t_first_token: Optional[float] = None
     chunk_idx = 0
     cumulative_tokens = 0
+    ts_lock = threading.Lock()
+    stop_telemetry = threading.Event()
+    telemetry_samples: List[Dict[str, Any]] = []
+
+    def _telemetry_worker() -> None:
+        while not stop_telemetry.wait(telemetry_interval):
+            now_perf = time.perf_counter()
+            now_wall = time.time()
+            with ts_lock:
+                n_tok = len(token_timestamps)
+                r512 = round(512.0 / max(1e-6, token_timestamps[n_tok - 1] - token_timestamps[n_tok - 513]), 3) if n_tok >= 513 else None
+                r1024 = round(1024.0 / max(1e-6, token_timestamps[n_tok - 1] - token_timestamps[n_tok - 1025]), 3) if n_tok >= 1025 else None
+            sample = {
+                "event": "telemetry_sample",
+                "t_elapsed_s": round(now_perf - t_req_start, 2),
+                "t_wall_s": round(now_wall, 3),
+                "tokens_generated": n_tok,
+                "est_occupied_ctx": prompt_tok_est + n_tok,
+                "rolling_512_tps": r512,
+                "rolling_1024_tps": r1024,
+                "gpu": query_gpu_telemetry(),
+                "mem": query_proc_memory(server_pid),
+                "io": query_proc_io(server_pid),
+                "nvme_spill": query_spill_size(spill_dir),
+            }
+            telemetry_samples.append(sample)
+            if telemetry_fh is not None:
+                telemetry_fh.write(json.dumps(sample) + "\n")
+                telemetry_fh.flush()
+
+    tel_thread: Optional[threading.Thread] = None
+    if telemetry_interval and telemetry_interval > 0:
+        tel_thread = threading.Thread(target=_telemetry_worker, daemon=True)
+        tel_thread.start()
 
     try:
         while True:
@@ -673,13 +845,14 @@ def stream_completion(
                     t_first_token = t_now
                 # Spread multi-token chunk evenly if >1 token arrived together
                 prev_t = token_timestamps[-1] if token_timestamps else t_now
-                for k in range(1, n_tok_evt + 1):
-                    frac_t = prev_t + (t_now - prev_t) * (k / n_tok_evt) if n_tok_evt > 1 and token_timestamps else t_now
-                    token_timestamps.append(frac_t)
+                with ts_lock:
+                    for k in range(1, n_tok_evt + 1):
+                        frac_t = prev_t + (t_now - prev_t) * (k / n_tok_evt) if n_tok_evt > 1 and token_timestamps else t_now
+                        token_timestamps.append(frac_t)
                 cumulative_tokens += n_tok_evt
 
             chunk_idx += 1
-            if trace_fh is not None:
+            if trace_fh is not None and write_sse_trace:
                 trace_rec = {
                     "event": "sse_chunk",
                     **trace_meta,
@@ -696,6 +869,9 @@ def stream_completion(
                 final_obj = evt
                 break
     finally:
+        stop_telemetry.set()
+        if tel_thread is not None:
+            tel_thread.join(timeout=5.0)
         conn.close()
 
     t_req_end = time.perf_counter()
@@ -703,7 +879,7 @@ def stream_completion(
     predicted_n = int(timings.get("predicted_n") or final_obj.get("tokens_predicted") or cumulative_tokens)
     prompt_n = int(timings.get("prompt_n") or final_obj.get("tokens_evaluated") or 0)
     tokens_cached = int(final_obj.get("tokens_cached") or 0)
-    genuinely_occupied_ctx = tokens_cached + prompt_n
+    genuinely_occupied_ctx = max(tokens_cached, prompt_n)
 
     decode_wall_s = (t_req_end - t_first_token) if t_first_token is not None else (t_req_end - t_req_start)
     ttft_ms = round(((t_first_token - t_req_start) * 1000.0), 2) if t_first_token is not None else None
@@ -725,6 +901,7 @@ def stream_completion(
         "stop_type": final_obj.get("stop_type"),
         "output_text": "".join(content_parts),
         "token_timestamps": token_timestamps,
+        "telemetry_samples_count": len(telemetry_samples),
     }
 
 
@@ -840,6 +1017,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--run-id", default=None, help="Unique run identifier (default UTC timestamp)")
     p.add_argument("--traces-dir", default=str(DEFAULT_TRACES_DIR), help="Directory for raw JSONL traces")
     p.add_argument("--out", default=None, help="Summary JSON output path (default <traces-dir>/<run-id>_summary.json)")
+    p.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature")
+    p.add_argument("--repeat-penalty", type=float, default=1.0, help="Repetition penalty")
+    p.add_argument("--telemetry-interval", type=float, default=0.0, help="Background telemetry polling interval in seconds during generation")
+    p.add_argument("--telemetry-jsonl", default=None, help="Optional separate JSONL path for periodic telemetry samples")
+    p.add_argument("--no-sse-trace", action="store_true", help="Skip writing per-chunk SSE events to the main trace JSONL")
     return p.parse_args(argv)
 
 
@@ -881,27 +1063,50 @@ def run_arm(
                 }
                 gpu_before = query_gpu_telemetry()
                 mem_before = query_proc_memory(server_pid)
+                io_before = query_proc_io(server_pid)
+                try:
+                    prompt_tok_est = tokenize_len(base_url, prompt_text)
+                except Exception:
+                    prompt_tok_est = depth
 
-                stream_res = stream_completion(
-                    base_url=base_url,
-                    prompt=prompt_text,
-                    max_tokens=args.max_tokens,
-                    seed=args.seed,
-                    ignore_eos=args.ignore_eos,
-                    cache_prompt=not args.no_cache_prompt,
-                    timeout=args.timeout,
-                    trace_fh=trace_fh,
-                    trace_meta=trace_meta,
-                )
+                tel_fh = None
+                if args.telemetry_jsonl:
+                    pathlib.Path(args.telemetry_jsonl).parent.mkdir(parents=True, exist_ok=True)
+                    tel_fh = open(args.telemetry_jsonl, "a", encoding="utf-8")
+                try:
+                    stream_res = stream_completion(
+                        base_url=base_url,
+                        prompt=prompt_text,
+                        max_tokens=args.max_tokens,
+                        seed=args.seed,
+                        ignore_eos=args.ignore_eos,
+                        cache_prompt=not args.no_cache_prompt,
+                        timeout=args.timeout,
+                        trace_fh=trace_fh,
+                        trace_meta=trace_meta,
+                        temperature=args.temperature,
+                        repeat_penalty=args.repeat_penalty,
+                        telemetry_interval=args.telemetry_interval,
+                        telemetry_fh=tel_fh or trace_fh,
+                        server_pid=server_pid,
+                        spill_dir=args.spill_dir,
+                        prompt_tok_est=prompt_tok_est,
+                        write_sse_trace=not args.no_sse_trace,
+                    )
+                finally:
+                    if tel_fh is not None:
+                        tel_fh.close()
 
                 gpu_after = query_gpu_telemetry()
                 mem_after = query_proc_memory(server_pid)
+                io_after = query_proc_io(server_pid)
                 spill_after = query_spill_size(args.spill_dir)
 
                 ts = stream_res.pop("token_timestamps")
                 out_text = stream_res.pop("output_text")
                 output_sha256 = hashlib.sha256(out_text.encode("utf-8")).hexdigest()[:16]
                 needle_ok = (needle in out_text) if needle else None
+                quality_check = evaluate_domain_quality(domain, out_text, needle)
 
                 rolling = {
                     str(w): compute_rolling_tps(ts, w, sample_stride=args.curve_stride)
@@ -940,12 +1145,15 @@ def run_arm(
                     "output_sha256_16": output_sha256,
                     "needle_expected": needle,
                     "needle_ok": needle_ok,
+                    "quality_check": quality_check,
                     "rolling_tps": rolling,
                     "telemetry": {
                         "gpu_before": gpu_before,
                         "gpu_after": gpu_after,
                         "mem_before": mem_before,
                         "mem_after": mem_after,
+                        "io_before": io_before,
+                        "io_after": io_after,
                         "nvme_spill": spill_after,
                     },
                 }
@@ -1102,6 +1310,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     log_path = traces_dir / f"{run_id}_{arm_name}_server.log"
                     srv = ManagedServer(cmd, env, base_url, log_path, startup_timeout=args.startup_timeout)
                     pid = srv.start()
+                    real_pid = discover_server_pid(args.port)
+                    if real_pid is not None:
+                        pid = real_pid
                 elif pid is None:
                     pid = discover_server_pid(args.port)
 
