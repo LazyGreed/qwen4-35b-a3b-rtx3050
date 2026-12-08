@@ -16,3 +16,4 @@ Technical guides, benchmark methodology, and engine architecture notes for Qwen4
 | **[research-qwen4-looped-mubit.md](research-qwen4-looped-mubit.md)** | Research | Analysis of Looped Qwen4 adapters and MubitLabs 512-fact sparse n-gram memory patches |
 | **[strata-techniques.md](strata-techniques.md)** | Engine Devs | MoE caching, Tiered 16K QSA KV + 256K NVMe spill, and Strata `0.1.75.1` external control (`3.77× / 3.01×` slower) |
 | **[project-centurion-roadmap.md](project-centurion-roadmap.md)** | Engine Devs | **Project Centurion:** Phase 3A/3B shipped (`62.65` `rust_2k` MTP record, `71.69` 256K / `36.42@96K` spill, calibrated `Heretic-v2` `56.37/70.54`) & Phase 4 roadmap |
+| **[project-lightcone.md](project-lightcone.md)** | Research / Engine Devs | **Project Lightcone:** Quantum-inspired classical inference optimization (`L1`–`L4`: dynamic spec, cross-layer MoE prefetch, async QSA KV prefetch, mixed-bit quant) |

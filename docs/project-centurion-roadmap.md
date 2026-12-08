@@ -76,7 +76,8 @@
 
 ---
 
-## 3. Immediate Next Action (Post-Phase 3A/3B)
+## 3. Immediate Next Action & Experimental Research (Post-Phase 3A/3B)
 
 1. Profile remaining `sm_86` kernel and `sync_wait` bottlenecks after Phase 3A/3B (`62.65` `rust_2k` MTP record, `71.69` 256K / `36.42@96K` spill, `85.18` peak).
 2. Evaluate **3C (SM 8.6 Kernel Fusion, Hot/Cold Mixed-Bit Experts & P/E-Core Hybrid Scheduling)** gated on held-out LCB v6 / BFCL v4 / `quality_check.py` parity.
+3. Explore **[Project Lightcone](project-lightcone.md)** (experimental quantum-inspired classical scheduling & quantization track: `L1` dynamic speculation depth, `L2` cross-layer MoE prefetch & future-cone eviction, `L3` 1-layer-ahead async QSA KV spill prefetch, and `L4` perturbation-amplification `IQ2_XS` mixed-bit allocation).
