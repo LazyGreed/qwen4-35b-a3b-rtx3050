@@ -73,6 +73,7 @@ python3 -u scripts/eval_lcb_v6.py --effort high --out benchmarks/lcb_v6_gsq_256k
 
 | Commit / Artifact | Model & Configuration | Ctx | Warm `tg` | `pp` | VRAM (Free) | Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| Post-cleanup clean build | `Slim2` + `DF2 Q4_0` (`dio`, `mc3136`, `KV_RES=8192`, `32K+1024`) | **128K** | **`68.48 / 91.48`** | — | `5,639 MiB` (`187`) | Clean build `[409/409]` PASS + `quality_check.py` **10/10 PASS**; **`91.48 tok/s`** code-edit peak (`80.4%` acc) |
 | `c15ca56` | `Slim2` + MTP `shared-Q2_K` (`mc2816`, `MTP_N_CTX=8192`, GDN `n_r>0`) + `IQ4_NL` PLE | **128K** | **`59.96 / 58.48`** *(+`4.40` PLE)* | — | `5,425 MiB` (`401`) | `-330 MiB` reclaimed; `IQ4_NL` PLE `38.15 → 10.73 GiB` (cos `0.9973–0.9976`, `VmPin=0`) |
 | `47adbf8` | `Slim2` + `DF2 Q4_0` (`-bs`, `ASYNC_SET_TENSOR`, `CHUNK_SIZE=0`, `FAST_REPLAY`, `mc2816`) | **128K** | **`68.49 / 67.55`** *(peak `70.56 / 71.69`)* | — | — | `+15.0%` `rust_2k` (`+4.95` from `-bs`); `MMF_DETERMINISTIC=1` hits `69.87 / 72.27` `code_edit` |
 | `b3c29b5` | `Slim2` + `DF2 Q4_0` (`mc2816`, `attn_mix.cur`, `32K+1024` DynCtx, DMA kick, `dio`) | **128K** | **`70.37 / 68.09`** *(peak `71.43 / 70.36`)* | — | `5,357 MiB` (`469`) | **All-time `rust_2k` record** (`dl=4.14`, `68.72%` acc) / `code_edit` (`dl=3.96`, `71.12%` acc) |
@@ -89,6 +90,9 @@ python3 -u scripts/eval_lcb_v6.py --effort high --out benchmarks/lcb_v6_gsq_256k
 
 Raw per-token and telemetry traces are archived under `benchmarks/traces/` (`p0_mtp_5trial.jsonl`, `p0_df2_5trial.jsonl`, `p4_32k_telemetry.jsonl`).
 
+- **Multidomain heuristic checks (`suite1_p1_l2a_validation.multidomain_0k`):** `rust_2k` and `spilled_32k` passed, whereas `multidomain_0k` recorded heuristic failures on `code_edit` (`has_class=false` on both `L2-A` OFF and ON), `reasoning` (`exact_answer_ok=false` on both OFF and ON), and `tool_calling` (`invalid_json_blocks=1` / `service=false` on `L2-A` ON).
+- **Post-cleanup clean build & regression:** After stripping `engines/llama.cpp/` and wiping `build/`, `./scripts/build.sh` completed `[409/409]` cleanly and `scripts/quality_check.py --no-thinking` (`128k-iq2s-dflash2`) passed **10/10** scored cases (`coding/merge_sorted`, `math/average_speed`, `tool/weather_paris`, `structured/person`, `needle@1024/{0.1,0.5,0.9}`, `needle@4096/{0.1,0.5,0.9}`).
+
 - **5-Trial Cold vs. Warm (`MTP shared-Q4_0 + L2-A`, `mc2560`, `rust_2k`):** Cold trial 1 `58.626 tok/s` → warm trials 2–5 median **`59.890 tok/s`** (range `58.581–60.861`, rolling-512 median `59.336` / peak `62.900`, VRAM peak `5,581 MiB`, `RssAnon` peak `1,728.61 MiB`).
 - **32,768-Token Continuous `DEV_MODE=1` Soak (`663.07 s`, `132` samples @ `5 s`):**
 
@@ -101,7 +105,7 @@ Raw per-token and telemetry traces are archived under `benchmarks/traces/` (`p0_
 
 ## 5. Genuinely Occupied Context Scaling (`16K`–`192K`)
 
-Measured on `Slim2 + DFlash2 Q4_0`, `L2-A`, `KV_RES=16K`, `256K` NVMe spill, `mc2816` (`-ncmoe 41`, `dio`), `512` committed output tokens per depth ([`benchmarks/occupied_context_sweep.json`](../benchmarks/occupied_context_sweep.json) + `a233df2`):
+Measured on `Slim2 + DFlash2 Q4_0`, `L2-A`, `KV_RES=16K`, `256K` NVMe spill, `mc2816` (`-ncmoe 41`, `dio`), `512` committed output tokens per depth ([`benchmarks/occupied_context_sweep.json`](../benchmarks/occupied_context_sweep.json)). **Note:** `benchmarks/occupied_context_sweep.json` still archives the pre-fix `192K` failure (`198,565` occ, `34.22 tok/s`, `needle_pass=false`); the `192K` row below reflects the post-`a233df2` verification run, and needle recall recovery at `192K` does **not** establish full-attention logit parity at `>16K` spill:
 
 | Target | Occupied Context | Sustained `tg` | Prefill `pp` | DF2 Acc | Needle Recall | VRAM Used / Free | `RssAnon` | Telemetry |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |

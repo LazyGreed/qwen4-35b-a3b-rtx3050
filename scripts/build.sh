@@ -15,6 +15,10 @@ cmake_args=(
     -DCMAKE_CUDA_ARCHITECTURES=86
     -DLLAMA_CURL=ON
     -DGGML_NATIVE=ON
+    -DLLAMA_BUILD_TESTS=OFF
+    -DLLAMA_BUILD_EXAMPLES=OFF
+    -DLLAMA_BUILD_APP=OFF
+    -DLLAMA_BUILD_HTML=OFF
 )
 # nvcc is memory hungry; 10 parallel jobs can OOM on a 20 GB machine
 JOBS=${JOBS:-8}

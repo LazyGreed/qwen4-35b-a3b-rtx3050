@@ -2,7 +2,7 @@
 
 # Qwen4-35B-A3B on a 6 GB Laptop GPU
 
-**55B-parameter hybrid GDN + QSA + MoE + Engram inference on an RTX 3050 Laptop 6 GB: 70.37 mean / 71.43 peak tok/s (`rust_2k`), 85.18 tok/s code-edit peak, zero-cliff 32K continuous decode, and 192K deep-spill needle recall.**
+**55B-parameter hybrid GDN + QSA + MoE + Engram inference on an RTX 3050 Laptop 6 GB: 70.37 mean / 71.43 peak tok/s (`rust_2k`), 91.48 tok/s code-edit peak, zero-cliff 32K continuous decode, and 192K deep-spill needle recall.**
 
 [![128K Decode](./docs/assets/badges/decode-128k.svg)](#benchmarks)
 [![256K Tiered](./docs/assets/badges/decode-256k.svg)](#benchmarks)
@@ -27,6 +27,7 @@ This repository packages a patched `engines/llama.cpp`, launch profiles, and ver
 
 | Configuration | Context | Decode (`tg`) | Prefill (`pp`) | vs. Base | Notes |
 | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`IQ2_S-Slim2` + `DF2 Q4_0`** (`dio`, `mc3136`, `KV_RES=8192`, `32K+1024`) | **128K** | **`68.48 / 91.48`** | — | **14.3×** | `rust_1k` (`59.6%` acc) / **code-edit peak** (`80.4%` acc, `5,639 / 187 MiB` free) |
 | **`IQ2_S-Slim2` + `DF2 Q4_0`** (`dio`, `mc2816`, `32K+1024` DynCtx) | **128K** | **`70.37 / 68.09`** *(peak `71.43 / 70.36`)* | — | **11.0×** | `rust_2k` (`dl=4.14`, `68.7%` acc, `5,357 MiB` VRAM) / `code_edit` (`dl=3.96`, `71.1%` acc) |
 | **`IQ2_S-Slim2` + `DF2 Q4_0`** (`-bs`, async H2D ring, fast graph replay) | **128K** | **`68.49 / 67.55`** *(peak `70.56 / 71.69`)* | — | **10.7×** | `GGML_CUDA_MMF_DETERMINISTIC=1` hits `69.87 / 72.27` `code_edit`; `IQ4_NL` PLE adds `+4.40 tok/s` warm `rust_2k` |
 | **`IQ2_S-Slim2` + `DF2 Q4_0`** (`dio`, `mc2528`, `VOCAB=32768`) | **128K** | **`85.18 tok/s`** | `422.5 tok/s` | **13.3×** | Code-edit peak (`n-max 7`) |
@@ -53,7 +54,7 @@ At `5,826 MiB` VRAM on `PCIe Gen4 x8`, `MoE sync_wait` (`21.7–32.5 ms/cyc`, ~6
 - **Speculative alignment (`attn_mix.cur` + dynamic draft vocab):** Tapping post-PLE `attn_mix.cur` instead of pre-PLE `hc_stream_mean` doubled DFlash2 mean accepted length (`2.21 → 4.14`, `+36.7%` TPS). Replacing static `32K` draft vocab truncation with `32K + 1,024` live context rows added `+4.0%` `rust_2k` and freed `16 MiB` VRAM.
 - **PCIe synchronization & cache scheduling:** Stream-specific MoE sync, `cudaStreamQuery` DMA flush, mapped-memory doorbell + SpinWait, 41-layer weighted ClassLRU + S3-FIFO + cross-layer future-cone eviction (`L2-A`, `-6.4%` `mb/cyc`), and `40×256` heat-profile warm-start (`profiles/slim2_40x256_heat.prof`).
 - **Ampere `sm_86` & lazy Engram reductions:** Backend sampling (`-bs`), 4 MiB pinned async H2D ring, fast-path multi-key CUDA graph replay, `LLAMA_MTP_N_CTX=8192` (`-330 MiB`), GDN `n_r > 0` write guard (`-30–60 MiB/step`), and `IQ4_NL` n-gram PLE quantization (`38.15 → 10.73 GiB`, cos `0.9973–0.9976`, `VmPin=0`).
-- **Three-tier QSA KV spill:** `16K` QSA KV stays in VRAM (`LLAMA_KV_RESIDENT=16384`), freeing VRAM for `2,816 MiB` of MoE cache while cold pages spill cleanly to host RAM / `btrfs nodatacow` NVMe with Tier-0 overflow `-INFINITY` masking (`192K` needle PASS).
+- **Three-tier QSA KV spill:** `16K` QSA KV stays in VRAM (`LLAMA_KV_RESIDENT=16384`), freeing VRAM for `2,816 MiB` of MoE cache while cold pages spill cleanly to host RAM / `btrfs nodatacow` NVMe with Tier-0 overflow `-INFINITY` masking (`192K` needle recall PASS; full-attention logit parity at `>16K` spill not yet established).
 
 See **[docs/architecture.md](docs/architecture.md)** for full mechanistic analysis, negative results, and open directions.
 
@@ -102,7 +103,7 @@ All profiles run `-t 8 -tb 12 --flash-attn on --load-mode mmap --lazy-mode on -n
 
 | Suite | `GSQ-RCO` (`Slim2`) | `Strata Compact` | Reference | Runner |
 | :--- | :---: | :---: | :--- | :--- |
-| **Quality Parity** | **6/6 PASS** (`PPL 1.930`; `Heretic-v2` `1.843`, `0/5` refusal) | — | `16K` / `96K` / `192K` deep-spill needle **PASS** | `scripts/quality_check.py` |
+| **Quality Parity** | **10/10 PASS** (`quality_check.py`, post-cleanup clean build; `Slim2` `PPL 1.930`; `Heretic-v2` `1.843`, `0/5` refusal) | — | `16K` / `96K` / `192K` needle recall **PASS** *(recall only; full-attention parity at >16K unverified)* | `scripts/quality_check.py` |
 | **BFCL v4** *(smoke)* | **100.0%** | **100.0%** | `82.1%` *(F16 n-gram)* | `scripts/bench_suite.py` |
 | **LiveCodeBench v6** *(smoke)* | **100.0%** | `50.0%` | `70.86%` BF16 · `71.24%` `IQ3_XXS` · `68.38%` `IQ2_S` | `scripts/eval_lcb_v6.py` |
 | **ContextBench** *(256K NIAH)* | **100.0%** | **100.0%** | — | `scripts/bench_suite.py` |
