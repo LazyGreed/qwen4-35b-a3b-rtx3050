@@ -59,19 +59,32 @@ All estimator state lives in tiny pinned CPU / scratch buffers (sub-megabyte foo
 
 Mechanisms are ordered strictly by **expected `sync_wait` / `mb/cyc` payoff** and **exactness**: lossless scheduling and prefetch mechanisms (`L1`–`L3`) come first; offline approximate quantization (`L4`) is strictly gated on held-out quality; low-ceiling ideas are explicitly deferred/rejected.
 
-### L1 — Lightcone-Spec *(Immediate · 100% Exact)*
+### L1 — Lightcone-Spec *(Tested · Rejected)*
 - **Target Bottleneck:** Speculative MoE PCIe thrash (`115 -> 188 MB/cyc`) during low-confidence verify batches vs. under-speculation on deterministic spans.
 - **Mechanism:** Dynamically adapt MTP / DFlash2 speculation depth `n_max ∈ {1..4}` per step using the shared influence estimator's **draft top-1/top-2 logit margin** combined with **recent routing stability**.
-  - On uncertain / high-entropy spans (narrow margin or unstable routing), clamp `n_max` down (`1–2`) to prevent rejected draft positions from pulling cold experts across PCIe (`115 -> 188 MB/cyc`).
-  - On high-confidence, stable spans (wide margin, steady router cone), expand `n_max` to `3–4+` to amortize a single PCIe MoE pass across more committed tokens.
-- **Exactness:** 100% exact target-model distribution (`sha256` greedy parity required).
+- **Measured Result (`Slim2 + MTP shared-Q4_0`, `mc2560`, `KV_RES=16K`, `dio`):**
+  - Control (`n_max=2`): `58.42 / 61.53 tok/s` (`rust_2k` / `code_edit`), `acc=78.26% / 81.38%`, `mb/cyc=113.88`, `sync_wait=26.15ms`.
+  - L1 Default (`n_max=4`): `57.45 / 57.83 tok/s` (`mb/cyc=101.00`, `avg_draft_k=1.776`) — regressed on both workloads.
+  - L1 Strict (`n_max=4`): `58.48 / 59.49 tok/s` (`mb/cyc=98.76`, `avg_draft_k=1.606`) — regressed on `code_edit`.
+  - L1 Balanced Strict (`n_max=3`): `60.50 / 60.01 tok/s` (`acc=89.44% / 92.78%`, `mb/cyc=100.3`) — mixed (`+2.08` on `rust_2k`, `-1.52` on `code_edit`) because clamping `n_max` to `1` cut mean committed length faster than PCIe savings paid back.
+- **Verdict:** **Rejected & reverted** — fixed `n_max=2` MTP already sits near the PCIe amortization optimum on RTX 3050 6 GB.
 
-### L2 — Lightcone-MoE *(Immediate · 100% Exact)*
-- **Target Bottleneck:** `21.7–32.5 ms` PCIe `MoE sync_wait` (~65% of step time).
-- **Mechanism:**
-  1. **Cross-Layer Expert Transition Predictor (`l -> l+1..l+3`):** Use lightweight empirical transition statistics conditioned on layer-$l$ router logits to issue speculative async H2D prefetches for layers `l+1..l+3` while layer `l` executes on `sm_86`.
-  2. **Future-Cone-Aware Cache Eviction:** Augment ClassLRU / S3-FIFO eviction scoring with predicted downstream reuse distance across the remaining layers and next-step cone, avoiding premature eviction of experts about to be re-activated.
-- **Exactness:** 100% exact math — mispredicted prefetches only waste spare PCIe slack (throttled if miss budget exceeds baseline); active experts are always verified identically.
+### L2 — Lightcone-MoE *(Implemented & Verified · **L2-A Accepted**, H2D Prefetch Default-OFF)*
+- **Target Bottleneck:** `21.7–32.5 ms` PCIe `MoE sync_wait` (~65% of step time) and premature eviction of experts about to activate in layer `l + 1`.
+- **Implementation (`engines/llama.cpp/src/llama-moe-cache.{h,cpp}`):**
+  1. **Online Cross-Layer Co-Activation Table (`LLAMA_LIGHTCONE_MOE=1`, ~656 KiB host RAM, 0 VRAM):** Fixed-width `(il-1, e_prev) -> top-8 (e_next, EMA score)` with `0.96f` decay updated per decode/verify layer transition.
+  2. **Future-Cone Eviction Protection (`LLAMA_LIGHTCONE_MOE_PIN_SCALE=0.25`):** Predicts top-12 experts for `il + 1` before `g.lru.plan(il)`, scales their victim age score by `0.25×` in `moe_cache_lru::victim(il)`, and blends predicted `il + 1` experts into OS page-cache `posix_madvise` prefetch.
+  3. **Optional Async VRAM H2D Prefetch (`LLAMA_LIGHTCONE_MOE_H2D=1`, default OFF):** Issues top-`K` uncached predicted `il + 1` experts on `moe_copy_stream` after `moe_h2d_mark` with active-slot, future-pin, and staging-ring safety guards.
+- **Measured A/B Result (`Slim2 + MTP shared-Q4_0`, `-c 131072`, `-ncmoe 41`, `--moe-cache-mib 2560`, `n_max=2`, `KV_RES=16K`, `dio`, 41-float Slim2 weights):**
+
+| Config | `rust_2k` (tok/s) | `code_edit` (tok/s) | `hit%` | `mb/cyc` | `sync_wait` | `[LIGHTCONE_MOE]` | VRAM (`rust`/`edit`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Control** (`LC=0`, 2-run mean: `57.81`/`60.99`, `63.05`/`62.78`) | `59.40` | `62.92` | `82.19%` | `114.80` | `26.28 ms` | — | `5605 / 5615 MiB` |
+| **L2-A** (`LC=1, H2D=0`, 2-run mean: `63.64`/`62.70`, `63.33`/`62.11`) | **`63.17` (+6.35%)** | `62.72` | **`83.28%` (+1.09%)** | **`107.44` (-6.4%)** | **`25.85 ms`** | `1,576 avg pin_saves` | `5605 / 5615 MiB` (`+0`) |
+| **L2-B** (`LC=1, H2D=1, K=2, MC=2.0`) | `63.39` | `61.04` | `83.07%` | `117.09` | `25.80 ms` | `h2d_hit=21.58%` (`1866/8647`) | `5605 / 5615 MiB` (`+0`) |
+| **L2-C** (`LC=1, H2D=1, K=2, MC=12.0`) | `59.39` | `61.80` | `81.08%` | `129.91` | `26.90 ms` | `h2d_hit=27.09%` (`1827/6743`) | `5605 / 5615 MiB` (`+0`) |
+
+- **Verdict:** **L2-A Accepted (`LLAMA_LIGHTCONE_MOE=1 LLAMA_LIGHTCONE_MOE_H2D=0`)** — reproducibly cuts MoE PCIe traffic by **-7.36 MB/cyc (-6.4%)**, raises cache hit rate by **+1.09%**, and lifts `rust_2k` committed throughput by **+6.35%** (`59.40 -> 63.17 tok/s`) with zero VRAM overhead and 100% exact math (note: greedy `temp=0` CUDA `MUL_MAT_ID`/FA has minor run-to-run FP tie-breaking drift even between identical Control runs; L2-A matches the exact Control trajectory set including identical `c0a92b34718c` on `code_edit`). Proactive H2D (`L2-B/C`) remains env-gated OFF because `21.6%–27.1%` prediction precision wastes ~73–78% of speculative PCIe bandwidth.
 
 ### L3 — Lightcone-KV *(Secondary, `>16K` Spill · 100% Exact)*
 - **Target Bottleneck:** Synchronous QSA KV spill stalls (`splits=52`) at occupied `35K / 65K / 96K / 128K / 256K` contexts (`39.52 / 38.52 / 36.42 tok/s`).

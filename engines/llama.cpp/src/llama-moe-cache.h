@@ -148,6 +148,120 @@ struct depth_control {
     }
 };
 
+// Lightcone-MoE: compact fixed-width cross-layer co-activation table
+// maps (il, e_prev) -> top-8 (e_next, EMA score) in ~670 KiB host RAM, zero VRAM
+struct lightcone_coact {
+    static constexpr int   top_k     = 8;
+    static constexpr float ema_decay = 0.96f;
+
+    struct entry {
+        int32_t expert = -1;
+        float   score  = 0.0f;
+    };
+
+    int32_t n_layer  = 0;
+    int32_t n_expert = 0;
+    std::vector<entry>   table;        // [n_layer * n_expert * top_k]
+    std::vector<float>   pred_scores;  // [n_expert]
+    std::vector<int32_t> pred_touched;
+
+    void init(int32_t n_l, int32_t n_e) {
+        n_layer  = n_l;
+        n_expert = n_e;
+        table.assign((size_t) n_layer * (size_t) n_expert * top_k, entry{});
+        pred_scores.assign((size_t) n_expert, 0.0f);
+        pred_touched.clear();
+        pred_touched.reserve(n_expert);
+    }
+
+    void update(int32_t prev_il, const std::vector<int32_t> & prev_uniq, const std::vector<int32_t> & cur_uniq) {
+        if (prev_il < 0 || prev_il >= n_layer || prev_uniq.empty() || cur_uniq.empty()) {
+            return;
+        }
+        const size_t layer_base = (size_t) prev_il * (size_t) n_expert * top_k;
+        for (int32_t ep : prev_uniq) {
+            if (ep < 0 || ep >= n_expert) {
+                continue;
+            }
+            entry * row = table.data() + layer_base + (size_t) ep * top_k;
+            for (int k = 0; k < top_k; ++k) {
+                if (row[k].expert >= 0) {
+                    row[k].score *= ema_decay;
+                }
+            }
+            for (int32_t en : cur_uniq) {
+                if (en < 0 || en >= n_expert) {
+                    continue;
+                }
+                int found = -1;
+                int empty = -1;
+                int min_i = 0;
+                for (int k = 0; k < top_k; ++k) {
+                    if (row[k].expert == en) {
+                        found = k;
+                        break;
+                    }
+                    if (row[k].expert < 0 && empty < 0) {
+                        empty = k;
+                    }
+                    if (row[k].score < row[min_i].score) {
+                        min_i = k;
+                    }
+                }
+                if (found >= 0) {
+                    row[found].score += 1.0f;
+                } else if (empty >= 0) {
+                    row[empty] = { en, 1.0f };
+                } else if (1.0f >= row[min_i].score) {
+                    row[min_i] = { en, 1.0f };
+                }
+            }
+        }
+    }
+
+    void predict(int32_t il, const std::vector<int32_t> & cur_uniq, int32_t n_expert_used,
+            std::vector<entry> & out, int32_t max_out = 12) {
+        out.clear();
+        if (il < 0 || il >= n_layer || cur_uniq.empty()) {
+            return;
+        }
+        const size_t layer_base = (size_t) il * (size_t) n_expert * top_k;
+        pred_touched.clear();
+        for (int32_t ec : cur_uniq) {
+            if (ec < 0 || ec >= n_expert) {
+                continue;
+            }
+            const entry * row = table.data() + layer_base + (size_t) ec * top_k;
+            for (int k = 0; k < top_k; ++k) {
+                const int32_t en = row[k].expert;
+                if (en < 0 || en >= n_expert || row[k].score <= 0.0f) {
+                    continue;
+                }
+                if (pred_scores[en] == 0.0f) {
+                    pred_touched.push_back(en);
+                }
+                pred_scores[en] += row[k].score;
+            }
+        }
+        const float norm = std::max(1.0f, (float) cur_uniq.size() / (float) std::max(1, n_expert_used));
+        const float inv_norm = 1.0f / norm;
+        out.reserve(pred_touched.size());
+        for (int32_t en : pred_touched) {
+            out.push_back({ en, pred_scores[en] * inv_norm });
+            pred_scores[en] = 0.0f;
+        }
+        auto cmp = [](const entry & a, const entry & b) {
+            return a.score != b.score ? a.score > b.score : a.expert < b.expert;
+        };
+        if ((int32_t) out.size() > max_out) {
+            std::partial_sort(out.begin(), out.begin() + max_out, out.end(), cmp);
+            out.resize(max_out);
+        } else {
+            std::sort(out.begin(), out.end(), cmp);
+        }
+    }
+};
+
 }
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
