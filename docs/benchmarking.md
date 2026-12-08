@@ -121,7 +121,7 @@ Measured on `Slim2 + DFlash2 Q4_0`, `L2-A`, `KV_RES=16K`, `256K` NVMe spill, `mc
 | :--- | :---: | :--- |
 | `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-Slim2-00001-of-00002.gguf` | `12,973,187,360 B` | `3fe33056d84159c43288c6667cdc2121464b6efed8447af80b53815978de45b7` |
 | `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf` *(Engram)* | `40,960,917,696 B` | *(lazy NVMe mmap shard)* |
-| `mtp-Qwen4-35B-A3B-shared-Q4_0.gguf` | `523,464,064 B` | `e345fe9dd214f88a472c11321967d00c8a4f6cae8610b6d535700d3d1fe1bc15` |
+| `mtp-Qwen4-35B-A3B-shared-Q4_0.gguf` *(Dec 7 `e45bb952`)* | `523,464,064 B` | `fe7abe1e5c1a3562e9894eb320a7cf13b0284b945397f172ec5112ed478baada` |
 | `dflash2-Qwen4-35B-A3B-Q4_0.gguf` | `233,599,008 B` | `079e71e3fdf8e4dac2a7413c5e12fd486b04672df6d2ef05841556aa0edbc817` |
 | **`80938ab`** | Engine & launch | DFlash2 post-PLE `attn_mix.cur`, CUDA graph H2D race, MoE LRU age-mask, CUDA/NVMe leaks, `DEV_MODE=1` |
 | **`fcbf7c9`** | CUDA DMA | `cudaStreamQuery(copy_stream)` DMA kick in `moe_h2d_mark` |

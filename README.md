@@ -90,7 +90,7 @@ All profiles run `-t 8 -tb 12 --flash-attn on --load-mode mmap --lazy-mode on -n
 | Profile | Model | Ctx | KV | Speculative | MoE Cache | Key Env / Flags |
 | :--- | :---: | :---: | :---: | :--- | :---: | :--- |
 | **`128k-iq2s-dflash2`** | `Slim2` / `Slim` / `IQ2_S` | `128K` | `q4_0` | `DF2 Q4_0` (`n-max 7`) | `2528 / 2432 / 1792 MiB` | `-bs`, `ub 256`, `KV_DYNAMIC`, `ECOSPEC`, `32K+1024`, `HYBRID_COPY`, `MULTI_KEY`, `FAST_REPLAY`, `MOE_DOORBELL`, `MOE_PROFILE_LOAD` |
-| **`mtp-l2a`** | `Slim2` | `128K` | `q4_0` | `MTP shared-Q4_0` (`n-max 2`) | `2816 MiB` (`-ncmoe 41`) | `-bs`, `KV_RES=16K`, `MTP_N_CTX=8192`, `L2-A`, `FAST_REPLAY`, `MOE_DOORBELL`, `MOE_PROFILE_LOAD` |
+| **`mtp-l2a`** | `Slim2` | `128K` | `q4_0` | `MTP 1207 shared-Q4_0` (`n-max 3`) | `3072 MiB` (`-ncmoe 41`) | `-bs`, `KV_RES=8K`, `MTP_N_CTX=8192`, `L2-A`, `FAST_REPLAY`, `MOE_DOORBELL`, `MOE_PROFILE_LOAD` |
 | **`256k-spill`** | `Slim2` | `256K` | `q4_0` | `DF2 Q4_0` (`n-max 7`) | `2816 MiB` (`-ncmoe 41`) | `-bs`, `KV_RES=16K`, `KV_SPILL_DIR=/tmp/qsa_spill`, `L2-A`, `ECOSPEC`, `32K+1024`, `FAST_REPLAY` |
 | **`heretic-l2a`** | `Heretic-v2` | `128K` | `q4_0` | `DF2 Q4_0` (`n-max 7`) | `2816 MiB` (`-ncmoe 41`) | `-bs`, `KV_RES=16K`, `L2-A`, `ECOSPEC`, `32K+1024`, calibrated 41-wt `HERETIC_V2_MOE_WEIGHTS` |
 | **`128k-dflash2`** | `IQ3_XXS` | `128K` | `q4_0` | `DF2 Q8_0` (`p_min 0.80`) | `1280 MiB` (`-ncmoe 40`) | `b 2048`, `ub 512`, draft `ub 128` |

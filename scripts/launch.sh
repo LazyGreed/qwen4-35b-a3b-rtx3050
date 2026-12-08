@@ -95,7 +95,7 @@ case "$PROFILE" in
     M=${SLIM2_MODEL:-$MODELS/GSQ-RCO-IQ2_S-Slim2/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-Slim2-00001-of-00002.gguf}
     common[1]="$M"
     MTP_MODEL=${MTP_MODEL:-$MODELS/MTP/mtp-Qwen4-35B-A3B-shared-Q4_0.gguf}
-    export LLAMA_KV_RESIDENT=${LLAMA_KV_RESIDENT:-16384}
+    export LLAMA_KV_RESIDENT=${LLAMA_KV_RESIDENT:-8192}
     export LLAMA_MTP_N_CTX=${LLAMA_MTP_N_CTX:-8192}
     export LLAMA_LIGHTCONE_MOE=${LLAMA_LIGHTCONE_MOE:-1}
     export LLAMA_HYBRID_COPY=${LLAMA_HYBRID_COPY:-1}
@@ -108,8 +108,8 @@ case "$PROFILE" in
     if [ -z "${LLAMA_MOE_PROFILE_LOAD+x}" ] && [ -f "$QWEN4_REPO/profiles/slim2_40x256_heat.prof" ]; then
       export LLAMA_MOE_PROFILE_LOAD="$QWEN4_REPO/profiles/slim2_40x256_heat.prof"
     fi
-    MC_BASE=${MC_BASE:-2816}
-    common+=( -ngl 99 -ncmoe 41 -c 131072 -b 2048 -ub 256 -ctk q4_0 -ctv q4_0 -bs --spec-type draft-mtp -md "$MTP_MODEL" -ngld 99 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-max 2 --moe-cache-mib "$MC_BASE" --no-warmup ) ;;
+    MC_BASE=${MC_BASE:-3072}
+    common+=( -ngl 99 -ncmoe 41 -c 131072 -b 2048 -ub 256 -ctk q4_0 -ctv q4_0 -bs --spec-type draft-mtp -md "$MTP_MODEL" -ngld 99 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-max 3 --moe-cache-mib "$MC_BASE" --no-warmup ) ;;
   256k-spill)
     M=${SLIM2_MODEL:-$MODELS/GSQ-RCO-IQ2_S-Slim2/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-Slim2-00001-of-00002.gguf}
     common[1]="$M"
