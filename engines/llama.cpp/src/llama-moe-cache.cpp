@@ -381,6 +381,26 @@ struct moe_cache_lru {
         clock[il] += n_tokens;
         return true;
     }
+
+    int32_t prefetch_install(int32_t il_cur, int32_t il_next, int32_t e) {
+        if (il_next < 0 || il_next >= (int32_t) slot_map.size() || e < 0 || e >= n_expert) {
+            return -1;
+        }
+        if (slot_map[il_next][e] < n_slots) {
+            return -1; // already cached
+        }
+        const int32_t s = victim(il_cur);
+        if (key_of[s] >= 0) {
+            slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+        } else {
+            n_filled++;
+        }
+        const int32_t key = make_key(il_next, e);
+        key_of[s] = key;
+        slot_map[il_next][e] = s;
+        move_head(s, 0);
+        return s;
+    }
 };
 
 using llama_moe_cache_scales = std::array<ggml_tensor *, LLAMA_MOE_CACHE_SCALE_COUNT>;
@@ -506,6 +526,8 @@ struct llama_moe_cache::impl {
     std::vector<uint32_t> lc_seen;
     uint32_t lc_seen_gen = 0;
     std::vector<moe_prefetch::moe_coact_table::entry> lc_next_preds;
+    int32_t lc_h2d_prefetch = 0;
+    std::vector<uint8_t> pf_armed;
 
     static constexpr int64_t max_batch = 32;
     static constexpr size_t  max_history = 64; // experts per layer kept for prefetch, bounds the madvise calls
@@ -678,10 +700,14 @@ struct llama_moe_cache::impl {
                     lc_pin_scale = v;
                 }
             }
+            if (const char * hp = std::getenv("LLAMA_LIGHTCONE_H2D_PREFETCH"); hp != nullptr && *hp != '\0') {
+                lc_h2d_prefetch = std::clamp(std::atoi(hp), 0, 12);
+            }
+            pf_armed.assign(model.layers.size(), 0);
             lc_coact.init((int32_t) model.layers.size(), (int32_t) model.hparams.n_expert);
             lc_seen.assign(model.hparams.n_expert, 0);
-            LLAMA_LOG_INFO("[MOE_COACT] enabled: pin_scale=%.2f table=%.1f KiB\n",
-                lc_pin_scale,
+            LLAMA_LOG_INFO("[MOE_COACT] enabled: pin_scale=%.2f h2d_prefetch=%d table=%.1f KiB\n",
+                lc_pin_scale, lc_h2d_prefetch,
                 (double) (lc_coact.table.size() * sizeof(moe_prefetch::moe_coact_table::entry)) / 1024.0);
         }
         if (prefetch_depth > 0) {
@@ -1772,7 +1798,58 @@ struct llama_moe_cache::impl {
             }
         }
         if (use_copy_stream) {
-            d.moe_h2d_mark(backend, !fills.empty());
+            const bool need_wait = !fills.empty() || (il >= 0 && il < (int32_t) pf_armed.size() && pf_armed[il] != 0);
+            d.moe_h2d_mark(backend, need_wait);
+            if (il >= 0 && il < (int32_t) pf_armed.size()) {
+                pf_armed[il] = 0;
+            }
+            if (lc_enabled && lc_h2d_prefetch > 0 && n_tokens <= prefetch_max_tokens && !lc_next_preds.empty()) {
+                const int32_t il_next = il + 1;
+                if (il_next < (int32_t) layers.size() && layers[il_next].ig == l.ig) {
+                    const layer & l_next = layers[il_next];
+                    const int32_t max_k = std::min<int32_t>(lc_h2d_prefetch, (int32_t) lc_next_preds.size());
+                    for (int32_t k = 0; k < max_k; ++k) {
+                        const int32_t e = lc_next_preds[k].expert;
+                        const int32_t s = g.lru.prefetch_install(il, il_next, e);
+                        if (s < 0) {
+                            continue;
+                        }
+                        bool ok_upload = true;
+                        for (size_t ip = 0; ip < l_next.experts.size(); ++ip) {
+                            const ggml_tensor * w = l_next.experts[ip];
+                            ggml_tensor * bank = g.banks[ip];
+                            const size_t expert_size = w->nb[2];
+                            const uint8_t * src_ptr = (const uint8_t *) w->data + (size_t) e * expert_size;
+                            const size_t dst_off = (size_t) s * expert_size;
+                            const bool w_pinned = d.stage_ptr == nullptr || w->buffer == nullptr ||
+                                ggml_backend_buffer_get_type(w->buffer) == d.host_buft;
+                            if (w_pinned) {
+                                upload_async(bank, src_ptr, dst_off, expert_size);
+                            } else if (d.stage_off + expert_size <= d.stage_size) {
+                                uint8_t * dst_stage = d.stage_ptr + d.stage_off;
+                                std::memcpy(dst_stage, src_ptr, expert_size);
+                                upload_async(bank, dst_stage, dst_off, expert_size);
+                                d.stage_off += GGML_PAD(expert_size, 256);
+                            } else {
+                                ok_upload = false;
+                                break;
+                            }
+                            for (int ks = 0; ks < LLAMA_MOE_CACHE_SCALE_COUNT; ++ks) {
+                                if (ggml_tensor * scale_bank = g.scale_banks[ip][ks]) {
+                                    const int64_t rows = g.scale_rows[ip][ks];
+                                    const size_t scale_size = (size_t) rows * sizeof(float);
+                                    upload_async(scale_bank, l_next.scales[ip][ks].data() + (size_t) e * rows, (size_t) s * scale_size, scale_size);
+                                }
+                            }
+                        }
+                        if (ok_upload) {
+                            pf_armed[il_next] = 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
         }
 
         const int64_t t_u1 = perf_prof ? ggml_time_us() : 0;
