@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -405,11 +406,7 @@ struct moe_cache_lru {
             const int32_t key = make_key(il, e);
             key_of[s] = key;
             slots[e]  = s;
-            if (crf[key] <= 1.0f && n_filled == n_slots) {
-                move_head(s, 0);
-            } else {
-                move(s, class_of(key));
-            }
+            move(s, class_of(key));
             fills.push_back({ e, s });
         }
         clock[il] += n_tokens;
@@ -684,7 +681,7 @@ struct llama_moe_cache::impl {
 #endif
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
-    FILE * trace = nullptr;
+    std::unique_ptr<FILE, decltype(&fclose)> trace{ nullptr, &fclose };
 
     // slot maps in host memory
     ggml_context_ptr ctx_host;
@@ -878,7 +875,7 @@ struct llama_moe_cache::impl {
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
         if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
-            trace = fopen(path, "wb");
+            trace.reset(fopen(path, "wb"));
             if (trace == nullptr) {
                 throw std::runtime_error(std::string("failed to open the MoE cache trace ") + path);
             }
@@ -1233,10 +1230,10 @@ struct llama_moe_cache::impl {
     //            u32 n_tensors, the bytes of one expert of each tensor (u64)
     // then one record per slot lookup: i32 layer, experts per token, n_ids, the ids (i32)
     void write_trace_header(double split_sum) {
-        auto u32 = [&](uint32_t v) { fwrite(&v, sizeof(v), 1, trace); };
-        auto u64 = [&](uint64_t v) { fwrite(&v, sizeof(v), 1, trace); };
-        auto f64 = [&](double   v) { fwrite(&v, sizeof(v), 1, trace); };
-        fwrite("MCT1", 1, 4, trace);
+        auto u32 = [&](uint32_t v) { fwrite(&v, sizeof(v), 1, trace.get()); };
+        auto u64 = [&](uint64_t v) { fwrite(&v, sizeof(v), 1, trace.get()); };
+        auto f64 = [&](double   v) { fwrite(&v, sizeof(v), 1, trace.get()); };
+        fwrite("MCT1", 1, 4, trace.get());
         u32(layers.size());
         u32(n_expert_used);
         u32(groups.size());
@@ -1262,8 +1259,8 @@ struct llama_moe_cache::impl {
 
     void write_trace(int32_t il, int32_t n_used) {
         const int32_t rec[3] = { il, n_used, (int32_t) ids.size() };
-        fwrite(rec, sizeof(int32_t), 3, trace);
-        fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
+        fwrite(rec, sizeof(int32_t), 3, trace.get());
+        fwrite(ids.data(), sizeof(int32_t), ids.size(), trace.get());
     }
 
     void print_layer_stats(uint64_t cycle) const {
@@ -1327,9 +1324,6 @@ struct llama_moe_cache::impl {
             if (stats_small.calls % period != 0) {
                 print_layer_stats(stats_small.calls / n_cached_layers);
             }
-        }
-        if (trace != nullptr) {
-            fclose(trace);
         }
     }
 
@@ -1721,9 +1715,10 @@ struct llama_moe_cache::impl {
                     } else {
                         g_next.lru.n_filled++;
                     }
-                    g_next.lru.key_of[s] = g_next.lru.make_key(il_next, e_next);
+                    const int32_t key_next = g_next.lru.make_key(il_next, e_next);
+                    g_next.lru.key_of[s] = key_next;
                     next_slots[e_next]   = s;
-                    g_next.lru.move_head(s, 0);
+                    g_next.lru.move(s, g_next.lru.class_of(key_next));
                     if (prefetch_depth > 0) {
                         pf_map_gen[il_next].fetch_add(1, std::memory_order_relaxed);
                     }

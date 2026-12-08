@@ -198,48 +198,6 @@ llama_kv_tiered::llama_kv_tiered(
         vram_bufs.emplace(buft, ggml_backend_buffer_ptr(buf));
     }
 
-    // Allocate Tier 2 (NVMe MAP_SHARED) if LLAMA_KV_SPILL_DIR is set, else alias mem_attn's host RAM (or allocate Tier 1 RAM)
-    uint8_t * backing_base = nullptr;
-    bool alias_mem_attn = false;
-    if (total_backing_bytes > 0) {
-        if (!spill_dir.empty() && init_nvme_backing(spill_dir, total_backing_bytes)) {
-            backing_base = static_cast<uint8_t *>(nvme_map);
-        } else {
-            alias_mem_attn = !layers.empty();
-            for (const auto & l : layers) {
-                if (l.k_mem == nullptr || l.k_mem->data == nullptr ||
-                    l.v_mem == nullptr || l.v_mem->data == nullptr ||
-                    l.k_mem->type != type_k || l.v_mem->type != type_v ||
-                    l.k_mem->ne[0] != (int64_t) l.n_embd_k_gqa || l.k_mem->ne[1] < (int64_t) n_ctx || l.k_mem->nb[1] != l.k_row_bytes ||
-                    l.v_mem->ne[0] != (int64_t) l.n_embd_v_gqa || l.v_mem->ne[1] < (int64_t) n_ctx || l.v_mem->nb[1] != l.v_row_bytes ||
-                    l.k_mem->buffer == nullptr || !ggml_backend_buffer_is_host(l.k_mem->buffer) ||
-                    l.v_mem->buffer == nullptr || !ggml_backend_buffer_is_host(l.v_mem->buffer)) {
-                    alias_mem_attn = false;
-                    break;
-                }
-            }
-            if (!alias_mem_attn) {
-                ram_backing.assign(total_backing_bytes, 0);
-                backing_base = ram_backing.data();
-            }
-        }
-
-        size_t off = 0;
-        for (auto & l : layers) {
-            if (alias_mem_attn) {
-                l.k_backing = static_cast<uint8_t *>(l.k_mem->data);
-                l.v_backing = static_cast<uint8_t *>(l.v_mem->data);
-            } else {
-                const size_t k_region = align_up((size_t) n_blocks_max * l.k_block_bytes, page_size);
-                const size_t v_region = align_up((size_t) n_blocks_max * l.v_block_bytes, page_size);
-                l.k_backing = backing_base + off;
-                off += k_region;
-                l.v_backing = backing_base + off;
-                off += v_region;
-            }
-        }
-    }
-
     // Allocate 16 MiB pinned bounce ring via host_buft
     bounce_buf.reset(ggml_backend_buft_alloc_buffer(host_buft, BOUNCE_RING_BYTES));
     if (!bounce_buf && host_buft != ggml_backend_cpu_buffer_type()) {
@@ -301,6 +259,49 @@ llama_kv_tiered::llama_kv_tiered(
     unique_pools.reserve(1024);
     cold_pools.reserve(1024);
     cold_assignments.reserve(1024);
+
+    // Allocate Tier 2 (NVMe MAP_SHARED) if LLAMA_KV_SPILL_DIR is set, else alias mem_attn's host RAM (or allocate Tier 1 RAM)
+    // Placed last in the constructor so any throwing allocation above never leaks nvme_fd / nvme_map.
+    uint8_t * backing_base = nullptr;
+    bool alias_mem_attn = false;
+    if (total_backing_bytes > 0) {
+        if (!spill_dir.empty() && init_nvme_backing(spill_dir, total_backing_bytes)) {
+            backing_base = static_cast<uint8_t *>(nvme_map);
+        } else {
+            alias_mem_attn = !layers.empty();
+            for (const auto & l : layers) {
+                if (l.k_mem == nullptr || l.k_mem->data == nullptr ||
+                    l.v_mem == nullptr || l.v_mem->data == nullptr ||
+                    l.k_mem->type != type_k || l.v_mem->type != type_v ||
+                    l.k_mem->ne[0] != (int64_t) l.n_embd_k_gqa || l.k_mem->ne[1] < (int64_t) n_ctx || l.k_mem->nb[1] != l.k_row_bytes ||
+                    l.v_mem->ne[0] != (int64_t) l.n_embd_v_gqa || l.v_mem->ne[1] < (int64_t) n_ctx || l.v_mem->nb[1] != l.v_row_bytes ||
+                    l.k_mem->buffer == nullptr || !ggml_backend_buffer_is_host(l.k_mem->buffer) ||
+                    l.v_mem->buffer == nullptr || !ggml_backend_buffer_is_host(l.v_mem->buffer)) {
+                    alias_mem_attn = false;
+                    break;
+                }
+            }
+            if (!alias_mem_attn) {
+                ram_backing.assign(total_backing_bytes, 0);
+                backing_base = ram_backing.data();
+            }
+        }
+
+        size_t off = 0;
+        for (auto & l : layers) {
+            if (alias_mem_attn) {
+                l.k_backing = static_cast<uint8_t *>(l.k_mem->data);
+                l.v_backing = static_cast<uint8_t *>(l.v_mem->data);
+            } else {
+                const size_t k_region = align_up((size_t) n_blocks_max * l.k_block_bytes, page_size);
+                const size_t v_region = align_up((size_t) n_blocks_max * l.v_block_bytes, page_size);
+                l.k_backing = backing_base + off;
+                off += k_region;
+                l.v_backing = backing_base + off;
+                off += v_region;
+            }
+        }
+    }
 
     LLAMA_LOG_INFO(
         "%s: initialized %zu QSA layers, n_ctx=%u, W_res=%u (%u/%u blocks, kpool=%u), "
@@ -373,6 +374,7 @@ bool llama_kv_tiered::init_nvme_backing(const std::string & spill_dir, size_t to
     if (!sized) {
         LLAMA_LOG_WARN("%s: failed to size NVMe spill file '%s' to %zu bytes: %s (falling back to Tier 1 RAM)\n",
             __func__, spill_path.c_str(), total_bytes, std::strerror(errno));
+        unlink(spill_path.c_str());
         close(fd);
         spill_path.clear();
         return false;
@@ -382,10 +384,14 @@ bool llama_kv_tiered::init_nvme_backing(const std::string & spill_dir, size_t to
     if (ptr == MAP_FAILED) {
         LLAMA_LOG_WARN("%s: mmap(MAP_SHARED) failed for '%s': %s (falling back to Tier 1 RAM)\n",
             __func__, spill_path.c_str(), std::strerror(errno));
+        unlink(spill_path.c_str());
         close(fd);
         spill_path.clear();
         return false;
     }
+
+    // Unlink immediately after mmap so the kernel auto-reclaims the spill file even on crash/SIGKILL.
+    unlink(spill_path.c_str());
 
     (void) madvise(ptr, total_bytes, MADV_RANDOM);
 
@@ -991,6 +997,9 @@ bool llama_kv_tiered::stage_qsa_layer(
             l.step_pinned[slot] = 0;
         }
     }
+
+    l.last_top_k  = nullptr;
+    l.last_k_idxs = nullptr;
 
     stats.kv_h2d_ms += (double) (ggml_time_us() - t0) / 1000.0;
     return true;

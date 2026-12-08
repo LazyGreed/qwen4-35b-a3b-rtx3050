@@ -159,9 +159,15 @@ if [ "${GOVERNOR:-0}" = 1 ]; then
     echo $! > "$LOGS/governor.pid"
 fi
 
-# DEV_MODE=1: run inside a cgroup v2 scope (11G soft / 12G hard cap, nice 10)
+# DEV_MODE=1: run inside a cgroup v2 scope (11G soft / 12G hard cap for mmap, 14G/15G for dio, nice 10)
 # with the pinned staging ring so mmap keeps ~14.4 GiB MemAvailable for cargo/rustc while holding ~51+ tok/s.
 if [ "${DEV_MODE:-0}" = 1 ]; then
-    exec systemd-run --user --scope -p MemoryHigh=11G -p MemoryMax=12G -p Nice=10 -- "$BIN" "${common[@]}" "$@"
+    DEV_MEM_HIGH=${DEV_MEM_HIGH:-11G}
+    DEV_MEM_MAX=${DEV_MEM_MAX:-12G}
+    if [[ " ${common[*]} $* " == *"--load-mode dio"* ]] || [[ " ${common[*]} $* " == *"--load-mode=dio"* ]]; then
+        DEV_MEM_HIGH=${DEV_MEM_HIGH_DIO:-14G}
+        DEV_MEM_MAX=${DEV_MEM_MAX_DIO:-15G}
+    fi
+    exec systemd-run --user --scope -p "MemoryHigh=$DEV_MEM_HIGH" -p "MemoryMax=$DEV_MEM_MAX" -- nice -n 10 "$BIN" "${common[@]}" "$@"
 fi
 exec "$BIN" "${common[@]}" "$@"

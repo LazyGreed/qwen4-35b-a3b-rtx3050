@@ -3701,6 +3701,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     }
 
     if (use_cuda_graph && !cuda_graph_update_required) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11010
+        if (cuda_ctx->moe_h2d_wait_armed) {
+            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->moe_h2d_event, 0));
+            cuda_ctx->moe_h2d_wait_armed = false;
+        }
+#endif
         // the chunks were launched during capture, otherwise launch them here
         for (cudaGraphExec_t instance : graph->instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
@@ -3793,9 +3799,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11010
     if (cuda_ctx->moe_h2d_wait_armed) {
-        if (!use_cuda_graph || cuda_graph_update_required) {
-            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->moe_h2d_event, 0));
-        }
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->moe_h2d_event, 0));
         cuda_ctx->moe_h2d_wait_armed = false;
     }
 #endif
