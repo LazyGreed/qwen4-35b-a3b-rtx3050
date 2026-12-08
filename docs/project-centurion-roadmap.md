@@ -81,3 +81,30 @@
 1. Profile remaining `sm_86` kernel and `sync_wait` bottlenecks after Phase 3A/3B (`62.65` `rust_2k` MTP record, `71.69` 256K / `36.42@96K` spill, `85.18` peak).
 2. Evaluate **3C (SM 8.6 Kernel Fusion, Hot/Cold Mixed-Bit Experts & P/E-Core Hybrid Scheduling)** gated on held-out LCB v6 / BFCL v4 / `quality_check.py` parity.
 3. Explore **[Project Lightcone](project-lightcone.md)** (experimental quantum-inspired classical scheduling & quantization track: `L1` dynamic speculation depth, `L2` cross-layer MoE prefetch & future-cone eviction, `L3` 1-layer-ahead async QSA KV spill prefetch, and `L4` perturbation-amplification `IQ2_XS` mixed-bit allocation).
+
+---
+
+## 4. P0–P4 Execution Checklist (Post-L2-A / Pre-100 TPS)
+
+### P0 — Sustained TPS & Benchmark Integrity *(In Progress)*
+- [x] **Streaming SSE Rolling-TPS & Integrity Harness (`scripts/bench_p0_occupied.py`):** Per-token/chunk wall-clock timestamps, rolling `512`-token and `1,024`-token sustained TPS curves (`min`/`median`/`p10`/`p90`/`mean`, peak vs. sustained, cold vs. warm), explicit configured `-c` vs. genuinely occupied (`tokens_cached + prompt_n`) accounting, `5`-trial & `32K` (`--max-tokens 32768`) continuous-generation support, L2-A ON vs. OFF multi-domain suite (`rust_2k`, `code_edit`, `reasoning`, `tool_calling`), per-trial GPU/RSS/VmSwap/NVMe-spill telemetry, model GGUF metadata + SHA-256 fingerprint, and raw JSONL trace emission (`benchmarks/traces/<run_id>.jsonl`).
+- [ ] **5-Trial Sustained & Occupied Baselines:** Execute 5-trial `rust_2k`, `code_edit`, `reasoning`, and `tool_calling` runs plus `32K` continuous generation and occupied `8K`/`32K`/`128K` curves; archive raw JSONL traces and publish median/p10/p90 sustained TPS.
+
+### P1 — L2-A Validation & Launch Profile Sync *(In Progress)*
+- [x] **Reproducible Launch Profiles (`scripts/launch.sh`):** Added `mtp-l2a` (`Slim2 + MTP shared-Q4_0`, `128K`, `KV_RES=16K`, `L2-A`, `mc2560`, `n_max=2`, 41-float Slim2 weights), `256k-spill` (`Slim2 + DFlash2 Q4_0`, `256K`, `KV_RES=16K`, `LLAMA_KV_SPILL_DIR`, `L2-A`, `mc2816`), and `heretic-l2a` (`Heretic-v2 IQ2_S + DFlash2 Q4_0`, `128K`, `KV_RES=16K`, `L2-A`, `mc2816`, calibrated 41-float weights) while preserving backwards compatibility and `DEV_MODE=1` `mmap` `<= 2 GiB RssAnon` safety.
+- [ ] **Multi-Domain L2-A ON vs. OFF Gate:** Run 5-trial A/B validation (`LLAMA_LIGHTCONE_MOE=1 LLAMA_LIGHTCONE_MOE_H2D=0` vs. `0`) across coding, reasoning, and tool-calling via `bench_p0_occupied.py` to confirm sustained TPS gain and zero quality regression.
+
+### P2 — PCIe / MoE / KV Optimization
+- [ ] **MoE Cache Policy & PCIe Miss Reduction:** Profile per-layer miss hot-spots under sustained 32K decode and occupied 128K/256K contexts; tune ClassLRU / S3-FIFO / L2-A `pin_scale` and 41-layer weights for minimal `mb/cyc` and `sync_wait`.
+- [ ] **Tiered QSA KV Spill & Staging Efficiency:** Minimize `splits` and host/NVMe round-trips across `32K–224K` occupied sweeps while keeping VRAM headroom `>= 200 MiB`.
+
+### P3 — Kinetic GPU Port & SM 8.6 Kernels
+- [ ] **SM 8.6 Kernel Fusion (`engines/llama.cpp` / `engines/kinetic`):** Fuse 4-stream rank-256 hyper-connections, GDN replay updates, and small-batch `IQ2_S` dequantization kernels targeting Ampere `sm_86`.
+- [ ] **Kinetic Port Gate:** Port only proven, benchmarked phases into `engines/kinetic` if `llama.cpp` static graph allocation or synchronous buffers block dual-stream cross-layer prefetching or dynamic KV↔MoE paging.
+
+### P4 — i5-12450HX Affinity & Thermal / `DEV_MODE` Sustainability
+- [ ] **Hybrid P-Core / E-Core Thread Affinity:** Pin latency-critical decode/GPU-dispatch threads to the 4 P-cores (8 HT threads) and route background miss/spill/prefill overflow cleanly on `i5-12450HX`.
+- [ ] **Thermal & `DEV_MODE=1` Soak Sustainability:** Verify `32K` sustained decode thermal/power stability on RTX 3050 6 GB and confirm `DEV_MODE=1` holds `RssAnon <= 2 GiB` and `>= 14 GiB MemAvailable` under concurrent `cargo build` / `rust-analyzer` load.
+
+### Deferred — L4 Lightcone-Quant
+- [ ] **L4 Perturbation-Amplification Mixed-Bit Requantization *(Deferred)*:** Offline 40-layer sensitivity analysis and `llama-quantize` recipes (`scripts/l4_balanced_tensor_types.txt`, `scripts/l4_fast_tensor_types.txt`, `benchmarks/l4_lightcone_quant_plan.json`) are ready; blocked on downloading full `Q8_0`/`BF16` source GGUF + matching `.imatrix` on a faster link, then gated on `quality_check.py` / LCB v6 / BFCL v4 parity.
