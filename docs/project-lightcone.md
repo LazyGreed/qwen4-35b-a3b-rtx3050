@@ -66,7 +66,7 @@ Mechanisms are ordered strictly by **expected `sync_wait` / `mb/cyc` payoff** an
 | **L1 — Lightcone-Spec** | **REJECTED** | Reverted — fixed `n_max=2` MTP already sits near the PCIe amortization optimum |
 | **L2-A — Lightcone-MoE** | **ACCEPTED** | **`+6.35%` / `63.64 tok/s`** (`59.40 -> 63.17 tok/s` mean, `-6.4%` `mb/cyc`, `+0 MiB` VRAM) |
 | **L3 — Lightcone-KV** | **REJECTED** | Reverted — `+8.4%` at 35K (`49.69 tok/s`) but `-6.5%` at 65K (`43.80 tok/s`), `+22–24 MiB` VRAM |
-| **L4 — Lightcone-Quant** | **IN PROGRESS** | Offline perturbation-amplification mixed-bit allocation (`mb/cyc` target `-15–20%`) |
+| **L4 — Lightcone-Quant** | **DEFERRED (awaiting Q8_0/BF16 source GGUF + imatrix download on faster network)** | 40-layer analysis complete (`L4-Balanced -22.5%` PCIe / `67.2–68.5 tok/s`, `L4-Fast -30.9%` / `68.7–70.6`, `L4-Turbo -39.8%` / `70.4–72.9`) |
 
 ### L1 — Lightcone-Spec *(Tested · Rejected)*
 - **Target Bottleneck:** Speculative MoE PCIe thrash (`115 -> 188 MB/cyc`) during low-confidence verify batches vs. under-speculation on deterministic spans.
@@ -111,10 +111,31 @@ Mechanisms are ordered strictly by **expected `sync_wait` / `mb/cyc` payoff** an
 - **Telemetry & Root Cause:** 65K decode had only `34,120` raw KV misses (`581.8 ms` total H2D across 500 stages, `~1.1 ms/stage`) vs `133,568` `posix_madvise` neighbor blocks (~4× wasted readahead overhead), added `+22–24 MiB` VRAM, and the baseline already coalesced contiguous VRAM runs.
 - **Verdict:** **REJECTED & REVERTED** — net `-6.5%` decode regression at 65K (`46.82 -> 43.80 tok/s`) with `+22–24 MiB` VRAM overhead and negligible H2D bottleneck ceiling (`~1.1 ms/stage`).
 
-### L4 — Lightcone-Quant *(In Progress · Offline · Approximate, Quality-Gated)*
-- **Target Bottleneck:** Raw per-expert PCIe payload (`mb/cyc`) on cache misses.
-- **Mechanism:** Offline **perturbation-amplification mixed-bit allocation** — measure how quantization perturbations at each MoE layer/expert propagate through the remaining network to final logits (empirical Jacobian / KL amplification profile). Allocate `IQ2_XS` to low-amplification late MoE experts while keeping high-amplification early/sensitive experts at `IQ2_S` or higher.
-- **Target Payoff:** Shrink `mb/cyc` by **15–20%** on PCIe misses, directly reducing `sync_wait`.
+### L4 — Lightcone-Quant *(Deferred · Offline · Approximate, Quality-Gated)*
+- **Status:** **DEFERRED (awaiting Q8_0/BF16 source GGUF + imatrix download on faster network)** — offline 40-layer analysis and `llama-quantize` recipes are complete (`scripts/lightcone_quant_analyze.py`, `benchmarks/l4_lightcone_quant_plan.json`, `scripts/l4_balanced_tensor_types.txt`, `scripts/l4_fast_tensor_types.txt`).
+- **Empirical 40-Layer Analysis Findings (`Slim2` GSQ-RCO, `9,612.0 MiB` MoE, `86.40 MiB/cyc` measured over `291` cycles, `84.99%` hit, `6.03 GB/s` eff. BW):**
+  - `Slim2`'s GSQ-RCO mixed-bit allocation is **backwards for PCIe-bound MoE streaming**:
+    - Early layers **`L00–L05`** (highest perturbation amplification, `90.2%–98.1%` cached, `166–186 MiB/lyr`) are starved at tiny `IQ1_S`/`IQ1_M` (`0.25–1.00 MiB/cyc`), where higher precision costs almost zero PCIe bandwidth because experts stay VRAM-resident.
+    - Late layers **`L20, L32–L33, L35–L39`** (low perturbation amplification, poor cache locality) are bloated with `IQ3_S` at **`274–330 MiB/lyr`** (`1,096–1,320 KiB/expert`), dominating PCIe miss traffic — **`L39` alone burns `5.95 MiB/cyc`** (`330 MiB`, `74.48%` hit, `1,343` misses).
+  - Re-allocating bits by perturbation-amplification sensitivity $S[l]$ vs. PCIe miss ROI (`miss_mb_cyc / S[l]`) shrinks both per-miss payload (1st-order) and average expert footprint (2nd-order: `+463` to `+1,059` extra cached experts in `2,560 MiB` VRAM).
+- **Projected Gains vs. `Slim2 + L2-A` (`63.64 tok/s`, `86.40 MiB/cyc`):**
+
+| Plan | Total MoE (`MiB`) | Avg Expert (`KiB`) | Extra Cached (`2560 / 2816 MiB`) | PCIe `MiB/cyc` (1st -> w/ cache) | PCIe Cut (w/ cache) | Projected TPS (vs `63.64`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Slim2` Baseline** | `9,612.0` | `961.2` | `0 / 0` (`2,727 / 2,999`) | `86.40` | `0.0%` | `63.64 tok/s` |
+| **`L4-Balanced`** | `8,216.0` (`-14.5%`) | `821.6` | `+463 / +510` | `71.87 -> 66.97` | **`-22.5%`** | **`67.2–68.5 tok/s`** |
+| **`L4-Fast`** | `7,604.0` (`-20.9%`) | `760.4` | `+720 / +793` | `66.30 -> 59.67` | **`-30.9%`** | **`68.7–70.6 tok/s`** |
+| **`L4-Turbo`** | `6,924.0` (`-28.0%`) | `692.4` | `+1,059 / +1,165` | `60.31 -> 52.03` | **`-39.8%`** | **`70.4–72.9 tok/s`** |
+
+- **Ready-to-Run `llama-quantize` Command** (requires `Q8_0` or `BF16` source GGUF + matching `.imatrix`; swap `l4_balanced_tensor_types.txt` -> `l4_fast_tensor_types.txt` for `L4-Fast`):
+  ```bash
+  ./engines/llama.cpp/build/bin/llama-quantize \
+    --imatrix /path/to/Qwen4-35B-A3B.imatrix \
+    $(awk '{printf "--tensor-type %s ", $0}' scripts/l4_balanced_tensor_types.txt) \
+    /path/to/Qwen4-35B-A3B-Q8_0.gguf \
+    /nixcord/data/qwen4/models/Lightcone-L4-Balanced/Qwen4-35B-A3B-L4-Balanced.gguf \
+    IQ2_S 8
+  ```
 - **Gate:** Must preserve `6/6` `quality_check.py`, PPL near `Slim2` (`1.930`) / `Heretic-v2` (`1.843`), and held-out coding/reasoning/needle benchmarks.
 
 ### Deferred / Rejected on RTX 3050 6 GB
