@@ -1447,6 +1447,10 @@ struct ggml_backend_cuda_context {
     cudaEvent_t  moe_h2d_event   = nullptr;
     bool         moe_h2d_wait_armed = false;
 
+    volatile uint32_t * moe_doorbell_host = nullptr;
+    uint32_t          * moe_doorbell_dev  = nullptr;
+    uint32_t            moe_doorbell_seq  = 0;
+
     cudaStream_t copy_stream() {
         if (moe_copy_stream == nullptr) {
             ggml_cuda_set_device(device);
@@ -1455,6 +1459,33 @@ struct ggml_backend_cuda_context {
         }
         return moe_copy_stream;
     }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    bool ensure_moe_doorbell() {
+        if (moe_doorbell_host != nullptr) {
+            return true;
+        }
+        ggml_cuda_set_device(device);
+        uint32_t * h_ptr = nullptr;
+        cudaError_t err = cudaHostAlloc((void **) &h_ptr, sizeof(uint32_t), cudaHostAllocMapped | cudaHostAllocPortable);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        uint32_t * d_ptr = nullptr;
+        err = cudaHostGetDevicePointer((void **) &d_ptr, (void *) h_ptr, 0);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            (void) cudaFreeHost((void *) h_ptr);
+            return false;
+        }
+        *h_ptr = 0;
+        moe_doorbell_host = h_ptr;
+        moe_doorbell_dev  = d_ptr;
+        moe_doorbell_seq  = 0;
+        return true;
+    }
+#endif
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};

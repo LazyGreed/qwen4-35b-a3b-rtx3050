@@ -94,7 +94,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <cstring>
 #include <vector>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "ggml-backend-dl.h"
@@ -1005,6 +1009,11 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     }
     if (moe_copy_stream != nullptr) {
         CUDA_CHECK(cudaStreamDestroy(moe_copy_stream));
+    }
+    if (moe_doorbell_host != nullptr) {
+        CUDA_CHECK(cudaFreeHost((void *) moe_doorbell_host));
+        moe_doorbell_host = nullptr;
+        moe_doorbell_dev  = nullptr;
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
@@ -3018,9 +3027,67 @@ static void ggml_backend_cuda_moe_h2d_mark(ggml_backend_t backend, bool has_copi
 #endif
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static __global__ void ggml_cuda_moe_doorbell_kernel(volatile uint32_t * flag, uint32_t seq) {
+    __threadfence_system();
+    *flag = seq;
+}
+#endif
+
 static void ggml_backend_cuda_sync_compute_stream(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    cudaStream_t stream = cuda_ctx->stream();
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool use_doorbell = []() {
+        const char * env = std::getenv("LLAMA_MOE_DOORBELL");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    if (use_doorbell && cuda_ctx->ensure_moe_doorbell()) {
+        ggml_cuda_set_device(cuda_ctx->device);
+        const uint32_t seq = ++cuda_ctx->moe_doorbell_seq;
+        ggml_cuda_moe_doorbell_kernel<<<1, 1, 0, stream>>>(cuda_ctx->moe_doorbell_dev, seq);
+        cudaError_t qerr = cudaStreamQuery(stream);
+        if (qerr == cudaSuccess) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return;
+        }
+        if (qerr != cudaErrorNotReady) {
+            CUDA_CHECK(qerr);
+        }
+
+        const int64_t t_start = ggml_time_us();
+        uint32_t iters = 0;
+        for (;;) {
+            const uint32_t cur = __atomic_load_n(cuda_ctx->moe_doorbell_host, __ATOMIC_ACQUIRE);
+            if ((int32_t)(cur - seq) >= 0) {
+                return;
+            }
+            if (++iters < 256) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+                __builtin_ia32_pause();
+#endif
+                continue;
+            }
+            const int64_t elapsed_us = ggml_time_us() - t_start;
+            if (elapsed_us < 100) {
+                iters = 0;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+                __builtin_ia32_pause();
+#endif
+                continue;
+            }
+            if (elapsed_us > 200000) {
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                return;
+            }
+#if defined(__linux__)
+            sched_yield();
+#endif
+            iters = 224;
+        }
+    }
+#endif
+    CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
 static void ggml_backend_cuda_sync_copy_stream(ggml_backend_t backend) {
