@@ -1258,13 +1258,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     arms_plan: List[Tuple[str, Optional[Dict[str, str]]]] = []
     if args.l2a_mode == "ab":
         arms_plan = [
-            ("l2a_off", {"LLAMA_LIGHTCONE_MOE": "0", "LLAMA_LIGHTCONE_MOE_H2D": "0"}),
-            ("l2a_on", {"LLAMA_LIGHTCONE_MOE": "1", "LLAMA_LIGHTCONE_MOE_H2D": "0"}),
+            ("l2a_off", {"LLAMA_LIGHTCONE_MOE": "0"}),
+            ("l2a_on", {"LLAMA_LIGHTCONE_MOE": "1"}),
         ]
     elif args.l2a_mode == "on":
-        arms_plan = [("l2a_on", {"LLAMA_LIGHTCONE_MOE": "1", "LLAMA_LIGHTCONE_MOE_H2D": "0"})]
+        arms_plan = [("l2a_on", {"LLAMA_LIGHTCONE_MOE": "1"})]
     elif args.l2a_mode == "off":
-        arms_plan = [("l2a_off", {"LLAMA_LIGHTCONE_MOE": "0", "LLAMA_LIGHTCONE_MOE_H2D": "0"})]
+        arms_plan = [("l2a_off", {"LLAMA_LIGHTCONE_MOE": "0"})]
     else:
         arms_plan = [("default", None)]
 

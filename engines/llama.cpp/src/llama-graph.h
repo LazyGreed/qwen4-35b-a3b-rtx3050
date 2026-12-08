@@ -268,7 +268,7 @@ public:
     const uint32_t n_outputs;
 };
 
-// Basalt #4: fixed-shape dynamic context rows + row->token_id map for DFlash2 listed-vocab LM head
+// Fixed-shape dynamic context rows + row->token_id map for DFlash2 listed-vocab LM head
 class llm_graph_input_dflash2_vocab : public llm_graph_input_i {
 public:
     llm_graph_input_dflash2_vocab(int64_t n_base, int64_t n_dyn, const std::vector<int32_t> * src_ids)

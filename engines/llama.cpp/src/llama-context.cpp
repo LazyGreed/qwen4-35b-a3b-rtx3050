@@ -527,7 +527,7 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
         };
 
-        // Phase 3A: Tiered QSA KV residency (VRAM + Host RAM + optional NVMe MAP_SHARED)
+        // Tiered QSA KV residency (VRAM + Host RAM + optional NVMe MAP_SHARED)
         if (const char * v = std::getenv("LLAMA_KV_RESIDENT")) {
             const int val = std::atoi(v);
             cparams.kv_resident_cells = val > 0 ? std::clamp<uint32_t>((uint32_t) val, 8192u, 65536u) : 0u;
@@ -539,15 +539,8 @@ llama_context::llama_context(
         }
         if (cparams.kv_resident_cells > 0 && cparams.n_ctx > cparams.kv_resident_cells &&
             !model.no_alloc() && model.arch != LLM_ARCH_DFLASH && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
-            const bool     do_lend     = std::getenv("LLAMA_KV_LEND") != nullptr;
-            const uint32_t saved_cells = cparams.n_ctx - cparams.kv_resident_cells;
-            const double   lend_mib    = do_lend ? ((double) saved_cells / 1024.0) * 5.625 : 0.0;
-            const size_t   lend_bytes  = (size_t) (lend_mib * 1024.0 * 1024.0);
-            if (do_lend && cparams.moe_cache_size > 0) {
-                cparams.moe_cache_size += lend_bytes;
-            }
-            LLAMA_LOG_INFO("%s: [CENTURION_TIERED_KV] enabled: n_ctx=%u resident=%u lend=%.2f MiB -> moe_cache=%.0f MiB spill_dir=%s\n",
-                __func__, cparams.n_ctx, cparams.kv_resident_cells, lend_mib,
+            LLAMA_LOG_INFO("%s: [TIERED_KV] enabled: n_ctx=%u resident=%u moe_cache=%.0f MiB spill_dir=%s\n",
+                __func__, cparams.n_ctx, cparams.kv_resident_cells,
                 cparams.moe_cache_size / (1024.0 * 1024.0),
                 cparams.kv_spill_dir.empty() ? "<RAM>" : cparams.kv_spill_dir.c_str());
         }
@@ -577,7 +570,7 @@ llama_context::llama_context(
             cparams.n_ctx          = dyn_kv_cap;
             cparams.n_ctx_seq      = dyn_kv_cap;
             cparams.moe_cache_size = dyn_mc_for_cap(dyn_kv_cap);
-            LLAMA_LOG_INFO("%s: [CENTURION_DYN_KV] enabled: max=%u init=%u moe_cache=%.0f MiB (base=%.0f MiB)\n",
+            LLAMA_LOG_INFO("%s: [DYN_KV] enabled: max=%u init=%u moe_cache=%.0f MiB (base=%.0f MiB)\n",
                 __func__, dyn_kv_max, dyn_kv_cap, cparams.moe_cache_size / (1024.0 * 1024.0), dyn_mc_base / (1024.0 * 1024.0));
         }
 
@@ -3294,13 +3287,13 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
-    static const bool centurion_prof = std::getenv("LLAMA_CENTURION_PROFILE") != nullptr;
-    const int64_t t_g0 = centurion_prof ? ggml_time_us() : 0;
+    static const bool perf_prof = std::getenv("LLAMA_PERF_PROFILE") != nullptr;
+    const int64_t t_g0 = perf_prof ? ggml_time_us() : 0;
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
-    if (centurion_prof && status == GGML_STATUS_SUCCESS) {
+    if (perf_prof && status == GGML_STATUS_SUCCESS) {
         const int64_t t_g1 = ggml_time_us();
         ggml_backend_sched_synchronize(sched.get());
         const int64_t t_g2 = ggml_time_us();
@@ -3309,7 +3302,7 @@ ggml_status llama_context::graph_compute(
             static int64_t df_n = 0, df_async = 0, df_sync = 0;
             df_n++; df_async += (t_g1 - t_g0); df_sync += (t_g2 - t_g1);
             if (df_n % 50 == 0) {
-                std::fprintf(stderr, "[CENTURION_CTX_DF2] n=%lld splits=%d async=%.2fms sync=%.2fms total=%.2fms\n",
+                std::fprintf(stderr, "[PERF_CTX_DF2] n=%lld splits=%d async=%.2fms sync=%.2fms total=%.2fms\n",
                     (long long) df_n, n_splits, (df_async / 1000.0) / df_n, (df_sync / 1000.0) / df_n, ((df_async + df_sync) / 1000.0) / df_n);
                 std::fflush(stderr);
             }
@@ -3317,7 +3310,7 @@ ggml_status llama_context::graph_compute(
             static int64_t tg_n = 0, tg_async = 0, tg_sync = 0;
             tg_n++; tg_async += (t_g1 - t_g0); tg_sync += (t_g2 - t_g1);
             if (tg_n % 50 == 0) {
-                std::fprintf(stderr, "[CENTURION_CTX_TGT] n=%lld splits=%d async=%.2fms sync=%.2fms total=%.2fms\n",
+                std::fprintf(stderr, "[PERF_CTX_TGT] n=%lld splits=%d async=%.2fms sync=%.2fms total=%.2fms\n",
                     (long long) tg_n, n_splits, (tg_async / 1000.0) / tg_n, (tg_sync / 1000.0) / tg_n, ((tg_async + tg_sync) / 1000.0) / tg_n);
                 std::fflush(stderr);
             }
@@ -3328,8 +3321,6 @@ ggml_status llama_context::graph_compute(
     if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched.get()) > 1) {
         pause_fn(tp);
     }
-
-    // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
     return status;
 }
@@ -3648,8 +3639,7 @@ void llama_context::dyn_rebalance(uint32_t new_cap, bool preserve_state) {
     const uint32_t old_cap = dyn_kv_cap;
     synchronize();
 
-    std::fprintf(stderr, "[CENTURION_DYN_KV] start rebalance %u -> %u (preserve=%d)\n", old_cap, new_cap, preserve_state ? 1 : 0);
-    std::fflush(stderr);
+    LLAMA_LOG_INFO("%s: [DYN_KV] start rebalance %u -> %u (preserve=%d)\n", __func__, old_cap, new_cap, preserve_state ? 1 : 0);
     std::vector<uint8_t> saved;
     if (preserve_state && memory) {
         llama_io_write_dummy io_dummy(false);
@@ -3689,10 +3679,9 @@ void llama_context::dyn_rebalance(uint32_t new_cap, bool preserve_state) {
     }
 
     const double dt_ms = (ggml_time_us() - t0) / 1000.0;
-    std::fprintf(stderr, "[CENTURION_DYN_KV] done rebalance %u -> %u, moe_cache=%.0f MiB (preserve=%d, saved=%.1f MiB, %.1f ms)\n",
-        old_cap, new_cap, cparams.moe_cache_size / (1024.0 * 1024.0),
+    LLAMA_LOG_INFO("%s: [DYN_KV] done rebalance %u -> %u, moe_cache=%.0f MiB (preserve=%d, saved=%.1f MiB, %.1f ms)\n",
+        __func__, old_cap, new_cap, cparams.moe_cache_size / (1024.0 * 1024.0),
         preserve_state ? 1 : 0, saved.size() / (1024.0 * 1024.0), dt_ms);
-    std::fflush(stderr);
 }
 
 class llama_io_write_file : public llama_io_write_i {

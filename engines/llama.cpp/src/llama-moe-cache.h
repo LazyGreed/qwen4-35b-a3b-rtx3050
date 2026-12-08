@@ -148,9 +148,9 @@ struct depth_control {
     }
 };
 
-// Lightcone-MoE: compact fixed-width cross-layer co-activation table
+// Compact fixed-width cross-layer MoE co-activation table
 // maps (il, e_prev) -> top-8 (e_next, EMA score) in ~670 KiB host RAM, zero VRAM
-struct lightcone_coact {
+struct moe_coact_table {
     static constexpr int   top_k     = 8;
     static constexpr float ema_decay = 0.96f;
 

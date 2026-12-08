@@ -14,7 +14,7 @@
 class llama_kv_cache;
 struct llama_model;
 
-// Telemetry counters for Tiered QSA KV Residency (Phase 3A).
+// Telemetry counters for Tiered QSA KV Residency.
 struct llama_kv_tiered_stats {
     uint64_t cold_misses     = 0;   // 4-token blocks fetched from Tier 1/2 into Tier 0 VRAM
     uint64_t hot_hits        = 0;   // 4-token blocks already resident in Tier 0 VRAM
@@ -57,11 +57,8 @@ public:
     uint32_t get_n_ctx()            const { return n_ctx; }
     uint32_t get_n_resident_cells() const { return n_resident_cells; }
     uint32_t get_block_size()       const { return block_size; }
-    uint32_t get_n_blocks_max()     const { return n_blocks_max; }
-    uint32_t get_n_vram_blocks()    const { return n_vram_blocks; }
     bool     is_nvme_backed()       const { return nvme_fd >= 0 && nvme_map != nullptr; }
     bool     has_spilled()          const { return spilled; }
-    const std::string & get_spill_path() const { return spill_path; }
 
     // One-time spill transition from GPU-direct identity fast-path (n_kv <= W_res) into tiered mode:
     // copies [0..min(W_res, max_cells)) from k_vram/v_vram -> k_backing/v_backing and seeds page tables.
@@ -124,9 +121,6 @@ public:
 
     // Invalidates an explicit list of logical cell indices across all layers.
     void invalidate_cells(const std::vector<uint32_t> & cell_ids);
-
-    llama_kv_tiered_stats get_stats() const { return stats; }
-    void                  reset_stats()     { stats = {}; }
 
 private:
     struct layer_state {

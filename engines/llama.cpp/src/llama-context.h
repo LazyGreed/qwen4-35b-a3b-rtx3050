@@ -351,7 +351,7 @@ private:
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
 
-    // Centurion Phase 1A: tiered dynamic KV <-> MoE cache VRAM lending (16K -> 32K -> 64K -> 128K)
+    // Tiered dynamic KV <-> MoE cache VRAM lending (16K -> 32K -> 64K -> 128K)
     bool                dyn_kv_enabled         = false;
     uint32_t            dyn_kv_max             = 0;
     uint32_t            dyn_kv_init            = 16384;
@@ -512,7 +512,7 @@ private:
 
     bool has_evaluated_once = false;
 
-    // Basalt #4: per-step dynamic extra vocab token IDs (>= LLAMA_DFLASH2_VOCAB) for DFlash2 LM head
+    // Per-step dynamic extra vocab token IDs (>= LLAMA_DFLASH2_VOCAB) for DFlash2 LM head
     std::vector<int32_t> dflash2_dyn_ids;
 
     // env: LLAMA_GRAPH_REUSE_DISABLE

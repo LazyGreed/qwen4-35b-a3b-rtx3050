@@ -82,7 +82,7 @@ public:
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
-    // Phase 3A: Tiered QSA KV residency (VRAM + Host RAM + optional NVMe)
+    // Tiered QSA KV residency (VRAM + Host RAM + optional NVMe)
     void init_tiered_kv(
             const llama_model & model,
             uint32_t            n_ctx,
@@ -148,7 +148,7 @@ private:
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
 
-    // Phase 3A: optional 3-tier QSA KV residency manager
+    // Optional 3-tier QSA KV residency manager
     std::unique_ptr<llama_kv_tiered> tiered_kv;
 
     // unique_ptr because kpool_layout is incomplete here
@@ -218,7 +218,7 @@ public:
     // nullptr with no indexer
     const llama_kv_cache_context * get_idx() const;
 
-    // Phase 3A: Tiered QSA KV residency (nullptr when LLAMA_KV_RESIDENT=0)
+    // Tiered QSA KV residency (nullptr when LLAMA_KV_RESIDENT=0)
     llama_kv_tiered * get_tiered_kv() const { return mem ? mem->get_tiered_kv() : nullptr; }
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified

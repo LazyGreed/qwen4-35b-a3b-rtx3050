@@ -98,7 +98,6 @@ case "$PROFILE" in
     export LLAMA_KV_RESIDENT=${LLAMA_KV_RESIDENT:-16384}
     export LLAMA_MTP_N_CTX=${LLAMA_MTP_N_CTX:-8192}
     export LLAMA_LIGHTCONE_MOE=${LLAMA_LIGHTCONE_MOE:-1}
-    export LLAMA_LIGHTCONE_MOE_H2D=${LLAMA_LIGHTCONE_MOE_H2D:-0}
     export LLAMA_HYBRID_COPY=${LLAMA_HYBRID_COPY:-1}
     export GGML_CUDA_GRAPH_MULTI_KEY=${GGML_CUDA_GRAPH_MULTI_KEY:-1}
     export GGML_CUDA_ASYNC_SET_TENSOR=${GGML_CUDA_ASYNC_SET_TENSOR:-1}
@@ -119,7 +118,6 @@ case "$PROFILE" in
     export LLAMA_KV_SPILL_DIR=${LLAMA_KV_SPILL_DIR:-/tmp/qsa_spill}
     mkdir -p "$LLAMA_KV_SPILL_DIR"
     export LLAMA_LIGHTCONE_MOE=${LLAMA_LIGHTCONE_MOE:-1}
-    export LLAMA_LIGHTCONE_MOE_H2D=${LLAMA_LIGHTCONE_MOE_H2D:-0}
     export LLAMA_ECOSPEC=${LLAMA_ECOSPEC:-1}
     export LLAMA_DFLASH2_VOCAB=${LLAMA_DFLASH2_VOCAB:-32768}
     export LLAMA_DFLASH2_DYN_ROWS=${LLAMA_DFLASH2_DYN_ROWS:-1024}
@@ -141,7 +139,6 @@ case "$PROFILE" in
     DFLASH2_MODEL=${DFLASH2_MODEL:-$MODELS/DFlash2/dflash2-Qwen4-35B-A3B-Q4_0.gguf}
     export LLAMA_KV_RESIDENT=${LLAMA_KV_RESIDENT:-16384}
     export LLAMA_LIGHTCONE_MOE=${LLAMA_LIGHTCONE_MOE:-1}
-    export LLAMA_LIGHTCONE_MOE_H2D=${LLAMA_LIGHTCONE_MOE_H2D:-0}
     export LLAMA_ECOSPEC=${LLAMA_ECOSPEC:-1}
     export LLAMA_DFLASH2_VOCAB=${LLAMA_DFLASH2_VOCAB:-32768}
     export LLAMA_DFLASH2_DYN_ROWS=${LLAMA_DFLASH2_DYN_ROWS:-1024}
@@ -176,7 +173,6 @@ esac
 if [ -n "${LLAMA_KV_RESIDENT:-}" ]; then export LLAMA_KV_RESIDENT; fi
 if [ -n "${LLAMA_KV_SPILL_DIR:-}" ]; then export LLAMA_KV_SPILL_DIR; fi
 if [ -n "${LLAMA_LIGHTCONE_MOE:-}" ]; then export LLAMA_LIGHTCONE_MOE; fi
-if [ -n "${LLAMA_LIGHTCONE_MOE_H2D:-}" ]; then export LLAMA_LIGHTCONE_MOE_H2D; fi
 if [ -n "${LLAMA_MOE_PROFILE_LOAD:-}" ]; then export LLAMA_MOE_PROFILE_LOAD; fi
 if [ -n "${LLAMA_MOE_PROFILE_SAVE:-}" ]; then export LLAMA_MOE_PROFILE_SAVE; fi
 if [ -n "${LLAMA_MTP_N_CTX:-}" ]; then export LLAMA_MTP_N_CTX; fi
@@ -185,16 +181,6 @@ if [ -n "${GGML_CUDA_GRAPH_CHUNK_SIZE:-}" ]; then export GGML_CUDA_GRAPH_CHUNK_S
 if [ -n "${GGML_CUDA_GRAPH_FAST_REPLAY:-}" ]; then export GGML_CUDA_GRAPH_FAST_REPLAY; fi
 if [ -n "${GGML_CUDA_MMF_DETERMINISTIC:-}" ]; then export GGML_CUDA_MMF_DETERMINISTIC; fi
 if [ -n "${LLAMA_MOE_DOORBELL:-}" ]; then export LLAMA_MOE_DOORBELL; fi
-
-# Drop the engram from the page cache only when memory gets tight. Measured to
-# hurt decode when it evicts the table aggressively, so it is off by default.
-if [ "${GOVERNOR:-0}" = 1 ]; then
-    # one governor at a time: a restart must not leak another daemon
-    pkill -f cache-governor.py 2>/dev/null || true
-    setsid nohup python3 "$(dirname "$0")/cache-governor.py" \
-        "$ENGRAM" --interval 30 --min-avail-gib 3 > "$LOGS/governor.log" 2>&1 &
-    echo $! > "$LOGS/governor.pid"
-fi
 
 # DEV_MODE=1: run inside a cgroup v2 scope (11G soft / 12G hard cap for mmap, 14G/15G for dio, nice 10)
 # with the pinned staging ring so mmap keeps ~14.4 GiB MemAvailable for cargo/rustc while holding ~51+ tok/s.

@@ -388,7 +388,7 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
             }
 
             // Place Hadamard rotation matrices on the layer's compute device rather than the KV
-            // backing buffer so that when KV backing lives on CPU (e.g. Phase 3A Tiered QSA KV),
+            // backing buffer so that when KV backing lives on CPU (e.g. Tiered QSA KV),
             // Q/K/V rotations stay on GPU instead of forcing CPU<->GPU graph splits per QSA layer.
             auto * dev = model.dev_layer(hparams.cache_layer_to_model(layer.il));
             const auto buft = dev ? ggml_backend_dev_buffer_type(dev)

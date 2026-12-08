@@ -629,7 +629,7 @@ void llama_kv_tiered::ensure_spilled_from_vram(ggml_backend_t backend, uint32_t 
 
         const double dt_ms = (double) (ggml_time_us() - t0) / 1000.0;
         LLAMA_LOG_INFO(
-            "%s: [CENTURION_TIERED_KV] spilled %u cells (%u blocks) across %zu layers (%.2f MiB D2H in %.2f ms)\n",
+            "%s: [TIERED_KV] spilled %u cells (%u blocks) across %zu layers (%.2f MiB D2H in %.2f ms)\n",
             __func__, spill_cells, spill_blocks, layers.size(),
             total_d2h_bytes / (1024.0 * 1024.0), dt_ms);
     }
@@ -1139,7 +1139,7 @@ bool llama_kv_tiered::stage_qsa_layer(
         }
 
         LLAMA_LOG_WARN(
-            "%s: [CENTURION_TIERED_KV] layer %d VRAM pool overflow (%zu unique blocks > %u slots, nt=%lld): "
+            "%s: [TIERED_KV] layer %d VRAM pool overflow (%zu unique blocks > %u slots, nt=%lld): "
             "masked %zu unstaged entries to -inf\n",
             __func__, il, unique_pools.size(), n_vram_blocks, (long long) nt, unstaged_mask_positions.size());
     }

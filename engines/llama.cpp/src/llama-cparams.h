@@ -60,8 +60,8 @@ struct llama_cparams {
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
 
-    uint32_t    kv_resident_cells = 0; // Phase 3A: Tier 0 VRAM QSA KV resident pool (0 = off, 8192..65536)
-    std::string kv_spill_dir;          // Phase 3A: optional Tier 2 NVMe MAP_SHARED spill directory
+    uint32_t    kv_resident_cells = 0; // Tier 0 VRAM QSA KV resident pool (0 = off, 8192..65536)
+    std::string kv_spill_dir;          // Optional Tier 2 NVMe MAP_SHARED spill directory
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host

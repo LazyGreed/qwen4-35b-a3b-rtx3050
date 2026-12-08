@@ -485,13 +485,13 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 
 static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
-        // Centurion SM86 small_k warp-parallel fast path: when 1 warp covers all K blocks (e.g. Qwen4 hc_*_up K=256,
+        // SM86 small_k warp-parallel fast path: when 1 warp covers all K blocks (e.g. Qwen4 hc_*_up K=256,
         // ffn_down_shexp K=512), run 4 independent warps/CTA (2 rows/warp = 8 rows/CTA) with zero __syncthreads()
         // and zero shared memory, avoiding the 16-CTA/SM occupancy cap on sm_86.
         if (table_id == MMVQ_PARAMETERS_GENERIC && small_k && ncols_dst >= 2 && ncols_dst <= 8) {
             return 4;
         }
-        // Centurion SM86 IQ4_XS nwarps=2 path: for K<=2048 (blocks_per_row_x <= 2*blocks_per_iter_1warp = 8),
+        // SM86 IQ4_XS nwarps=2 path: for K<=2048 (blocks_per_row_x <= 2*blocks_per_iter_1warp = 8),
         // 2 warps cover all K blocks in 1 iteration without leaving warps 2..3 idle.
         if (table_id == MMVQ_PARAMETERS_GENERIC && type == GGML_TYPE_IQ4_XS &&
                 ((small_k && ncols_dst == 1) || (halve_iters && ncols_dst == 2))) {

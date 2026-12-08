@@ -1317,16 +1317,16 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
-        static const bool centurion_prof = std::getenv("LLAMA_CENTURION_PROFILE") != nullptr;
+        static const bool perf_prof = std::getenv("LLAMA_PERF_PROFILE") != nullptr;
         static int64_t df2_calls = 0;
         static int64_t df2_us    = 0;
-        const int64_t t_df0 = centurion_prof ? ggml_time_us() : 0;
+        const int64_t t_df0 = perf_prof ? ggml_time_us() : 0;
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-        if (centurion_prof && ret == 0) {
+        if (perf_prof && ret == 0) {
             df2_us += (ggml_time_us() - t_df0);
             df2_calls++;
             if (df2_calls % 25 == 0) {
-                std::fprintf(stderr, "[CENTURION_DF2] calls=%lld avg_draft=%.2fms\n",
+                std::fprintf(stderr, "[PERF_DF2] calls=%lld avg_draft=%.2fms\n",
                     (long long) df2_calls, (df2_us / 1000.0) / df2_calls);
             }
         }
@@ -1647,9 +1647,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
-    // Centurion EcoSpec: online cost-aware optimal draft length k* = argmax_k E[committed(k)] / (T0 + k * c_tok)
+    // EcoSpec: online cost-aware optimal draft length k* = argmax_k E[committed(k)] / (T0 + k * c_tok)
     bool    ecospec_enabled       = false;
-    bool    ecospec_buckets       = false;  // quantize best_k to {0, min(3, n_max), n_max} to limit CUDA graph shapes
     double  ecospec_t0_ms         = 32.0;  // base verify+draft cycle ms at k=0
     double  ecospec_ctok_ms       =  6.0;  // marginal ms per extra drafted token (MoE misses + verify GEMM)
     double  ecospec_cal           =  0.88; // online EMA calibration factor for DFlash2 top-k softmax -> acceptance
@@ -1660,7 +1659,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     bool    hybrid_copy_override  = false;
     int32_t hybrid_copy_max       =  7;
 
-    // Basalt #4: DFlash2 listed draft vocab (0..df2_vocab_cap-1) + up to df2_dyn_rows dynamic context rows
+    // DFlash2 listed draft vocab (0..df2_vocab_cap-1) + up to df2_dyn_rows dynamic context rows
     int32_t               df2_vocab_cap = 0;
     int32_t               df2_dyn_rows  = 1024;
     int32_t               df2_n_vocab   = 0;
@@ -1693,18 +1692,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         df2_static_extra_ids.push_back(tid);
                     }
                 }
-                // Optional extra listed token IDs file (one integer token ID per line, e.g. Basalt qwen4-mtp.txt)
-                if (const char * list_path = std::getenv("LLAMA_DFLASH2_VOCAB_LIST")) {
-                    std::ifstream fin(list_path);
-                    int32_t tid = -1;
-                    while (fin >> tid) {
-                        if (tid >= df2_vocab_cap && tid < df2_n_vocab) {
-                            if (std::find(df2_static_extra_ids.begin(), df2_static_extra_ids.end(), tid) == df2_static_extra_ids.end()) {
-                                df2_static_extra_ids.push_back(tid);
-                            }
-                        }
-                    }
-                }
                 if ((int32_t) df2_static_extra_ids.size() > df2_dyn_rows) {
                     df2_static_extra_ids.resize((size_t) df2_dyn_rows);
                 }
@@ -1732,11 +1719,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             if (const char * v = std::getenv("LLAMA_ECOSPEC_T0")) {
                 ecospec_t0_ms = std::max(5.0, std::atof(v));
             }
-            if (const char * v = std::getenv("LLAMA_ECOSPEC_BUCKETS")) {
-                ecospec_buckets = std::atoi(v) != 0;
-            }
-            LOG_INF("%s: EcoSpec enabled (T0=%.1fms, c_tok=%.1fms, buckets=%d, cal=%.2f)\n",
-                    __func__, ecospec_t0_ms, ecospec_ctok_ms, (int) ecospec_buckets, ecospec_cal);
+            LOG_INF("%s: EcoSpec enabled (T0=%.1fms, c_tok=%.1fms, cal=%.2f)\n",
+                    __func__, ecospec_t0_ms, ecospec_ctok_ms, ecospec_cal);
         }
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
@@ -1779,7 +1763,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 continue;
             }
 
-            // Centurion Phase 2C: 0.01ms suffix-match code-copy fast path before DFlash2
+            // Suffix-match code-copy fast path before DFlash2
             const bool sample_mode = params.probabilistic && dp.result_q;
             if (hybrid_copy_enabled && !sample_mode && dp.prompt && dp.prompt->size() >= 12) {
                 const auto & pr = *dp.prompt;
@@ -1837,7 +1821,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return;
         }
 
-        // Basalt #4: populate up to df2_dyn_rows unique special + recent context token IDs >= df2_vocab_cap
+        // Populate up to df2_dyn_rows unique special + recent context token IDs >= df2_vocab_cap
         if (df2_vocab_cap > 0 && df2_dyn_rows > 0) {
             if (++df2_gen_epoch == 0) {
                 std::fill(df2_seen_gen.begin(), df2_seen_gen.end(), 0);
@@ -1929,7 +1913,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 ecospec_last_us = now_us;
 
                 const int32_t k_max = n_block_tokens - 1;
-                const int32_t k_mid = std::min<int32_t>(3, k_max);
 
                 std::vector<llama_token> cand_toks;
                 cand_toks.reserve(k_max);
@@ -1955,13 +1938,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     cum_p   *= p_i;
                     exp_tok += cum_p;
                     const double tps_k = exp_tok / (ecospec_t0_ms + i * ecospec_ctok_ms);
-                    const bool is_bucket = !ecospec_buckets || i == 1 || i == k_mid || i == k_max;
-                    if (is_bucket && tps_k > best_tps) {
+                    if (tps_k > best_tps) {
                         best_tps      = tps_k;
                         best_k        = i;
                         best_pred_acc = exp_tok - 1.0;
                     }
-                    if (cum_p < 0.05 && (!ecospec_buckets || i >= k_mid)) {
+                    if (cum_p < 0.05) {
                         break;
                     }
                 }

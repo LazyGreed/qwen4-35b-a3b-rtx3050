@@ -1167,7 +1167,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         *top_k_out = top_k;
     }
 
-    // Phase 3A: Tiered QSA KV residency hook (100% bypassed when LLAMA_KV_RESIDENT=0 / tiered_kv == nullptr
+    // Tiered QSA KV residency hook (100% bypassed when LLAMA_KV_RESIDENT=0 / tiered_kv == nullptr
     // or during GPU-direct identity fast-path when n_kv <= W_res and not yet spilled)
     llama_kv_tiered * tiered_kv = mctx_hyb->get_tiered_kv();
     const auto * mctx_attn      = mctx_hyb->get_attn();
@@ -1304,7 +1304,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     const auto * mctx_cur = inp->mctx;
 
-    // Phase 3A: Tiered QSA KV residency (100% bypassed when LLAMA_KV_RESIDENT=0 / tiered_kv == nullptr)
+    // Tiered QSA KV residency (100% bypassed when LLAMA_KV_RESIDENT=0 / tiered_kv == nullptr)
     const auto * mctx_hyb       = dynamic_cast<const llama_memory_hybrid_idx_context *>(mctx);
     llama_kv_tiered * tiered_kv = mctx_hyb ? mctx_hyb->get_tiered_kv() : nullptr;
 
@@ -2063,7 +2063,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
     ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
     ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
-    // Centurion SM86 fix: avoid 8192-batch 1x4 BF16xF32 GEMM (~1.05ms/step) with broadcast mul + sum_rows (~0.01ms)
+    // SM86 fast path: avoid 8192-batch 1x4 BF16xF32 GEMM (~1.05ms/step) with broadcast mul + sum_rows (~0.01ms)
     ggml_tensor * w_f32 = (w->type == GGML_TYPE_F32) ? w : ggml_cast(ctx0, w, GGML_TYPE_F32);
     ggml_tensor * y = ggml_sum_rows(ctx0, ggml_mul(ctx0, x, w_f32));
     y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));

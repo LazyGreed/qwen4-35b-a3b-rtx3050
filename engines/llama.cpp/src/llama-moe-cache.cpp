@@ -73,7 +73,7 @@ struct moe_cache_lru {
     std::vector<int32_t> misses;
     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
 
-    // Lightcone-MoE future-cone eviction protection
+    // Cross-layer future-cone eviction protection
     std::vector<uint32_t> future_pin; // [n_layer * n_expert]
     uint32_t future_pin_gen = 0;
     float    lc_pin_scale   = 1.0f;
@@ -117,7 +117,7 @@ struct moe_cache_lru {
         }
     }
 
-    void set_future_pins(int32_t il_next, const std::vector<moe_prefetch::lightcone_coact::entry> & preds) {
+    void set_future_pins(int32_t il_next, const std::vector<moe_prefetch::moe_coact_table::entry> & preds) {
         clear_future_pins();
         if (il_next < 0 || il_next >= (int32_t) slot_map.size()) {
             return;
@@ -263,40 +263,6 @@ struct moe_cache_lru {
             const int32_t rk = key_of[raw_res];
             if (rk >= 0 && future_pin[rk] == future_pin_gen) {
                 lc_pin_saves++;
-            }
-        }
-        return res;
-    }
-
-    // safe victim for proactive H2D prefetch: never evicts il_active's selected experts or future_pin'd experts
-    int32_t victim_for_prefetch(int32_t il_active) const {
-        int32_t res = -1;
-        double res_score = -1.0;
-        for (int c = 0; c < n_class; ++c) {
-            int32_t s = -1;
-            for (int32_t cur = head[c]; cur >= 0; cur = next[cur]) {
-                const int32_t k = key_of[cur];
-                if (k < 0) {
-                    return cur; // unused slot
-                }
-                if (il_active >= 0 && is_selected(il_active, k)) {
-                    continue;
-                }
-                if (future_pin[k] == future_pin_gen) {
-                    continue;
-                }
-                s = cur;
-                break;
-            }
-            if (s < 0) {
-                continue;
-            }
-            const int32_t key   = key_of[s];
-            const int64_t age   = clock[key_layer(key)] - last_use[key];
-            const double  score = std::ldexp((double) age, -c);
-            if (score > res_score) {
-                res       = s;
-                res_score = score;
             }
         }
         return res;
@@ -527,31 +493,19 @@ struct llama_moe_cache::impl {
         int64_t plan_us   = 0;
         int64_t upload_us = 0;
     };
-    bool centurion_prof = std::getenv("LLAMA_CENTURION_PROFILE") != nullptr;
-    bool centurion_layers = false;
-    uint64_t centurion_layers_interval = 500;
+    bool perf_prof = std::getenv("LLAMA_PERF_PROFILE") != nullptr;
     size_t n_cached_layers = 0;
-    std::vector<uint64_t> hits_l;
-    std::vector<uint64_t> misses_l;
-    std::vector<uint64_t> miss_bytes_l;
 
-    // Lightcone-MoE (L2): env-gated cross-layer co-activation, future-cone eviction protection, async VRAM H2D prefetch
+    // Cross-layer co-activation future-cone eviction protection (env-gated via LLAMA_LIGHTCONE_MOE)
     bool    lc_enabled   = false;
     float   lc_pin_scale = 0.25f;
-    bool    lc_h2d       = false;
-    int32_t lc_h2d_k     = 2;
-    float   lc_min_conf  = 2.0f;
-    moe_prefetch::lightcone_coact lc_coact;
+    moe_prefetch::moe_coact_table lc_coact;
     int32_t lc_prev_il = -1;
     std::vector<int32_t> lc_prev_uniq;
     std::vector<int32_t> lc_cur_uniq;
     std::vector<uint32_t> lc_seen;
     uint32_t lc_seen_gen = 0;
-    std::vector<moe_prefetch::lightcone_coact::entry> lc_next_preds;
-    std::vector<uint8_t> lc_h2d_prefetched;             // [n_layer]
-    std::vector<std::vector<int32_t>> lc_h2d_issued_ex; // [n_layer] experts prefetched for layer il
-    uint64_t lc_h2d_issued = 0;
-    uint64_t lc_h2d_hits   = 0;
+    std::vector<moe_prefetch::moe_coact_table::entry> lc_next_preds;
 
     static constexpr int64_t max_batch = 32;
     static constexpr size_t  max_history = 64; // experts per layer kept for prefetch, bounds the madvise calls
@@ -686,7 +640,7 @@ struct llama_moe_cache::impl {
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     std::unique_ptr<FILE, decltype(&fclose)> trace{ nullptr, &fclose };
 
-    // Basalt #7: 40x256 MoE expert heat profile live export & warm-start (opt-in, zero overhead when unset)
+    // 40x256 MoE expert heat profile live export & warm-start (opt-in, zero overhead when unset)
     int32_t               profile_n_layer  = 0;
     int32_t               profile_n_expert = 0;
     std::string           profile_save_path;
@@ -715,17 +669,6 @@ struct llama_moe_cache::impl {
                     profile_n_layer, profile_n_expert, profile_save_path.c_str());
             }
         }
-        if (const char * env = std::getenv("LLAMA_CENTURION_MOE_LAYERS"); env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0) {
-            centurion_layers = true;
-            char * end = nullptr;
-            const long long val = std::strtoll(env, &end, 10);
-            if (end != env && val > 1) {
-                centurion_layers_interval = (uint64_t) val;
-            }
-            hits_l.assign(model.layers.size(), 0);
-            misses_l.assign(model.layers.size(), 0);
-            miss_bytes_l.assign(model.layers.size(), 0);
-        }
         if (const char * env = std::getenv("LLAMA_LIGHTCONE_MOE"); env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0) {
             lc_enabled = true;
             if (const char * ps = std::getenv("LLAMA_LIGHTCONE_MOE_PIN_SCALE"); ps != nullptr && *ps != '\0') {
@@ -735,30 +678,11 @@ struct llama_moe_cache::impl {
                     lc_pin_scale = v;
                 }
             }
-            if (const char * h2d = std::getenv("LLAMA_LIGHTCONE_MOE_H2D"); h2d != nullptr && *h2d != '\0' && std::strcmp(h2d, "0") != 0) {
-                lc_h2d = true;
-            }
-            if (const char * hk = std::getenv("LLAMA_LIGHTCONE_MOE_H2D_K"); hk != nullptr && *hk != '\0') {
-                char * end = nullptr;
-                const long v = std::strtol(hk, &end, 10);
-                if (end != hk && v >= 0 && v <= 12) {
-                    lc_h2d_k = (int32_t) v;
-                }
-            }
-            if (const char * mc = std::getenv("LLAMA_LIGHTCONE_MOE_MIN_CONF"); mc != nullptr && *mc != '\0') {
-                char * end = nullptr;
-                const float v = std::strtof(mc, &end);
-                if (end != mc && std::isfinite(v) && v >= 0.0f) {
-                    lc_min_conf = v;
-                }
-            }
             lc_coact.init((int32_t) model.layers.size(), (int32_t) model.hparams.n_expert);
             lc_seen.assign(model.hparams.n_expert, 0);
-            lc_h2d_prefetched.assign(model.layers.size(), 0);
-            lc_h2d_issued_ex.resize(model.layers.size());
-            LLAMA_LOG_INFO("[LIGHTCONE_MOE] enabled: pin_scale=%.2f h2d=%d h2d_k=%d min_conf=%.2f table=%.1f KiB\n",
-                lc_pin_scale, lc_h2d ? 1 : 0, lc_h2d_k, lc_min_conf,
-                (double) (lc_coact.table.size() * sizeof(moe_prefetch::lightcone_coact::entry)) / 1024.0);
+            LLAMA_LOG_INFO("[MOE_COACT] enabled: pin_scale=%.2f table=%.1f KiB\n",
+                lc_pin_scale,
+                (double) (lc_coact.table.size() * sizeof(moe_prefetch::moe_coact_table::entry)) / 1024.0);
         }
         if (prefetch_depth > 0) {
             pf_layers.resize(model.layers.size());
@@ -902,8 +826,7 @@ struct llama_moe_cache::impl {
             write_trace_header(split_sum);
         }
         // optional per-group/per-layer VRAM budget weighting:
-        // default (and LLAMA_MOE_EQUAL_SLOTS=1): weight = g.host_bytes -> equal fraction of experts (equal slots/layer across quant groups)
-        // LLAMA_MOE_EQUAL_BYTES=1 (or LLAMA_MOE_EQUAL_SLOTS=0): weight = g.layers.size() -> uniform VRAM bytes/layer (more slots to smaller-quant groups)
+        // default: weight = g.host_bytes -> equal fraction of experts (equal slots/layer across quant groups)
         // LLAMA_MOE_CACHE_WEIGHTS=w0,w1,...: explicit positive VRAM-byte weights (len == groups.size() per-group, or len == n_layer summed per group)
         std::vector<double> group_weight(groups.size(), 0.0);
         const char * alloc_mode = "equal-slots";
@@ -950,15 +873,9 @@ struct llama_moe_cache::impl {
             }
         }
         if (!custom_weights) {
-            bool equal_bytes = false;
-            if (const char * es_env = std::getenv("LLAMA_MOE_EQUAL_SLOTS"); es_env != nullptr && *es_env != '\0') {
-                equal_bytes = std::strcmp(es_env, "0") == 0;
-            } else if (const char * eb_env = std::getenv("LLAMA_MOE_EQUAL_BYTES"); eb_env != nullptr && *eb_env != '\0') {
-                equal_bytes = std::strcmp(eb_env, "0") != 0;
-            }
-            alloc_mode = equal_bytes ? "equal-bytes" : "equal-slots";
+            alloc_mode = "equal-slots";
             for (size_t ig = 0; ig < groups.size(); ++ig) {
-                group_weight[ig] = equal_bytes ? (double) groups[ig].layers.size() : (double) groups[ig].host_bytes;
+                group_weight[ig] = (double) groups[ig].host_bytes;
             }
         }
         std::vector<double> dev_weight_sum(devices.size(), 0.0);
@@ -1288,44 +1205,13 @@ struct llama_moe_cache::impl {
         fwrite(ids.data(), sizeof(int32_t), ids.size(), trace.get());
     }
 
-    void print_layer_stats(uint64_t cycle) const {
-        std::vector<int32_t> live_slots(layers.size(), 0);
-        for (const group & g : groups) {
-            if (g.n_slots == 0) {
-                continue;
-            }
-            for (int32_t s = 0; s < g.n_slots; ++s) {
-                const int32_t key = g.lru.key_of[s];
-                if (key >= 0) {
-                    const int32_t il = g.lru.key_layer(key);
-                    if (il >= 0 && il < (int32_t) live_slots.size()) {
-                        live_slots[il]++;
-                    }
-                }
-            }
-        }
-        std::fprintf(stderr, "[CENTURION_MOE_LYR] === cycle=%" PRIu64 " ===\n", cycle);
-        for (size_t il = 0; il < layers.size(); ++il) {
-            if (layers[il].ig < 0) {
-                continue;
-            }
-            const uint64_t h = hits_l[il];
-            const uint64_t m = misses_l[il];
-            const double hit_pct = 100.0 * (double) h / std::max(1.0, (double) (h + m));
-            const double mb = (double) miss_bytes_l[il] / (1024.0 * 1024.0);
-            std::fprintf(stderr, "[CENTURION_MOE_LYR] il=%02zu hit=%5.2f%% miss=%" PRIu64 " mb=%.2f slots=%d\n",
-                il, hit_pct, m, mb, live_slots[il]);
-        }
-    }
-
-    void print_lightcone_stats(uint64_t cycle, bool is_final = false) const {
+    void print_coact_stats(uint64_t cycle, bool is_final = false) const {
         uint64_t pin_saves = 0;
         for (const group & g : groups) {
             pin_saves += g.lru.lc_pin_saves;
         }
-        const double hit_rate = lc_h2d_issued > 0 ? 100.0 * (double) lc_h2d_hits / (double) lc_h2d_issued : 0.0;
-        std::fprintf(stderr, "[LIGHTCONE_MOE] %scycles=%" PRIu64 " pin_saves=%" PRIu64 " h2d_issued=%" PRIu64 " h2d_hits=%" PRIu64 " h2d_hit_rate=%.2f%%\n",
-            is_final ? "final " : "", cycle, pin_saves, lc_h2d_issued, lc_h2d_hits, hit_rate);
+        LLAMA_LOG_INFO("[MOE_COACT] %scycles=%" PRIu64 " pin_saves=%" PRIu64 "\n",
+            is_final ? "final " : "", cycle, pin_saves);
     }
 
     void warm_start_from_profile(const char * load_path) {
@@ -1548,13 +1434,7 @@ struct llama_moe_cache::impl {
         save_profile();
         log_stats();
         if (lc_enabled && stats_small.calls > 0 && n_cached_layers > 0) {
-            print_lightcone_stats(stats_small.calls / n_cached_layers, true);
-        }
-        if (centurion_layers && stats_small.calls > 0 && n_cached_layers > 0) {
-            const uint64_t period = n_cached_layers * centurion_layers_interval;
-            if (stats_small.calls % period != 0) {
-                print_layer_stats(stats_small.calls / n_cached_layers);
-            }
+            print_coact_stats(stats_small.calls / n_cached_layers, true);
         }
     }
 
@@ -1712,7 +1592,7 @@ struct llama_moe_cache::impl {
             }
         };
 
-        const int64_t t_s0 = centurion_prof ? ggml_time_us() : 0;
+        const int64_t t_s0 = perf_prof ? ggml_time_us() : 0;
         if (sel_dense) {
             const size_t nbytes = n_ids * sizeof(int32_t);
             if (sel_on_backend) {
@@ -1750,7 +1630,7 @@ struct llama_moe_cache::impl {
                 }
             }
         }
-        const int64_t t_s1 = centurion_prof ? ggml_time_us() : 0;
+        const int64_t t_s1 = perf_prof ? ggml_time_us() : 0;
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -1773,10 +1653,8 @@ struct llama_moe_cache::impl {
             l.cpu_acc = acc & 0xffff;
             return (size_t) (acc >> 16);
         };
-        const int64_t t_p0 = centurion_prof ? ggml_time_us() : 0;
-        const bool was_h2d_prefetched = lc_enabled && lc_h2d_prefetched[il] != 0;
+        const int64_t t_p0 = perf_prof ? ggml_time_us() : 0;
         if (lc_enabled) {
-            lc_h2d_prefetched[il] = 0;
             if (n_tokens <= prefetch_max_tokens) {
                 if (++lc_seen_gen == 0) {
                     std::fill(lc_seen.begin(), lc_seen.end(), 0);
@@ -1790,15 +1668,6 @@ struct llama_moe_cache::impl {
                         lc_seen[e] = lc_seen_gen;
                         lc_cur_uniq.push_back(e);
                     }
-                }
-                // score any proactive H2D prefetches issued for this layer by il - 1
-                if (!lc_h2d_issued_ex[il].empty()) {
-                    for (int32_t pe : lc_h2d_issued_ex[il]) {
-                        if (pe >= 0 && pe < n_exp && lc_seen[pe] == lc_seen_gen) {
-                            lc_h2d_hits++;
-                        }
-                    }
-                    lc_h2d_issued_ex[il].clear();
                 }
                 // update online cross-layer co-activation table: (il - 1, prev_uniq) -> (il, cur_uniq)
                 if (lc_prev_il >= 0 && il == lc_prev_il + 1) {
@@ -1816,7 +1685,6 @@ struct llama_moe_cache::impl {
                 lc_prev_il = il;
                 lc_prev_uniq = lc_cur_uniq;
             } else {
-                lc_h2d_issued_ex[il].clear();
                 lc_next_preds.clear();
                 g.lru.clear_future_pins();
                 lc_prev_il = -1;
@@ -1851,7 +1719,7 @@ struct llama_moe_cache::impl {
             }
         };
 
-        const int64_t t_u0 = centurion_prof ? ggml_time_us() : 0;
+        const int64_t t_u0 = perf_prof ? ggml_time_us() : 0;
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
@@ -1904,100 +1772,10 @@ struct llama_moe_cache::impl {
             }
         }
         if (use_copy_stream) {
-            d.moe_h2d_mark(backend, !fills.empty() || was_h2d_prefetched);
+            d.moe_h2d_mark(backend, !fills.empty());
         }
 
-        // Lightcone-MoE proactive async VRAM H2D prefetch for layer il + 1 on copy stream,
-        // overlapping layer il FFN + layer il + 1 attention without blocking stream 0
-        if (lc_enabled && lc_h2d && lc_h2d_k > 0 && use_copy_stream && n_tokens <= prefetch_max_tokens &&
-                !lc_next_preds.empty() && il + 1 < (int32_t) layers.size()) {
-            const int32_t il_next = il + 1;
-            layer & l_next = layers[il_next];
-            if (l_next.ig >= 0 && groups[l_next.ig].id == g.id) {
-                group & g_next = groups[l_next.ig];
-                int32_t * next_slots = g_next.lru.slot_map[il_next];
-                const int32_t il_active_guard = (l_next.ig == l.ig) ? il : -1;
-                int32_t issued = 0;
-                lc_h2d_issued_ex[il_next].clear();
-                for (const auto & cand : lc_next_preds) {
-                    if (issued >= lc_h2d_k || cand.score < lc_min_conf) {
-                        break;
-                    }
-                    const int32_t e_next = cand.expert;
-                    if (next_slots == nullptr || e_next < 0 || e_next >= g_next.lru.n_expert || next_slots[e_next] < g_next.n_slots) {
-                        continue; // already cached in VRAM
-                    }
-                    // verify pinned staging ring has enough room without overwriting in-flight layer-il copies
-                    if (d.stage_ptr != nullptr) {
-                        size_t need_stage = 0;
-                        for (size_t ip = 0; ip < l_next.experts.size(); ++ip) {
-                            const ggml_tensor * w = l_next.experts[ip];
-                            const bool w_pinned = w->buffer == nullptr ||
-                                ggml_backend_buffer_get_type(w->buffer) == d.host_buft;
-                            if (!w_pinned) {
-                                need_stage += GGML_PAD(w->nb[2], 256);
-                            }
-                        }
-                        if (d.stage_off + need_stage > d.stage_size) {
-                            break;
-                        }
-                    }
-                    const int32_t s = g_next.lru.victim_for_prefetch(il_active_guard);
-                    if (s < 0) {
-                        break;
-                    }
-                    if (g_next.lru.key_of[s] >= 0) {
-                        const int32_t old_key = g_next.lru.key_of[s];
-                        const int32_t old_il  = g_next.lru.key_layer(old_key);
-                        g_next.lru.slot_map[old_il][g_next.lru.key_expert(old_key)] = g_next.lru.empty;
-                        if (prefetch_depth > 0) {
-                            pf_map_gen[old_il].fetch_add(1, std::memory_order_relaxed);
-                        }
-                    } else {
-                        g_next.lru.n_filled++;
-                    }
-                    const int32_t key_next = g_next.lru.make_key(il_next, e_next);
-                    g_next.lru.key_of[s] = key_next;
-                    next_slots[e_next]   = s;
-                    g_next.lru.move(s, g_next.lru.class_of(key_next));
-                    if (prefetch_depth > 0) {
-                        pf_map_gen[il_next].fetch_add(1, std::memory_order_relaxed);
-                    }
-                    for (size_t ip = 0; ip < l_next.experts.size(); ++ip) {
-                        const ggml_tensor * w    = l_next.experts[ip];
-                        ggml_tensor       * bank = g_next.banks[ip];
-                        const size_t expert_size = w->nb[2];
-                        const bool w_pinned = d.stage_ptr == nullptr || w->buffer == nullptr ||
-                            ggml_backend_buffer_get_type(w->buffer) == d.host_buft;
-                        const uint8_t * src_ptr = (const uint8_t *) w->data + (size_t) e_next * expert_size;
-                        const size_t    dst_off = (size_t) s * expert_size;
-                        if (w_pinned) {
-                            d.set_copy_stream(backend, bank, src_ptr, dst_off, expert_size);
-                        } else {
-                            uint8_t * dst_stage = d.stage_ptr + d.stage_off;
-                            std::memcpy(dst_stage, src_ptr, expert_size);
-                            d.set_copy_stream(backend, bank, dst_stage, dst_off, expert_size);
-                            d.stage_off += GGML_PAD(expert_size, 256);
-                        }
-                        bytes += expert_size;
-                        for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
-                            if (ggml_tensor * scale_bank = g_next.scale_banks[ip][k]) {
-                                const int64_t rows = g_next.scale_rows[ip][k];
-                                const size_t scale_size = rows * sizeof(float);
-                                d.set_copy_stream(backend, scale_bank, l_next.scales[ip][k].data() + e_next * rows, (size_t) s * scale_size, scale_size);
-                                bytes += scale_size;
-                            }
-                        }
-                    }
-                    lc_h2d_prefetched[il_next] = 1;
-                    lc_h2d_issued_ex[il_next].push_back(e_next);
-                    lc_h2d_issued++;
-                    issued++;
-                }
-            }
-        }
-
-        const int64_t t_u1 = centurion_prof ? ggml_time_us() : 0;
+        const int64_t t_u1 = perf_prof ? ggml_time_us() : 0;
         const bool is_small = ids.size() <= (size_t) 8*n_expert_used;
         stats & st = is_small ? stats_small : stats_large;
         st.hits   += n_hit;
@@ -2005,24 +1783,14 @@ struct llama_moe_cache::impl {
         st.cpu    += cpu.size();
         st.bytes  += bytes;
         st.calls  += 1;
-        if (centurion_layers && is_small) {
-            hits_l[il]       += n_hit;
-            misses_l[il]     += fills.size() + cpu.size();
-            miss_bytes_l[il] += bytes;
-            const uint64_t denom  = std::max<size_t>(1, n_cached_layers);
-            const uint64_t period = denom * centurion_layers_interval;
-            if (st.calls % period == 0) {
-                print_layer_stats(st.calls / denom);
-            }
-        }
         if (lc_enabled && is_small && n_cached_layers > 0) {
             const uint64_t denom  = std::max<size_t>(1, n_cached_layers);
             const uint64_t period = denom * 500;
             if (st.calls % period == 0) {
-                print_lightcone_stats(st.calls / denom, false);
+                print_coact_stats(st.calls / denom, false);
             }
         }
-        if (centurion_prof) {
+        if (perf_prof) {
             st.sync_us   += (t_s1 - t_s0);
             st.plan_us   += (t_u0 - t_p0);
             st.upload_us += (t_u1 - t_u0);
@@ -2033,7 +1801,7 @@ struct llama_moe_cache::impl {
                 const double sy_ms  = (st.sync_us / 1000.0) / cycles;
                 const double up_ms  = (st.upload_us / 1000.0) / cycles;
                 const double pl_ms  = (st.plan_us / 1000.0) / cycles;
-                std::fprintf(stderr, "[CENTURION_MOE] cycles=%.0f hit=%.2f%% miss/lyr=%.2f mb/cyc=%.2f sync_wait=%.2fms plan=%.2fms upload_api=%.2fms eff_bw=%.2fGB/s\n",
+                std::fprintf(stderr, "[PERF_MOE] cycles=%.0f hit=%.2f%% miss/lyr=%.2f mb/cyc=%.2f sync_wait=%.2fms plan=%.2fms upload_api=%.2fms eff_bw=%.2fGB/s\n",
                     cycles, 100.0 * st.hits / std::max(1.0, n_tot), st.misses / (double) st.calls, mb_cyc, sy_ms, pl_ms, up_ms,
                     up_ms > 0.001 ? (mb_cyc / 1024.0) / (up_ms / 1000.0) : 0.0);
             }

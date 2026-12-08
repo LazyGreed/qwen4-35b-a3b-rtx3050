@@ -3914,7 +3914,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         std::sort(sorted.begin(), sorted.end(), [](const auto & a, const auto & b) { return a.second.ms > b.second.ms; });
                         double tot = 0.0;
                         for (const auto & kv : sorted) tot += kv.second.ms;
-                        std::fprintf(stderr, "[CENTURION_CUDA_PROF] nodes=%lld total_gpu_ms=%.1f\n", (long long) prof_nodes, tot);
+                        std::fprintf(stderr, "[CUDA_OP_PROF] nodes=%lld total_gpu_ms=%.1f\n", (long long) prof_nodes, tot);
                         for (size_t k = 0; k < std::min<size_t>(20, sorted.size()); ++k) {
                             std::fprintf(stderr, "  %6.2f%% | %8.2f ms | %6lld calls | %s\n",
                                 100.0 * sorted[k].second.ms / std::max(1e-6, tot),
