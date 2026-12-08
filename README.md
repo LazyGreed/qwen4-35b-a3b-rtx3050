@@ -5,11 +5,11 @@
 **62.65 tok/s sustained `rust_2k` (Native MTP `shared-Q4_0`), 85.18 tok/s peak on a single 6 GB RTX 3050 Laptop**<br>
 **71.69 tok/s at 256K (`36.42–39.52 tok/s` occupied 35K–96K NVMe spill)**
 
-[![128K Decode](https://img.shields.io/static/v1?label=128K%20Decode&message=62.65%20%2F%2085.18%20tok%2Fs&color=16A34A&style=flat-square)](#benchmarks)
-[![256K Decode](https://img.shields.io/static/v1?label=256K%20Tiered&message=71.69%20%2F%2036.42%4096K&color=2563EB&style=flat-square)](#benchmarks)
+[![128K Decode](https://img.shields.io/badge/128K_Decode-62.65_tps_%7C_85.18_peak-16A34A?style=flat-square)](#benchmarks)
+[![256K Decode](https://img.shields.io/badge/256K_Tiered-71.69_tps_%7C_36.42@96K-2563EB?style=flat-square)](#benchmarks)
 [![Architecture](https://img.shields.io/badge/VRAM-6_GB_SM86-76B900?style=flat-square&logo=nvidia&logoColor=white)](#architecture)
 [![Quick Start](https://img.shields.io/badge/Quick_Start-3_Steps-0891B2?style=flat-square)](#quick-start)
-[![Quality](https://img.shields.io/static/v1?label=Quality&message=6%2F6%20PASS&color=7C3AED&style=flat-square)](#quality)
+[![Quality](https://img.shields.io/badge/Quality-6_of_6_PASS-7C3AED?style=flat-square)](#quality)
 
 [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Profiles](#profiles) · [Quality](#quality) · [Docs](docs/README.md)
 
