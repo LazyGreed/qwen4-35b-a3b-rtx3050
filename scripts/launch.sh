@@ -7,7 +7,7 @@
 # fast        : 6 expert layers in VRAM, 16K context, q8_0 KV, MTP speculative decoding
 # balanced    : 4 expert layers in VRAM, 32K context, q8_0 KV, MTP speculative decoding
 # quality     : 2 expert layers in VRAM, 64K context, q8_0 KV, MTP speculative decoding
-# mtp-l2a     : Slim2 + MTP shared-Q4_0, 128K ctx, 16K resident KV, L2-A Lightcone-MoE, mc2560
+# mtp-l2a     : Slim2 + MTP shared-Q4_0, 128K ctx, 16K resident KV, L2-A Lightcone-MoE, mc2816
 # 256k-spill  : Slim2 + DFlash2 Q4_0, 256K ctx, 16K resident KV + NVMe spill, L2-A, mc2816
 # heretic-l2a : Heretic-v2 IQ2_S + DFlash2 Q4_0, 128K ctx, 16K resident KV, L2-A, mc2816
 # 256k        : 2 expert layers in VRAM, 256K context (262144), q4_0 KV (~5.58 GiB VRAM)
@@ -109,7 +109,7 @@ case "$PROFILE" in
     if [ -z "${LLAMA_MOE_PROFILE_LOAD+x}" ] && [ -f "$QWEN4_REPO/profiles/slim2_40x256_heat.prof" ]; then
       export LLAMA_MOE_PROFILE_LOAD="$QWEN4_REPO/profiles/slim2_40x256_heat.prof"
     fi
-    MC_BASE=${MC_BASE:-2560}
+    MC_BASE=${MC_BASE:-2816}
     common+=( -ngl 99 -ncmoe 41 -c 131072 -b 2048 -ub 256 -ctk q4_0 -ctv q4_0 -bs --spec-type draft-mtp -md "$MTP_MODEL" -ngld 99 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-max 2 --moe-cache-mib "$MC_BASE" --no-warmup ) ;;
   256k-spill)
     M=${SLIM2_MODEL:-$MODELS/GSQ-RCO-IQ2_S-Slim2/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-Slim2-00001-of-00002.gguf}

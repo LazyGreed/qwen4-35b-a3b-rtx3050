@@ -132,7 +132,7 @@ gated_delta_net_cuda(const float * q,
             }
         }
 
-        if (rep.keep) {
+        if (rep.keep && n_r > 0) {
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
                 state[col * S_v + r * lanes_per_col + lane_in_col] = s_shard[r];
