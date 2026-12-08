@@ -59,6 +59,15 @@ All estimator state lives in tiny pinned CPU / scratch buffers (sub-megabyte foo
 
 Mechanisms are ordered strictly by **expected `sync_wait` / `mb/cyc` payoff** and **exactness**: lossless scheduling and prefetch mechanisms (`L1`–`L3`) come first; offline approximate quantization (`L4`) is strictly gated on held-out quality; low-ceiling ideas are explicitly deferred/rejected.
 
+### Lightcone Mechanism Scoreboard
+
+| Mechanism | Status | Verified Result |
+| :--- | :--- | :--- |
+| **L1 — Lightcone-Spec** | **REJECTED** | Reverted — fixed `n_max=2` MTP already sits near the PCIe amortization optimum |
+| **L2-A — Lightcone-MoE** | **ACCEPTED** | **`+6.35%` / `63.64 tok/s`** (`59.40 -> 63.17 tok/s` mean, `-6.4%` `mb/cyc`, `+0 MiB` VRAM) |
+| **L3 — Lightcone-KV** | **REJECTED** | Reverted — `+8.4%` at 35K (`49.69 tok/s`) but `-6.5%` at 65K (`43.80 tok/s`), `+22–24 MiB` VRAM |
+| **L4 — Lightcone-Quant** | **IN PROGRESS** | Offline perturbation-amplification mixed-bit allocation (`mb/cyc` target `-15–20%`) |
+
 ### L1 — Lightcone-Spec *(Tested · Rejected)*
 - **Target Bottleneck:** Speculative MoE PCIe thrash (`115 -> 188 MB/cyc`) during low-confidence verify batches vs. under-speculation on deterministic spans.
 - **Mechanism:** Dynamically adapt MTP / DFlash2 speculation depth `n_max ∈ {1..4}` per step using the shared influence estimator's **draft top-1/top-2 logit margin** combined with **recent routing stability**.
@@ -86,12 +95,23 @@ Mechanisms are ordered strictly by **expected `sync_wait` / `mb/cyc` payoff** an
 
 - **Verdict:** **L2-A Accepted (`LLAMA_LIGHTCONE_MOE=1 LLAMA_LIGHTCONE_MOE_H2D=0`)** — reproducibly cuts MoE PCIe traffic by **-7.36 MB/cyc (-6.4%)**, raises cache hit rate by **+1.09%**, and lifts `rust_2k` committed throughput by **+6.35%** (`59.40 -> 63.17 tok/s`) with zero VRAM overhead and 100% exact math (note: greedy `temp=0` CUDA `MUL_MAT_ID`/FA has minor run-to-run FP tie-breaking drift even between identical Control runs; L2-A matches the exact Control trajectory set including identical `c0a92b34718c` on `code_edit`). Proactive H2D (`L2-B/C`) remains env-gated OFF because `21.6%–27.1%` prediction precision wastes ~73–78% of speculative PCIe bandwidth.
 
-### L3 — Lightcone-KV *(Secondary, `>16K` Spill · 100% Exact)*
+### L3 — Lightcone-KV *(Tested · Rejected)*
 - **Target Bottleneck:** Synchronous QSA KV spill stalls (`splits=52`) at occupied `35K / 65K / 96K / 128K / 256K` contexts (`39.52 / 38.52 / 36.42 tok/s`).
 - **Mechanism:** 1-layer-ahead asynchronous QSA page prefetch from host RAM / NVMe (`LLAMA_KV_SPILL_DIR`) into GPU `k_stage`/`v_stage` using **previous-step `top_k` pool neighborhoods** ($I_{t-1}^{(q)}$ plus adjacent neighbor pages).
 - **Exactness:** 100% exact attention — if a newly selected `top_k` page missed prefetch, fall back seamlessly to the synchronous spill load.
+- **Measured A/B Result (35K & 65K Occupied Context Spill):**
 
-### L4 — Lightcone-Quant *(Offline · Approximate, Quality-Gated)*
+| Config | Context | `pp` (tok/s) | `tg` (tok/s) | `acc` | Needle / Parity | Peak VRAM |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Control** (`LC=0`) | `35K` | `279.11` | `45.83` | `57.0%` | `PASS` | `5557 MiB` |
+| **Control** (`LC=0`) | `65K` | `181.91` | `46.82` | `64.3%` | `PASS` | `5565 MiB` |
+| **L3 v2** (`LC=1, nt<=32`) | `35K` | `276.98` | `49.69 (+8.4%)` | `60.8%` | `PASS` | `5579 MiB` |
+| **L3 v2** (`LC=1, nt<=32`) | `65K` | `177.29` | `43.80 (-6.5%)` | `66.2%` | `PASS` | `5589 MiB` |
+
+- **Telemetry & Root Cause:** 65K decode had only `34,120` raw KV misses (`581.8 ms` total H2D across 500 stages, `~1.1 ms/stage`) vs `133,568` `posix_madvise` neighbor blocks (~4× wasted readahead overhead), added `+22–24 MiB` VRAM, and the baseline already coalesced contiguous VRAM runs.
+- **Verdict:** **REJECTED & REVERTED** — net `-6.5%` decode regression at 65K (`46.82 -> 43.80 tok/s`) with `+22–24 MiB` VRAM overhead and negligible H2D bottleneck ceiling (`~1.1 ms/stage`).
+
+### L4 — Lightcone-Quant *(In Progress · Offline · Approximate, Quality-Gated)*
 - **Target Bottleneck:** Raw per-expert PCIe payload (`mb/cyc`) on cache misses.
 - **Mechanism:** Offline **perturbation-amplification mixed-bit allocation** — measure how quantization perturbations at each MoE layer/expert propagate through the remaining network to final logits (empirical Jacobian / KL amplification profile). Allocate `IQ2_XS` to low-amplification late MoE experts while keeping high-amplification early/sensitive experts at `IQ2_S` or higher.
 - **Target Payoff:** Shrink `mb/cyc` by **15–20%** on PCIe misses, directly reducing `sync_wait`.
