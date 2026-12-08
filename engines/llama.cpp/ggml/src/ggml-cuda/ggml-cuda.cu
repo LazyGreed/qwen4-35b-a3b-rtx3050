@@ -3010,6 +3010,7 @@ static void ggml_backend_cuda_moe_h2d_mark(ggml_backend_t backend, bool has_copi
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     cudaStream_t cs = cuda_ctx->copy_stream();
     CUDA_CHECK(cudaEventRecord(cuda_ctx->moe_h2d_event, cs));
+    (void) cudaStreamQuery(cs);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11010
     cuda_ctx->moe_h2d_wait_armed = true;
 #else
