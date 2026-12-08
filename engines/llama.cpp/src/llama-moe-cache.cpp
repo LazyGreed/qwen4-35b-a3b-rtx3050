@@ -528,6 +528,8 @@ struct llama_moe_cache::impl {
     std::vector<moe_prefetch::moe_coact_table::entry> lc_next_preds;
     int32_t lc_h2d_prefetch = 0;
     std::vector<uint8_t> pf_armed;
+    int32_t tail_prune_keep = 0;
+    std::vector<int32_t> tail_keep_ids;
 
     static constexpr int64_t max_batch = 32;
     static constexpr size_t  max_history = 64; // experts per layer kept for prefetch, bounds the madvise calls
@@ -691,6 +693,14 @@ struct llama_moe_cache::impl {
                     profile_n_layer, profile_n_expert, profile_save_path.c_str());
             }
         }
+        if (const char * tp = std::getenv("LLAMA_MOE_TAIL_PRUNE"); tp != nullptr && *tp != '\0') {
+            const int32_t v = std::atoi(tp);
+            if (v > 0 && v < n_expert_used) {
+                tail_prune_keep = v;
+                LLAMA_LOG_INFO("[MOE_TAIL_PRUNE] enabled: keep_head=%d/%d (cached tail hits kept, cold tail misses zeroed)\n",
+                    tail_prune_keep, n_expert_used);
+            }
+        }
         if (const char * env = std::getenv("LLAMA_LIGHTCONE_MOE"); env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0) {
             lc_enabled = true;
             if (const char * ps = std::getenv("LLAMA_LIGHTCONE_MOE_PIN_SCALE"); ps != nullptr && *ps != '\0') {
@@ -797,6 +807,9 @@ struct llama_moe_cache::impl {
         // with misses on the CPU, the n_zero slots after the cached ones stay zero: the device computes these misses as zero
         // one extra slot at the end, CUDA MMQ can read past the last expert
         n_zero = cpu_share > 0.0f ? std::min<int32_t>(n_expert_used, 64) : 0;
+        if (tail_prune_keep > 0 && tail_prune_keep < n_expert_used) {
+            n_zero = std::max<int32_t>(n_zero, n_expert_used - tail_prune_keep);
+        }
         auto alloc_size = [&](const group & g, int32_t n_slots) {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
             size_t res = 0;
@@ -937,7 +950,7 @@ struct llama_moe_cache::impl {
                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
             }
             n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar;
-            n_tensors_host  += g.layers.size()*(n_zero > 0 ? 4 : 2); // slot_map, slots_host, and (if n_zero > 0) slots_host_cpu + cpu_map
+            n_tensors_host  += g.layers.size()*(cpu_share > 0.0f ? 4 : 2); // slot_map, slots_host, and (if cpu_share > 0) slots_host_cpu + cpu_map
         }
         if (n_tensors_host == 0) {
             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
@@ -1042,7 +1055,7 @@ struct llama_moe_cache::impl {
                 layer_of[l.slots_host] = { il, false };
                 buf_host_size += GGML_PAD(ggml_nbytes(l.slots_host), alignment_host);
 
-                if (n_zero > 0) {
+                if (cpu_share > 0.0f) {
                     l.slots_host_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, n_expert_used, max_batch);
                     ggml_format_name(l.slots_host_cpu, "moe_cache.slots_host_cpu-%d", il);
                     layer_of[l.slots_host_cpu] = { il, true };
@@ -1717,8 +1730,25 @@ struct llama_moe_cache::impl {
             }
         }
         size_t n_hit = 0;
-        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
-            GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+        const bool do_tail_prune = tail_prune_keep > 0 && tail_prune_keep < n_used && !has_cpu && n_tokens <= 16;
+        if (do_tail_prune) {
+            const int32_t * cur_map = (const int32_t *) l.slot_map->data;
+            tail_keep_ids.clear();
+            for (int64_t it = 0; it < n_tokens; ++it) {
+                for (int32_t r = 0; r < n_used; ++r) {
+                    const int32_t e = ids[(size_t) (it * n_used + r)];
+                    if (r < tail_prune_keep || cur_map[e] < g.n_slots) {
+                        tail_keep_ids.push_back(e);
+                    }
+                }
+            }
+            if (!g.lru.plan(il, tail_keep_ids.data(), tail_keep_ids.size(), n_tokens, n_used, 0, n_cpu, fills, cpu, n_hit)) {
+                GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+            }
+        } else {
+            if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+                GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+            }
         }
         if (prefetch_depth > 0 && !fills.empty()) {
             // the cached set of this layer changed: a request made from the older slot map is no longer trustworthy
@@ -1890,10 +1920,27 @@ struct llama_moe_cache::impl {
         int32_t       * mapped   = (int32_t *) src->data;
         const int32_t   n_expert = (int32_t) l.slot_map->ne[1];
         GGML_ASSERT(ids.size() <= (size_t) ggml_nelements(src));
-        for (size_t i = 0; i < ids.size(); ++i) {
-            const int32_t e = ids[i];
-            GGML_ASSERT(e >= 0 && e < n_expert);
-            mapped[i] = slot_map[e];
+        if (do_tail_prune) {
+            for (int64_t it = 0; it < n_tokens; ++it) {
+                for (int32_t r = 0; r < n_used; ++r) {
+                    const size_t idx = (size_t) (it * n_used + r);
+                    const int32_t e = ids[idx];
+                    GGML_ASSERT(e >= 0 && e < n_expert);
+                    const int32_t s_id = slot_map[e];
+                    if (s_id < g.n_slots) {
+                        mapped[idx] = s_id;
+                    } else {
+                        // uncached cold tail miss: route to distinct zero slot per tail rank
+                        mapped[idx] = g.n_slots + (r - tail_prune_keep);
+                    }
+                }
+            }
+        } else {
+            for (size_t i = 0; i < ids.size(); ++i) {
+                const int32_t e = ids[i];
+                GGML_ASSERT(e >= 0 && e < n_expert);
+                mapped[i] = slot_map[e];
+            }
         }
 
         if (prefetch_depth > 0) {

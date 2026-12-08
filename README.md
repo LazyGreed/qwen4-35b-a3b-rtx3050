@@ -56,6 +56,8 @@ At `5,826 MiB` VRAM on `PCIe Gen4 x8`, `MoE sync_wait` (`21.7–32.5 ms/cyc`, ~6
 - **Ampere `sm_86` & lazy Engram reductions:** Backend sampling (`-bs`), 4 MiB pinned async H2D ring, fast-path multi-key CUDA graph replay, `LLAMA_MTP_N_CTX=8192` (`-330 MiB`), GDN `n_r > 0` write guard (`-30–60 MiB/step`), and `IQ4_NL` n-gram PLE quantization (`38.15 → 10.73 GiB`, cos `0.9973–0.9976`, `VmPin=0`).
 - **Three-tier QSA KV spill:** `16K` QSA KV stays in VRAM (`LLAMA_KV_RESIDENT=16384`), freeing VRAM for `2,816 MiB` of MoE cache while cold pages spill cleanly to host RAM / `btrfs nodatacow` NVMe with Tier-0 overflow `-INFINITY` masking (`192K` needle recall PASS; full-attention logit parity at `>16K` spill not yet established).
 
+- **Cache-aware MoE tail pruning (`LLAMA_MOE_TAIL_PRUNE`):** Keeps top-`K` experts plus VRAM-cached tail hits while zeroing cold tail misses into dedicated zero slots—reaching **`102.77 tok/s`** on `Slim2` (`10/10` `quality_check.py`, `PPL 1.813`), **`125.84 tok/s`** on `UD-IQ1_M` (`9/10`, `PPL 1.931`), and up to **`162.26 tok/s`** (`UD-IQ1_M` `k=4, tp=2`, aggressive quality tradeoff).
+
 See **[docs/architecture.md](docs/architecture.md)** for full mechanistic analysis, negative results, and open directions.
 
 <a id="quick-start"></a>

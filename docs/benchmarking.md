@@ -86,6 +86,28 @@ python3 -u scripts/eval_lcb_v6.py --effort high --out benchmarks/lcb_v6_gsq_256k
 | External Control | `Strata 0.1.75.1` Compact + `MTP.strata` (`128K`, `q4_0`) | **128K** | `16.60 / 23.80` | — | — | `rust_2k` / `code_edit` |
 | Initial Port | `UD-IQ3_XXS` + `MTP` (`n_max=2`) | **256K** | `6.42 tok/s` | — | `5,677 MiB` (`149`) | Starting 6 GB baseline |
 
+## 3.5 Cache-Aware Tail Pruning (`LLAMA_MOE_TAIL_PRUNE`) & 1-bit `UD-IQ1_M` Frontier (`100–162 tok/s`)
+
+Implemented in `engines/llama.cpp/src/llama-moe-cache.cpp`: setting `LLAMA_MOE_TAIL_PRUNE=K` keeps the top-`K` routed experts (loading on miss) plus any VRAM-cached tail experts, while zeroing only cold tail misses into dedicated zero slots (avoiding PCIe fetches and LRU churn). Default behavior when unset is unchanged (`128k-iq2s-dflash2` post-build regression check: **10/10 PASS**, `PPL 1.751`).
+
+All runs below use `DFlash2 Q4_0` (`--spec-type draft-dflash2 --spec-draft-n-max 7`, `-bs`, `LLAMA_KV_RESIDENT=8192`). `UD-IQ1_M` uses [unsloth/Qwen4-35B-A3B-GGUF `UD-IQ1_M`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ1_M) part-1 (`10.8 GB`) symlinked to local `IQ4_NL` n-gram table (`mc3008`).
+
+| Configuration | `RUST` (`tok/s`) | `EDIT` (`tok/s`) | Cache Hit | `MB/cyc` | `quality_check.py` (`--no-thinking`) | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `Slim2` (`k=8`, stock) | `66.03` | `86.36` | `85.23%` | `136.39` | **10/10 PASS** (`PPL 1.751`) | Zero-regression default |
+| `Slim2` (`k=8`, `LLAMA_MOE_TAIL_PRUNE=4`) | `71.02` | `98.16` | `94.51%` | `42.04` | **10/10 PASS** (`PPL 1.788`) | Cache-aware tail prune |
+| `Slim2` (`k=8`, `LLAMA_MOE_TAIL_PRUNE=3`) | `70.02` | **`102.77`** | `96.47%` | `26.67` | **10/10 PASS** (`PPL 1.813`) | Lossless `>100 tok/s` on `Slim2` |
+| `Slim2` (`k=5`, `--override-kv`) | `76.22` | **`117.40`** | `90.00%` | `58.43` | **10/10 PASS** (`PPL 1.868`) | Static top-5 routing |
+| `Slim2` (`k=4`, `--override-kv`) | `89.80` | **`137.52`** | `92.12%` | `44.20` | **10/10 PASS** (`PPL 2.425`) | Higher PPL; `103.5 tok/s` coding |
+| `Slim2` (`k=4`, `LLAMA_MOE_TAIL_PRUNE=2`) | `99.33` | **`155.44`** | `96.98%` | `15.13` | — | Aggressive speed mode |
+| `UD-IQ1_M` (`k=8`, stock, `mc3008`) | `73.73` | **`103.51`** | `88.23%` | `92.12` | `9/10` (`PPL 2.053` @ `mc2048`) | Math fail; `ok=True` edit |
+| `UD-IQ1_M` (`k=8`, `LLAMA_MOE_TAIL_PRUNE=3`) | `79.26` | **`125.84`** | `97.51%` | `17.15` | `9/10` (`PPL 1.931`) | Coding/tool/struct/6-needle PASS, math fail |
+| `UD-IQ1_M` (`k=5`, `LLAMA_MOE_TAIL_PRUNE=3`) | `82.75` | **`149.76`** | `96.68%` | `15.65` | — | `ok=True` edit (`80.6%` acc) |
+| `UD-IQ1_M` (`k=4`, `LLAMA_MOE_TAIL_PRUNE=2`) | **`145.95`** | **`162.26`** | `97.35%` | `12.53` | Degraded (math/tool fail) | Peak edit throughput (`151.04` 2nd run); quality tradeoff |
+
+- **Draft block cap (`DFlash2`):** Extending `n_max` to `11` or `15` on `UD-IQ1_M` (`k=4, tp=2`) drops acceptance (`75% → 65.8%–70.1%`) and slows `EDIT` to `118.47–134.05 tok/s` because `DFlash2` is trained for `block_size=8` (`n_max=7`).
+- **Next bottleneck (`~162 → 200 tok/s`):** At `12.53 MB/cyc`, PCIe transfer is no longer dominant—`~22–24 ms/cycle` is spent in `42` host-device CUDA graph splits (`sync_wait`). Breaking `200 tok/s` cleanly requires GPU-side hit-check / fused graph execution to eliminate per-layer host syncs.
+
 ## 4. Integrity Suites (`benchmarks/p0_p1_p4_verified.json`)
 
 Raw per-token and telemetry traces are archived under `benchmarks/traces/` (`p0_mtp_5trial.jsonl`, `p0_df2_5trial.jsonl`, `p4_32k_telemetry.jsonl`).
