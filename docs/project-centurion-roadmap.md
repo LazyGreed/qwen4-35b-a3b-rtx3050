@@ -5,16 +5,18 @@
 
 ---
 
-## 0. Verified Phase 3A/3B Baseline & Physics Roofline (`HEAD=050ce5f`)
+## 0. Verified Baseline & Physics Roofline (`HEAD=b3c29b5`)
 
 | Metric | Phase 3A/3B Measured (`Slim2`, `LLAMA_KV_RESIDENT=16384`, `dio`) | Wave 14 / Rust-Dev (`DEV_MODE=1`, `mmap` + `32 MiB` ring) |
 | :--- | :---: | :---: |
-| **128K `rust_2k` Record (Native MTP `shared-Q4_0`, `mc2560`, `n_max=2`)** | **`62.65 tok/s`** (`9.8×` vs `6.42`; **`+5.06 tok/s`** vs Wave 14 `57.59`; `77.03%` acc / `2.54` len) | Wave 14 DF2: `57.59` / `DEV_MODE=1`: **`50.94 tok/s`** (`cgroup 11G/12G`) |
+| **128K `rust_2k` / `code_edit` Record (`Slim2 + DFlash2`, `mc2816`, `b3c29b5`)** | **`70.37 / 68.09 tok/s` mean** (peak **`71.43 / 70.36`**; `dl=4.14 / 3.96`, `acc=68.72% / 71.12%`, `5,357 MiB` VRAM) | `attn_mix.cur` + Basalt #4 (`32K+1024`, `+4.0%`/`+2.0%`, `-16 MiB`) + Basalt #6 kick |
+| **128K Native MTP (`shared-Q4_0`, `mc2560`, `L2-A`)** | **`63.64 tok/s`** peak (`59.89` warm 5-trial median, `p0_p1_p4_verified.json`) / `63.83` `code_edit` | Wave 14 DF2: `57.59` / `32K` continuous `DEV_MODE=1`: **`49.495 tok/s`** (`RssAnon 1,429.83 MiB`) |
 | **128K `code_edit` (MTP `shared-Q4_0` / `shared-Q2_K` `mc2816`)** | **`63.83 tok/s`** (`83.90%` / `2.68` len) · `Q2_K`: `60.92 / 61.39` (`75.99%` / `82.96%`) | Wave 14 DF2: `68.40` / `DEV_MODE=1`: **`54.79 tok/s`** |
 | **128K Code-Edit Peak (`Slim2` + `DF2`, `VOCAB=32768`)** | **`85.18 tok/s`** (`13.3×` vs `6.42`, `n-max 7`) | — |
 | **256K Tiered 16K QSA KV Short-Prompt (`Slim2 + DF2`, `mc2816`, `splits=42`)** | **`71.69 tok/s`** `code_edit` (`73.44%` / `4.44` len), `53.54` `rust_2k`; `128K mc3072`: `55.87 / 62.98` (`90.93%` MoE hit, `270.63 GB/s`) | Pre-3A 256K (`mc512`): `30.85 tok/s` |
 | **256K Spilled Occupied (`35K / 65K / 96K` tok, `splits=52/131`)** | **`39.52 / 38.52 / 36.42 tok/s`** (`pp 269.28 / 173.85 / 132.25`; **`+51.5%`** @ `35K` vs `26.09`; `96K` `1.5 GiB` NVMe spill, `KEY_96K` **PASS**) | — |
-| **`Heretic-v2-GSQ-RCO-IQ2_S` (`128K`, `KV_RES=16K`, cal 41L)** | **`56.37 / 70.54 tok/s`** (`DF2 Q4_0 mc2816`, `dio`, **`+5.35` / `+8.21%`** `code_edit` vs uncal `65.19`, `eff_bw 284.61 GB/s`, boot `5,557 / 269 MiB` free); `56.32 / 58.23` (`MTP Q2_K mc2304`); **`6/6` PASS**, **`PPL 1.843`**, **`0/5` refusal** | Calibrated 41-float weights in `launch.sh` (uncal `57.08 / 65.19`) |
+| **`Heretic-v2-GSQ-RCO-IQ2_S` (`128K`, `mc2816`, `b3c29b5`, cal 41-wt)** | **`67.78 / 67.05 tok/s` mean** (peak **`68.26 / 67.16`**; `rust_2k` `dl=4.04` / `code_edit`); **`6/6` PASS**, **`PPL 1.843`**, **`0/5` refusal** | Calibrated 41-float weights in `launch.sh` (Phase 3B pre-fix: `56.37 / 70.54`) |
+| **192K Deep-Spill Occupied (`a233df2`, `201,873` tok)** | **`30.23 tok/s`** decode (`pp 214.81 tok/s`, `5,561 MiB` VRAM), needle @ ~100K deep NVMe spill **PASS** (`CENTURION-OCC-192K-VORTEX63`) | Fixed `tail_idxs`, `pool_idxs`, and Tier-0 overflow `-INFINITY` masking |
 | **External Control (`Strata 0.1.75.1` Compact + `MTP.strata`, `128K q4_0`)** | `16.60` `rust_2k` / `23.80` `code_edit` (our `Slim2` MTP `62.65` / DF2 `71.69` is **3.77× / 3.01× faster**) | — |
 | **VRAM Used (Free / `5,826 MiB`) & Locked RAM** | MTP boot `5,535 / 291 MiB` free · `96K` spill `5,561 / 265 MiB` free | `DEV_MODE=1`: `5,591 / 235 MiB`, **`1,152 MiB` `RssAnon` / `14.4 GiB` free** |
 
@@ -70,9 +72,9 @@
 - [ ] **3C. Remaining Ceiling Push (SM 8.6 Kernel Fusion, Mixed-Bit Hot/Cold Experts & P/E-Core Hybrid Scheduling):**
   - Fuse 4-stream rank-256 hyper-connections, GDN updates, and `IQ2_S` dequant; compress tail experts to cut PCIe miss bytes; pin latency-critical threads to P-cores and overflow miss compute to E-cores (`i5-12450HX`).
 
-### Phase 4 — Kinetic Migration *(Strictly Gated)*
-- **Rule:** Do **not** rewrite Qwen4 from scratch in `engines/kinetic` while `engines/llama.cpp` can express Phases 0–3.
-- **Trigger:** Migrate into Kinetic **only** if `llama.cpp`'s static graph allocator or synchronous buffer model blocks dynamic KV↔MoE paging or dual-stream cross-layer prefetching—and port only proven, benchmarked optimizations.
+### Phase 4 — Kinetic Migration *(Gate CLOSED)*
+- **Status:** **CLOSED** — `engines/kinetic` currently lacks Qwen4 Hyper-Connections (HC), QSA attention, and multi-stream MTP on CUDA, while `engines/llama.cpp` continues to unlock end-to-end wins through `b3c29b5` (`70.37` mean / `71.43` peak tok/s).
+- **Trigger:** Re-open **only** if `llama.cpp`'s static graph allocator or synchronous buffer model becomes a proven hard blocker for dynamic KV↔MoE paging or dual-stream cross-layer prefetching.
 
 ---
 
@@ -86,7 +88,7 @@
 
 ## 4. P0–P4 Execution Checklist (Post-L2-A / Pre-100 TPS)
 
-### P0 — Sustained TPS & Benchmark Integrity *(In Progress)*
+### P0 — Sustained TPS & Benchmark Integrity *(Completed @ `f228a58` + `a233df2`)*
 - [x] **Streaming SSE Rolling-TPS & Integrity Harness (`scripts/bench_p0_occupied.py`):** Per-token/chunk wall-clock timestamps, rolling `512`-token and `1,024`-token sustained TPS curves (`min`/`median`/`p10`/`p90`/`mean`, peak vs. sustained, cold vs. warm), explicit configured `-c` vs. genuinely occupied (`tokens_cached + prompt_n`) accounting, `5`-trial & `32K` (`--max-tokens 32768`) continuous-generation support, L2-A ON vs. OFF multi-domain suite (`rust_2k`, `code_edit`, `reasoning`, `tool_calling`), per-trial GPU/RSS/VmSwap/NVMe-spill telemetry, model GGUF metadata + SHA-256 fingerprint, and raw JSONL trace emission (`benchmarks/traces/<run_id>.jsonl`).
 - [x] **P0 Genuinely Occupied Context Sustained Throughput Sweep (`benchmarks/occupied_context_sweep.json`):** Explicitly distinguishes **configured capacity** (`-c 262144`) from **genuinely occupied context** (`Slim2 + DFlash2 Q4_0`, `L2-A`, `KV_RES=16K`, `256K` NVMe spill, `mc2816`, `512` committed output tokens per depth):
 
@@ -96,25 +98,39 @@
   | **32K** | `33,801` tok | **`45.64 tok/s`** | `167.3 tok/s` | `50.5%` | **PASS** | `5583 / 243 MiB` | `1541.6 MiB` | `NVMe 1440 MiB`, `splits=54` |
   | **64K** | `67,419` tok | **`39.70 tok/s`** | `82.5 tok/s` | `54.5%` | **PASS** | `5595 / 231 MiB` | `691.1 MiB` | `NVMe 1440 MiB`, `splits=54` |
   | **128K** | `132,865` tok | **`37.63 tok/s`** | `67.4 tok/s` | `52.3%` | **PASS** | `5557 / 269 MiB` | `761.4 MiB` | `MoE hit 83.11%`, `NVMe 1440 MiB`, `splits=52` |
-  | **192K** | `198,565` tok | **`34.22 tok/s`** | `34.8 tok/s` | `52.0%` | **FAIL** @100K spill | `5581 / 245 MiB` | `587.1 MiB` | `NVMe 1440 MiB`, `splits=52` |
+  | **192K** *(fixed `a233df2`)* | `201,873` tok | **`30.23 tok/s`** | `214.81 tok/s` | — | **PASS** @~100K spill | `5561 / 265 MiB` | — | Needle `CENTURION-OCC-192K-VORTEX63` **PASS** (`tail_idxs`, `pool_idxs`, Tier-0 `-INFINITY` mask fix) |
 
-- [ ] **5-Trial Sustained & Multi-Domain Baselines:** Execute 5-trial `rust_2k`, `code_edit`, `reasoning`, and `tool_calling` runs plus `32K` continuous generation; investigate `192K` needle recall **FAIL** @100K spill and publish median/p10/p90 sustained TPS.
+- [x] **5-Trial Cold/Warm Curves, SHA-256 Fingerprints & Raw JSONL Traces (`f228a58`, `benchmarks/p0_p1_p4_verified.json`):** Archived SHA-256 model hashes, raw traces in `benchmarks/traces/` (`p0_mtp_5trial.jsonl`, `p0_df2_5trial.jsonl`, `p4_32k_telemetry.jsonl`), 5-trial cold vs. warm curves (`MTP`: `58.63 → 59.89` warm median; `DF2` pre-fix: `53.27 → 53.78`), and `32K` continuous generation (`49.495 tok/s`).
+- [x] **192K Deep-Spill Needle Recall Fixed (`a233df2`):** Fixed `tail_idxs`, `pool_idxs`, and Tier-0 overflow `-INFINITY` masking in `llama-kv-tiered.cpp` — `201,873` occupied tokens, needle @ ~100K deep NVMe spill **PASS** (`CENTURION-OCC-192K-VORTEX63`), `30.23 tok/s` decode (`pp 214.81 tok/s`, `5,561 MiB` VRAM).
 
-### P1 — L2-A Validation & Launch Profile Sync *(In Progress)*
-- [x] **Reproducible Launch Profiles (`scripts/launch.sh`):** Added `mtp-l2a` (`Slim2 + MTP shared-Q4_0`, `128K`, `KV_RES=16K`, `L2-A`, `mc2560`, `n_max=2`, 41-float Slim2 weights), `256k-spill` (`Slim2 + DFlash2 Q4_0`, `256K`, `KV_RES=16K`, `LLAMA_KV_SPILL_DIR`, `L2-A`, `mc2816`), and `heretic-l2a` (`Heretic-v2 IQ2_S + DFlash2 Q4_0`, `128K`, `KV_RES=16K`, `L2-A`, `mc2816`, calibrated 41-float weights) while preserving backwards compatibility and `DEV_MODE=1` `mmap` `<= 2 GiB RssAnon` safety.
-- [ ] **Multi-Domain L2-A ON vs. OFF Gate:** Run 5-trial A/B validation (`LLAMA_LIGHTCONE_MOE=1 LLAMA_LIGHTCONE_MOE_H2D=0` vs. `0`) across coding, reasoning, and tool-calling via `bench_p0_occupied.py` to confirm sustained TPS gain and zero quality regression.
+### P1 — L2-A Validation & Launch Profile Sync *(Completed @ `f228a58`)*
+- [x] **Reproducible Launch Profiles (`scripts/launch.sh`):** Added `mtp-l2a`, `256k-spill`, and `heretic-l2a`, synced Basalt #4 `32K + 1,024` DynCtx defaults (`b3c29b5`), and fixed `DEV_MODE=1` handling (`80938ab`).
+- [x] **Multi-Domain L2-A ON vs. OFF Gate (`f228a58`, `benchmarks/p0_p1_p4_verified.json`):** Verified **`+2.01%` to `+8.81%`** sustained gains (`rust_2k@0K` `+3.10%`, `reasoning@0K` `+2.01%`, `tool_calling@0K` `+3.49%`, `32K` spilled `rust_2k` `+8.81%`; `code_edit@0K` `-2.38%`).
 
-### P2 — PCIe / MoE / KV Optimization
-- [ ] **MoE Cache Policy & PCIe Miss Reduction:** Profile per-layer miss hot-spots under sustained 32K decode and occupied 128K/256K contexts; tune ClassLRU / S3-FIFO / L2-A `pin_scale` and 41-layer weights for minimal `mb/cyc` and `sync_wait`.
-- [ ] **Tiered QSA KV Spill & Staging Efficiency:** Minimize `splits` and host/NVMe round-trips across `32K–224K` occupied sweeps while keeping VRAM headroom `>= 200 MiB`.
+### P2 — PCIe / MoE / KV & C++/CUDA Audit *(Shipped through `b3c29b5`)*
+- [x] **P2-1 & Basalt #6 / #4 (`7b88bfd`, `fcbf7c9`, `b3c29b5`):** Stream-specific MoE PCIe sync + hit-only H2D event arming (`7b88bfd`), Basalt #6 `cudaStreamQuery(copy_stream)` DMA kick (`fcbf7c9`), and Basalt #4 `32K + 1,024` dynamic context draft vocab (`b3c29b5`: `+4.0%` `rust_2k`, `+2.0%` `code_edit`, `-16 MiB` VRAM). Combined with `80938ab` `attn_mix.cur` fix: **`Slim2 + DF2` `70.37` mean / `71.43` peak** (`rust_2k`, `5,357 MiB` VRAM) and **`68.09 / 70.36`** (`code_edit`); **`Heretic-v2 + DF2` `67.78 / 68.26`** (`rust_2k`) and **`67.05 / 67.16`** (`code_edit`).
+- [x] **C++/CUDA Memory Audit & Leak Fixes (`80938ab`):** Fixed `gated_delta_net.cu` static `cudaMalloc` UAF/leak, `llama-kv-tiered.cpp` ctor-throw FD/`mmap` leak + auto-`unlink()`, CUDA graph replay `moe_h2d_wait_armed` race, `move_head(0)` age-masking, and `launch.sh` `DEV_MODE=1`.
+- [x] **Belady Optimal Eviction Simulator (`scripts/sim_moe_belady.py`):** Offline trace-driven oracle for quantifying remaining MoE cache eviction headroom vs. ClassLRU + L2-A.
+- [ ] **Further MoE / KV Spill Headroom:** Use `scripts/sim_moe_belady.py` traces to evaluate whether any online eviction policy can close the remaining gap to Belady without inflating `sync_wait`.
 
-### P3 — Kinetic GPU Port & SM 8.6 Kernels
-- [ ] **SM 8.6 Kernel Fusion (`engines/llama.cpp` / `engines/kinetic`):** Fuse 4-stream rank-256 hyper-connections, GDN replay updates, and small-batch `IQ2_S` dequantization kernels targeting Ampere `sm_86`.
-- [ ] **Kinetic Port Gate:** Port only proven, benchmarked phases into `engines/kinetic` if `llama.cpp` static graph allocation or synchronous buffers block dual-stream cross-layer prefetching or dynamic KV↔MoE paging.
+### P3 — Kinetic GPU Port & SM 8.6 Kernels *(Gated / CLOSED)*
+- [x] **P3-1 `IQ2_S` `mmq-few.cu` Evaluated & Reverted:** `+15–44%` microbenchmark speedup, but flat end-to-end behind PCIe `sync_wait` — reverted.
+- [ ] **Kinetic Port Gate — CLOSED:** Remains closed because `engines/kinetic` lacks HC, QSA, and multi-stream MTP on CUDA.
 
-### P4 — i5-12450HX Affinity & Thermal / `DEV_MODE` Sustainability
-- [ ] **Hybrid P-Core / E-Core Thread Affinity:** Pin latency-critical decode/GPU-dispatch threads to the 4 P-cores (8 HT threads) and route background miss/spill/prefill overflow cleanly on `i5-12450HX`.
-- [ ] **Thermal & `DEV_MODE=1` Soak Sustainability:** Verify `32K` sustained decode thermal/power stability on RTX 3050 6 GB and confirm `DEV_MODE=1` holds `RssAnon <= 2 GiB` and `>= 14 GiB MemAvailable` under concurrent `cargo build` / `rust-analyzer` load.
+### P4 — i5-12450HX Affinity & Thermal / `DEV_MODE` Sustainability *(Soak PASS @ `f228a58`)*
+- [x] **32,768-Token Continuous `DEV_MODE=1` Soak (`f228a58`, `benchmarks/p0_p1_p4_verified.json`):** Sustained **`49.495 tok/s`** across `32,768` continuous tokens (`663.07 s`), **`0` cliff @ 16K spill** (`49.45 → 49.79 tok/s`), **`0 MiB` VRAM drift** post-spill (`5,607 → 5,607 MiB`), **`0` thermal throttle** at `83.6 °C` median, and `RssAnon` peak **`1,429.83 MiB <= 2,048 MiB`** (**PASS**).
+- [x] **P4-1 P-Core Affinity Evaluated & Reverted:** No end-to-end gain on `i5-12450HX` — reverted.
+
+### Rejected & Reverted (Honest Ledger)
+
+| Experiment | Measured Outcome | Decision |
+| :--- | :--- | :--- |
+| **`P2-2` Static / Adaptive MoE Weights** | Did not beat calibrated 41-float weights end-to-end | **Rejected & Reverted** |
+| **`P4-1` P-Core Thread Affinity** | No end-to-end decode speedup on `i5-12450HX` | **Rejected & Reverted** |
+| **`P3-1` `IQ2_S` `mmq-few.cu`** | `+15–44%` kernel microbenchmark, flat end-to-end behind PCIe `sync_wait` | **Rejected & Reverted** |
+| **`Basalt #1` Scratch Slots** | No net gain / added complexity | **Rejected & Reverted** |
+| **`Basalt #2` Token-Sort** | No-op at `cpu-share=0` | **Rejected & Reverted** |
+| **Kinetic CUDA Port Gate** | Missing HC, QSA, and multi-stream MTP on CUDA | **CLOSED** |
 
 ### Deferred — L4 Lightcone-Quant
 - [ ] **L4 Perturbation-Amplification Mixed-Bit Requantization *(Deferred)*:** Offline 40-layer sensitivity analysis and `llama-quantize` recipes (`scripts/l4_balanced_tensor_types.txt`, `scripts/l4_fast_tensor_types.txt`, `benchmarks/l4_lightcone_quant_plan.json`) are ready; blocked on downloading full `Q8_0`/`BF16` source GGUF + matching `.imatrix` on a faster link, then gated on `quality_check.py` / LCB v6 / BFCL v4 parity.

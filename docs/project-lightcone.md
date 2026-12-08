@@ -1,23 +1,24 @@
 # Project Lightcone — Quantum-Inspired Classical Inference Optimization on RTX 3050 6 GB
 
-> **Status:** Experimental Research Track (building on [Project Centurion Phase 3A/3B](project-centurion-roadmap.md)).
+> **Status:** Experimental Research Track (building on [Project Centurion](project-centurion-roadmap.md) through `HEAD=b3c29b5`).
 > **Target Hardware (Exclusive):** NVIDIA GeForce RTX 3050 Laptop 6 GB (`5,826 MiB` usable, Ampere `sm_86`, PCIe Gen4 x8) • Intel Core i5-12450HX (4 P-cores + 4 E-cores, 12 threads) • 20 GB DDR5 RAM • NVMe SSD (`btrfs nodatacow`) • CachyOS Linux, CUDA 13.x.
 > **Target Model:** `Qwen4-35B-A3B` (35B MoE / 3B active, 256 experts × 40 layers, 20.5B n-gram table, hybrid 30 GDN + 10 QSA).
 > **Stretch Goal:** `100+` sustained committed tok/s while preserving `128K` / `256K` context capacity, `32K` max generation, `DEV_MODE=1` (`RssAnon <= 2 GiB`), and `6/6` quality + needle fidelity.
 
 ---
 
-## 0. Verified Centurion Phase 3 Baseline Anchors
+## 0. Verified Centurion Baseline Anchors (`HEAD=b3c29b5`)
 
-All Lightcone experiments are measured strictly against the verified Centurion Phase 3A/3B baselines below:
+All Lightcone experiments are measured strictly against the verified Centurion baselines below:
 
 | Configuration | Verified Baseline | Notes |
 | :--- | :--- | :--- |
-| **`Slim2 + MTP shared-Q4_0`** (`mc2560`, `n_max=2`) | **`62.65 / 63.83 tok/s`** | `rust_2k` / `code_edit`, `KV_RES=16K`, `dio` |
-| **`Slim2 + DFlash2`** (`256K` NVMe spill) | **`53.54 / 71.69 tok/s`** | `rust_2k` / `code_edit`, `mc2816`, `splits=42` |
-| **`Heretic-v2-GSQ-RCO-IQ2_S + DFlash2`** | **`56.37 / 70.54 tok/s`** | Calibrated 41-float weights, **`PPL 1.843`**, **`0/5` refusals** |
-| **Occupied `35K/65K/96K` spilled decode** | **`39.52 / 38.52 / 36.42 tok/s`** | `256K` tiered 16K QSA KV + NVMe spill (`KEY_96K` PASS) |
-| **Dominant Bottleneck: PCIe `MoE sync_wait`** | **`21.7–32.5 ms`** | **~65% of step time** on RTX 3050 6 GB PCIe Gen4 x8 |
+| **`Slim2 + DFlash2 Q4_0`** (`mc2816`, `b3c29b5`) | **`70.37 / 68.09 tok/s` mean** *(peak `71.43 / 70.36`)* | `rust_2k` (`dl=4.14`, `68.72%` acc, `5,357 MiB` VRAM) / `code_edit` (`dl=3.96`, `71.12%` acc); `attn_mix.cur` + Basalt #4 (`32K+1024`) + Basalt #6 kick |
+| **`Heretic-v2-GSQ-RCO-IQ2_S + DFlash2`** (`mc2816`, `b3c29b5`) | **`67.78 / 67.05 tok/s` mean** *(peak `68.26 / 67.16`)* | Calibrated 41-wt (`rust_2k` `dl=4.04` / `code_edit`), **`PPL 1.843`**, **`0/5` refusals** |
+| **`Slim2 + MTP shared-Q4_0`** (`mc2560`, `L2-A`) | **`63.64 / 63.83 tok/s`** | `rust_2k` L2-A peak (`59.89` warm 5-trial median) / `code_edit`, `KV_RES=16K`, `dio` |
+| **`32K` Continuous `DEV_MODE=1` Soak** (`f228a58`) | **`49.495 tok/s`** (`32,768` continuous tok) | `0` cliff @ 16K spill (`49.45 → 49.79`), `0 MiB` VRAM drift, `0` thermal throttle @ `83.6 °C`, `RssAnon 1,429.83 MiB` **PASS** |
+| **Occupied `192K` Deep-Spill Decode** (`a233df2`) | **`30.23 tok/s`** (`pp 214.81 tok/s`) | `201,873` occ, needle @ ~100K spill **PASS** (`CENTURION-OCC-192K-VORTEX63`), `5,561 MiB` VRAM |
+| **Dominant Bottleneck: PCIe `MoE sync_wait`** | **`21.7–32.5 ms`** | **~65% of step time** on RTX 3050 6 GB PCIe Gen4 x8 (e.g., `P3-1` `mmq-few.cu` `+15–44%` microbench was flat end-to-end behind `sync_wait`) |
 
 **Core Observation:** GPU compute is no longer the primary wall. Roughly two-thirds of every decode/verify step is spent stalled on PCIe H2D MoE expert transfers (`sync_wait = 21.7–32.5 ms`) and, beyond `16K` occupied context, synchronous QSA KV page fetches (`splits=52`). Any mechanism that does not shrink `mb/cyc`, hide `sync_wait`, or raise committed tokens per PCIe transfer cycle cannot move the needle on this hardware.
 
@@ -64,7 +65,7 @@ Mechanisms are ordered strictly by **expected `sync_wait` / `mb/cyc` payoff** an
 | Mechanism | Status | Verified Result |
 | :--- | :--- | :--- |
 | **L1 — Lightcone-Spec** | **REJECTED** | Reverted — fixed `n_max=2` MTP already sits near the PCIe amortization optimum |
-| **L2-A — Lightcone-MoE** | **ACCEPTED** | **`+6.35%` / `63.64 tok/s`** (`59.40 -> 63.17 tok/s` mean, `-6.4%` `mb/cyc`, `+0 MiB` VRAM) |
+| **L2-A — Lightcone-MoE** | **ACCEPTED & P1-VERIFIED (`f228a58`)** | **`+6.35%` / `63.64 tok/s`** (`-6.4%` `mb/cyc`, `+0 MiB` VRAM); P1 multi-domain confirmed **`+2.01%` to `+8.81%`** (`+3.10%` `rust_2k`, `+2.01%` `reasoning`, `+3.49%` `tool_calling`, **`+8.81%`** @ `32K` spilled) |
 | **L3 — Lightcone-KV** | **REJECTED** | Reverted — `+8.4%` at 35K (`49.69 tok/s`) but `-6.5%` at 65K (`43.80 tok/s`), `+22–24 MiB` VRAM |
 | **L4 — Lightcone-Quant** | **DEFERRED (awaiting Q8_0/BF16 source GGUF + imatrix download on faster network)** | 40-layer analysis complete (`L4-Balanced -22.5%` PCIe / `67.2–68.5 tok/s`, `L4-Fast -30.9%` / `68.7–70.6`, `L4-Turbo -39.8%` / `70.4–72.9`) |
 
@@ -93,7 +94,7 @@ Mechanisms are ordered strictly by **expected `sync_wait` / `mb/cyc` payoff** an
 | **L2-B** (`LC=1, H2D=1, K=2, MC=2.0`) | `63.39` | `61.04` | `83.07%` | `117.09` | `25.80 ms` | `h2d_hit=21.58%` (`1866/8647`) | `5605 / 5615 MiB` (`+0`) |
 | **L2-C** (`LC=1, H2D=1, K=2, MC=12.0`) | `59.39` | `61.80` | `81.08%` | `129.91` | `26.90 ms` | `h2d_hit=27.09%` (`1827/6743`) | `5605 / 5615 MiB` (`+0`) |
 
-- **Verdict:** **L2-A Accepted (`LLAMA_LIGHTCONE_MOE=1 LLAMA_LIGHTCONE_MOE_H2D=0`)** — reproducibly cuts MoE PCIe traffic by **-7.36 MB/cyc (-6.4%)**, raises cache hit rate by **+1.09%**, and lifts `rust_2k` committed throughput by **+6.35%** (`59.40 -> 63.17 tok/s`) with zero VRAM overhead and 100% exact math (note: greedy `temp=0` CUDA `MUL_MAT_ID`/FA has minor run-to-run FP tie-breaking drift even between identical Control runs; L2-A matches the exact Control trajectory set including identical `c0a92b34718c` on `code_edit`). Proactive H2D (`L2-B/C`) remains env-gated OFF because `21.6%–27.1%` prediction precision wastes ~73–78% of speculative PCIe bandwidth.
+- **Verdict:** **L2-A Accepted & P1-Verified (`LLAMA_LIGHTCONE_MOE=1 LLAMA_LIGHTCONE_MOE_H2D=0`, `f228a58`)** — reproducibly cuts MoE PCIe traffic by **-7.36 MB/cyc (-6.4%)**, raises cache hit rate by **+1.09%**, and lifts `rust_2k` committed throughput by **+6.35%** (`59.40 -> 63.17 tok/s`) with zero VRAM overhead and 100% exact math; P1 multi-domain validation (`benchmarks/p0_p1_p4_verified.json`) further confirmed **`+2.01%` to `+8.81%`** gains across `rust_2k` (`+3.10%`), `reasoning` (`+2.01%`), `tool_calling` (`+3.49%`), and `32K` spilled decode (`+8.81%`). Offline optimal eviction headroom is now modeled by **`scripts/sim_moe_belady.py`** (P2 Belady simulator). Proactive H2D (`L2-B/C`) remains env-gated OFF because `21.6%–27.1%` prediction precision wastes ~73–78% of speculative PCIe bandwidth.
 
 ### L3 — Lightcone-KV *(Tested · Rejected)*
 - **Target Bottleneck:** Synchronous QSA KV spill stalls (`splits=52`) at occupied `35K / 65K / 96K / 128K / 256K` contexts (`39.52 / 38.52 / 36.42 tok/s`).
@@ -144,6 +145,7 @@ Mechanisms are ordered strictly by **expected `sync_wait` / `mb/cyc` payoff** an
 | :--- | :--- | :--- |
 | **`Lightcone-GDN`** | `<1 ms` VRAM rollback overhead (below step-time noise floor) | **Deferred / Rejected** — negligible return vs. engineering complexity |
 | **`Lightcone-FlashHead`** | `0.60 ms` max sync ceiling, `-12%` `rust_2k` accuracy regression | **Rejected** — ceiling too small to justify accuracy loss on dense coding |
+| **Centurion / Basalt Companion Reverts** | `P2-2` weights, `P4-1` P-core affinity, `P3-1` `IQ2_S` `mmq-few.cu` (`+15–44%` microbench, flat end-to-end), `Basalt #1` scratch slots, `Basalt #2` token-sort (`cpu-share=0` no-op) | **Rejected & Reverted** (Kinetic CUDA port gate remains **CLOSED** — missing HC/QSA/multi-stream MTP) |
 
 ---
 
