@@ -73,6 +73,9 @@ case "$PROFILE" in
         MC_BASE=${MC_BASE:-2528} ;;
       *GSQ-RCO-IQ2_S-Slim2*)
         export LLAMA_MOE_CACHE_WEIGHTS=${LLAMA_MOE_CACHE_WEIGHTS:-"$SLIM2_MOE_WEIGHTS"}
+        if [ -z "${LLAMA_MOE_PROFILE_LOAD+x}" ] && [ -f "$QWEN4_REPO/profiles/slim2_40x256_heat.prof" ]; then
+          export LLAMA_MOE_PROFILE_LOAD="$QWEN4_REPO/profiles/slim2_40x256_heat.prof"
+        fi
         MC_BASE=${MC_BASE:-2528} ;;
       *GSQ-RCO-IQ2_S-Slim*)
         export LLAMA_MOE_CACHE_WEIGHTS=${LLAMA_MOE_CACHE_WEIGHTS:-"$SLIM2_MOE_WEIGHTS"}
@@ -94,6 +97,9 @@ case "$PROFILE" in
     export LLAMA_HYBRID_COPY=${LLAMA_HYBRID_COPY:-1}
     export GGML_CUDA_GRAPH_MULTI_KEY=${GGML_CUDA_GRAPH_MULTI_KEY:-1}
     export LLAMA_MOE_CACHE_WEIGHTS=${LLAMA_MOE_CACHE_WEIGHTS:-"$SLIM2_MOE_WEIGHTS"}
+    if [ -z "${LLAMA_MOE_PROFILE_LOAD+x}" ] && [ -f "$QWEN4_REPO/profiles/slim2_40x256_heat.prof" ]; then
+      export LLAMA_MOE_PROFILE_LOAD="$QWEN4_REPO/profiles/slim2_40x256_heat.prof"
+    fi
     MC_BASE=${MC_BASE:-2560}
     common+=( -ngl 99 -ncmoe 41 -c 131072 -b 2048 -ub 256 -ctk q4_0 -ctv q4_0 --spec-type draft-mtp -md "$MTP_MODEL" -ngld 99 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-max 2 --moe-cache-mib "$MC_BASE" --no-warmup ) ;;
   256k-spill)
@@ -111,6 +117,9 @@ case "$PROFILE" in
     export LLAMA_HYBRID_COPY=${LLAMA_HYBRID_COPY:-1}
     export GGML_CUDA_GRAPH_MULTI_KEY=${GGML_CUDA_GRAPH_MULTI_KEY:-1}
     export LLAMA_MOE_CACHE_WEIGHTS=${LLAMA_MOE_CACHE_WEIGHTS:-"$SLIM2_MOE_WEIGHTS"}
+    if [ -z "${LLAMA_MOE_PROFILE_LOAD+x}" ] && [ -f "$QWEN4_REPO/profiles/slim2_40x256_heat.prof" ]; then
+      export LLAMA_MOE_PROFILE_LOAD="$QWEN4_REPO/profiles/slim2_40x256_heat.prof"
+    fi
     MC_BASE=${MC_BASE:-2816}
     common+=( -ngl 99 -ncmoe 41 -c 262144 -b 2048 -ub 256 -ctk q4_0 -ctv q4_0 --spec-type draft-dflash2 -md "$DFLASH2_MODEL" -ngld 99 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 32 --spec-draft-n-max 7 --spec-draft-p-min 0.00 --moe-cache-mib "$MC_BASE" --no-warmup ) ;;
   heretic-l2a)
@@ -151,6 +160,8 @@ if [ -n "${LLAMA_KV_RESIDENT:-}" ]; then export LLAMA_KV_RESIDENT; fi
 if [ -n "${LLAMA_KV_SPILL_DIR:-}" ]; then export LLAMA_KV_SPILL_DIR; fi
 if [ -n "${LLAMA_LIGHTCONE_MOE:-}" ]; then export LLAMA_LIGHTCONE_MOE; fi
 if [ -n "${LLAMA_LIGHTCONE_MOE_H2D:-}" ]; then export LLAMA_LIGHTCONE_MOE_H2D; fi
+if [ -n "${LLAMA_MOE_PROFILE_LOAD:-}" ]; then export LLAMA_MOE_PROFILE_LOAD; fi
+if [ -n "${LLAMA_MOE_PROFILE_SAVE:-}" ]; then export LLAMA_MOE_PROFILE_SAVE; fi
 
 # Drop the engram from the page cache only when memory gets tight. Measured to
 # hurt decode when it evicts the table aggressively, so it is off by default.

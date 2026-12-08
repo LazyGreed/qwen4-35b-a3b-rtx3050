@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
@@ -18,10 +19,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -683,6 +686,13 @@ struct llama_moe_cache::impl {
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     std::unique_ptr<FILE, decltype(&fclose)> trace{ nullptr, &fclose };
 
+    // Basalt #7: 40x256 MoE expert heat profile live export & warm-start (opt-in, zero overhead when unset)
+    int32_t               profile_n_layer  = 0;
+    int32_t               profile_n_expert = 0;
+    std::string           profile_save_path;
+    std::vector<uint64_t> profile_counts; // [n_layer * n_expert], allocated only when LLAMA_MOE_PROFILE_SAVE is set
+    uint64_t              profile_total_selections = 0;
+
     // slot maps in host memory
     ggml_context_ptr ctx_host;
     ggml_backend_buffer_ptr buf_host;
@@ -695,6 +705,16 @@ struct llama_moe_cache::impl {
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             prefetch_depth(std::clamp(prefetch_depth, 0, 4)) {
         last_ids.resize(model.layers.size());
+        profile_n_layer  = (int32_t) model.layers.size();
+        profile_n_expert = (int32_t) model.hparams.n_expert;
+        if (!no_alloc && profile_n_layer > 0 && profile_n_expert > 0) {
+            if (const char * save_env = std::getenv("LLAMA_MOE_PROFILE_SAVE"); save_env != nullptr && *save_env != '\0') {
+                profile_save_path = save_env;
+                profile_counts.assign((size_t) profile_n_layer * (size_t) profile_n_expert, 0);
+                LLAMA_LOG_INFO("[MOE_PROFILE] live export enabled (%dx%d -> %s)\n",
+                    profile_n_layer, profile_n_expert, profile_save_path.c_str());
+            }
+        }
         if (const char * env = std::getenv("LLAMA_CENTURION_MOE_LAYERS"); env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0) {
             centurion_layers = true;
             char * end = nullptr;
@@ -1184,6 +1204,11 @@ struct llama_moe_cache::impl {
             }
         }
         ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        if (!no_alloc) {
+            if (const char * load_env = std::getenv("LLAMA_MOE_PROFILE_LOAD"); load_env != nullptr && *load_env != '\0') {
+                warm_start_from_profile(load_env);
+            }
+        }
 
         for (size_t id = 0; id < devices.size(); ++id) {
             const device & d = devices[id];
@@ -1303,6 +1328,211 @@ struct llama_moe_cache::impl {
             is_final ? "final " : "", cycle, pin_saves, lc_h2d_issued, lc_h2d_hits, hit_rate);
     }
 
+    void warm_start_from_profile(const char * load_path) {
+        if (load_path == nullptr || *load_path == '\0' || profile_n_layer <= 0 || profile_n_expert <= 0) {
+            return;
+        }
+        const int64_t t0 = ggml_time_us();
+        std::ifstream ifs(load_path);
+        if (!ifs.is_open()) {
+            LLAMA_LOG_WARN("[MOE_PROFILE] failed to open '%s' for warm-start, continuing cold\n", load_path);
+            return;
+        }
+        std::vector<uint64_t> counts((size_t) profile_n_layer * (size_t) profile_n_expert, 0);
+        size_t parsed_entries = 0;
+        std::string line;
+        while (std::getline(ifs, line)) {
+            const char * p = line.c_str();
+            while (*p == ' ' || *p == '\t' || *p == '\r') {
+                ++p;
+            }
+            if (*p == '\0' || *p == '#' || !std::isdigit((unsigned char) *p)) {
+                continue;
+            }
+            int32_t  il  = -1;
+            int32_t  e   = -1;
+            uint64_t cnt = 0;
+            if (std::sscanf(p, "%d , %d , %" SCNu64, &il, &e, &cnt) != 3 &&
+                std::sscanf(p, "%d %d %" SCNu64, &il, &e, &cnt) != 3) {
+                continue;
+            }
+            if (il >= 0 && il < profile_n_layer && e >= 0 && e < profile_n_expert && cnt > 0) {
+                counts[(size_t) il * (size_t) profile_n_expert + (size_t) e] += cnt;
+                parsed_entries++;
+            }
+        }
+        if (parsed_entries == 0) {
+            LLAMA_LOG_WARN("[MOE_PROFILE] no valid entries in '%s', continuing cold\n", load_path);
+            return;
+        }
+        struct heat_entry {
+            int32_t  il;
+            int32_t  e;
+            uint64_t cnt;
+        };
+        size_t total_loaded = 0;
+        size_t total_slots  = 0;
+        size_t total_bytes  = 0;
+        std::vector<bool> dev_dirty(devices.size(), false);
+        for (group & g : groups) {
+            if (g.n_slots <= 0) {
+                continue;
+            }
+            total_slots += (size_t) g.n_slots;
+            std::vector<heat_entry> cands;
+            cands.reserve(g.layers.size() * (size_t) g.lru.n_expert);
+            for (int32_t il : g.layers) {
+                if (il < 0 || il >= profile_n_layer || layers[il].slot_map == nullptr) {
+                    continue;
+                }
+                const size_t base = (size_t) il * (size_t) profile_n_expert;
+                const int32_t n_e = std::min(g.lru.n_expert, profile_n_expert);
+                for (int32_t e = 0; e < n_e; ++e) {
+                    const uint64_t cnt = counts[base + (size_t) e];
+                    if (cnt > 0) {
+                        cands.push_back({ il, e, cnt });
+                    }
+                }
+            }
+            if (cands.empty()) {
+                continue;
+            }
+            std::sort(cands.begin(), cands.end(), [](const heat_entry & a, const heat_entry & b) {
+                if (a.cnt != b.cnt) {
+                    return a.cnt > b.cnt;
+                }
+                return a.il != b.il ? a.il < b.il : a.e < b.e;
+            });
+            const size_t k_load = std::min<size_t>(cands.size(), (size_t) g.n_slots);
+            cands.resize(k_load);
+            const uint64_t max_cnt = cands.front().cnt;
+            // sort by (il, e) so consecutive experts of a layer land in consecutive slots for coalesced H2D
+            std::sort(cands.begin(), cands.end(), [](const heat_entry & a, const heat_entry & b) {
+                return a.il != b.il ? a.il < b.il : a.e < b.e;
+            });
+            std::vector<std::pair<uint64_t, int32_t>> order_by_heat;
+            order_by_heat.reserve(k_load);
+            for (size_t idx = 0; idx < k_load; ++idx) {
+                const int32_t  s   = (int32_t) idx;
+                const int32_t  il  = cands[idx].il;
+                const int32_t  e   = cands[idx].e;
+                const uint64_t cnt = cands[idx].cnt;
+                const int32_t  key = g.lru.make_key(il, e);
+                g.lru.key_of[s]       = key;
+                g.lru.slot_map[il][e] = s;
+                const double norm     = max_cnt > 1 ? std::log1p((double) cnt) / std::log1p((double) max_cnt) : 1.0;
+                const float  init_crf = std::exp2(1.0f + 3.0f * (float) std::clamp(norm, 0.0, 1.0)); // classes 1..4
+                g.lru.crf[key]        = init_crf;
+                g.lru.last_use[key]   = 0;
+                g.lru.n_filled++;
+                order_by_heat.emplace_back(cnt, s);
+            }
+            for (int32_t il : g.layers) {
+                g.lru.clock[il] = 1;
+            }
+            // move coldest first so hottest experts sit at the MRU tail of each warm class
+            std::sort(order_by_heat.begin(), order_by_heat.end());
+            for (const auto & item : order_by_heat) {
+                const int32_t s = item.second;
+                g.lru.move(s, g.lru.class_of(g.lru.key_of[s]));
+            }
+            device & d = devices[g.id];
+            ggml_backend_t dev_backend = d.backend;
+            dev_dirty[g.id] = true;
+            for (size_t i = 0; i < k_load; ) {
+                const int32_t il = cands[i].il;
+                const int32_t e0 = cands[i].e;
+                const int32_t s0 = (int32_t) i;
+                size_t n = 1;
+                while (i + n < k_load && cands[i + n].il == il && cands[i + n].e == e0 + (int32_t) n) {
+                    n++;
+                }
+                const layer & l = layers[il];
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w    = l.experts[ip];
+                    ggml_tensor       * bank = g.banks[ip];
+                    const size_t expert_size = w->nb[2];
+                    const bool w_pinned = d.stage_ptr == nullptr || w->buffer == nullptr ||
+                        ggml_backend_buffer_get_type(w->buffer) == d.host_buft;
+                    const uint8_t * src_ptr  = (const uint8_t *) w->data + (size_t) e0 * expert_size;
+                    const size_t    dst_off  = (size_t) s0 * expert_size;
+                    const size_t    total_sz = n * expert_size;
+                    if (w_pinned) {
+                        ggml_backend_tensor_set_async(dev_backend, bank, src_ptr, dst_off, total_sz);
+                    } else {
+                        size_t copied = 0;
+                        while (copied < total_sz) {
+                            const size_t chunk = std::min(total_sz - copied, d.stage_size);
+                            if (d.stage_off + chunk > d.stage_size) {
+                                ggml_backend_synchronize(dev_backend);
+                                d.stage_off = 0;
+                            }
+                            uint8_t * dst_stage = d.stage_ptr + d.stage_off;
+                            std::memcpy(dst_stage, src_ptr + copied, chunk);
+                            ggml_backend_tensor_set_async(dev_backend, bank, dst_stage, dst_off + copied, chunk);
+                            d.stage_off += GGML_PAD(chunk, 256);
+                            copied += chunk;
+                        }
+                    }
+                    total_bytes += total_sz;
+                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                        if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                            const int64_t rows = g.scale_rows[ip][k];
+                            const size_t scale_size = (size_t) rows * sizeof(float);
+                            ggml_backend_tensor_set_async(dev_backend, scale_bank,
+                                l.scales[ip][k].data() + (size_t) e0 * rows,
+                                (size_t) s0 * scale_size, n * scale_size);
+                            total_bytes += n * scale_size;
+                        }
+                    }
+                }
+                i += n;
+            }
+            total_loaded += k_load;
+        }
+        for (size_t id = 0; id < devices.size(); ++id) {
+            if (dev_dirty[id]) {
+                ggml_backend_synchronize(devices[id].backend);
+                devices[id].stage_off = 0;
+            }
+        }
+        const double elapsed_ms = (double) (ggml_time_us() - t0) / 1000.0;
+        std::fprintf(stderr, "[MOE_PROFILE] warm-started %zu/%zu slots (%.2f MiB H2D in %.1f ms) from %s\n",
+            total_loaded, total_slots, (double) total_bytes / (1024.0 * 1024.0), elapsed_ms, load_path);
+    }
+
+    void save_profile() const {
+        if (profile_save_path.empty() || profile_counts.empty() || profile_total_selections == 0) {
+            return;
+        }
+        std::ofstream ofs(profile_save_path, std::ios::out | std::ios::trunc);
+        if (!ofs.is_open()) {
+            LLAMA_LOG_WARN("[MOE_PROFILE] failed to open '%s' for saving profile\n", profile_save_path.c_str());
+            return;
+        }
+        ofs << "# llama_moe_profile v1 n_layer=" << profile_n_layer << " n_expert=" << profile_n_expert
+            << " total_selections=" << profile_total_selections << "\n";
+        ofs << "layer,expert,count\n";
+        size_t n_nonzero = 0;
+        for (int32_t il = 0; il < profile_n_layer; ++il) {
+            const size_t base = (size_t) il * (size_t) profile_n_expert;
+            for (int32_t e = 0; e < profile_n_expert; ++e) {
+                const uint64_t cnt = profile_counts[base + (size_t) e];
+                if (cnt > 0) {
+                    ofs << il << ',' << e << ',' << cnt << '\n';
+                    n_nonzero++;
+                }
+            }
+        }
+        ofs.flush();
+        if (!ofs.good()) {
+            LLAMA_LOG_WARN("[MOE_PROFILE] write error while saving profile to '%s'\n", profile_save_path.c_str());
+            return;
+        }
+        std::fprintf(stderr, "[MOE_PROFILE] saved %zu non-zero entries (total_selections=%" PRIu64 ") to %s\n",
+            n_nonzero, profile_total_selections, profile_save_path.c_str());
+    }
+
     ~impl() {
 #if defined(__linux__)
         if (pf_thread.joinable()) {
@@ -1315,6 +1545,7 @@ struct llama_moe_cache::impl {
             pf_thread.join();
         }
 #endif
+        save_profile();
         log_stats();
         if (lc_enabled && stats_small.calls > 0 && n_cached_layers > 0) {
             print_lightcone_stats(stats_small.calls / n_cached_layers, true);
@@ -1523,6 +1754,16 @@ struct llama_moe_cache::impl {
 
         if (trace != nullptr) {
             write_trace(il, n_used);
+        }
+        if (!profile_counts.empty() && il >= 0 && il < profile_n_layer) {
+            const size_t base = (size_t) il * (size_t) profile_n_expert;
+            for (size_t i = 0; i < ids.size(); ++i) {
+                const int32_t e = ids[i];
+                if (e >= 0 && e < profile_n_expert) {
+                    profile_counts[base + (size_t) e]++;
+                    profile_total_selections++;
+                }
+            }
         }
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
