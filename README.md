@@ -35,3 +35,18 @@ python3 scripts/bench_cyber_occ.py --url http://127.0.0.1:8080
 ## Historical Findings (Retired `llama.cpp` + `256K` Track)
 
 Prior `llama.cpp` `Slim2` / `UD-IQ1_M` / `256K` experiments, `p0_p1_p4_verified.json`, and `occupied_context_sweep.json` are preserved verbatim in [`docs/benchmarking.md`](docs/benchmarking.md) and [`benchmarks/`](benchmarks/).
+
+## Verified `Cyber-Q4_K_M` + `tintero` Findings (RTX 3050 6 GB)
+
+- **`HOST_EMBD=1` (`token_embd.weight` on host, ~500 MiB VRAM freed -> `834` `VramPool` expert slots) + `DFlash2 Q8_0` + `COLD_CAP=4`:**
+  - `256`-token code edit: **42.04 tok/s** (up from **24.56 tok/s** without `HOST_EMBD=1`, **11.3 tok/s** `q4km-base` `M=1`, **7.3 tok/s** stock `k=8`).
+  - `1024`-token 5-trial edit (`bench_cyber_occ.py`): **19.10 tok/s** median (`14.29–20.75 tok/s`, `TTFT=2.77–3.29s`).
+  - `quality_check.py`: **9/10** with `--no-thinking`, **10/10** (`100%`) with thinking enabled (`coding`, `math`, `tool`, `structured`, `6/6` needle `1024/4096`).
+- **Standardized workload smoke (`scripts/bench_workloads.py`, `--trials 1`):** `RUST_1K` **23.11 tok/s** (`1024 tok`, `ok=True`), `VERBATIM_EDIT` **22.74 tok/s** (`308 tok`, `ok=True`), `TOOL_CALLING` **7.53 tok/s** (`53 tok`, `ok=True`).
+- **`TINTERO_QWEN4_KV_HOST=1` (`cudaHostAllocMapped` Q4_0 KV):**
+  - Default GPU elastic VMM KV hit `out of VRAM growing elastic KV cache` at **65,536** tokens (`VramPool` `min_rows = n_experts + bypass = 460 MiB` floor).
+  - With `KV_HOST=1` + `HOST_CACHE_MIB=8192`: **`96K` (`85,767` prompt tokens)** passed at **8.5 tok/s** (`CYBER-96K-ECHO` exact match, `5,559 MiB` VRAM, `0 kB` swap).
+- **Preserved Negative Results:**
+  - `COLD_MASS=0.85`: **10.87 tok/s** `EDIT`, `MATH` failed (`6.08 tok/s`).
+  - `DFlash2 Q4_0` (`223 MiB`, `QUANT_Q4_0` added): **35.59 tok/s** (`COLD_CAP=4`), slower than `DFlash2 Q8_0` (`412 MiB`, **41.88–42.05 tok/s**) due to lower draft acceptance and scalar `Q4_0` GEMV.
+  - `CPU_MOE=1` (AVX-VNNI `Q4_K x Q8_K`, **32.1 GB/s** standalone): **12.32 tok/s** lossless `k=8` w/ `DFlash2` (+69% vs `7.3` stock), **33.98 tok/s** w/ `COLD_CAP=4` (slower than async GPU overlap **42.05 tok/s** when `COLD_CAP=4`).
