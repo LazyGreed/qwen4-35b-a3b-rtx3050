@@ -6,3 +6,6 @@ logs/
 scripts/local.sh
 engines/llama.cpp/build/
 .venv/
+
+engines/tintero/build/
+**/__pycache__/

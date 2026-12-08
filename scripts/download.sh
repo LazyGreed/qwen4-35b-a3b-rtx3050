@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# Download the Qwen4-35B-A3B GGUFs into $QWEN4_ROOT/models (default $HOME/qwen4/models).
-# The first file holds the model, the second one only the 20.5B-row engram table
-# (kept on the SSD and read lazily). Requires the `hf` CLI (huggingface_hub).
+# Download Qwen4-35B-A3B-Cyber-GGUF (pinned revision) + DFlash2 drafter into $MODELS.
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
-DEST=${DEST:-$MODELS}
-QUANT=${QUANT:-UD-IQ3_XXS}
-REPO=${REPO:-unsloth/Qwen4-35B-A3B-GGUF}
-
 ensure_dirs
-mkdir -p "$DEST"
-# model + engram shards
-HF_XET_HIGH_PERFORMANCE=1 hf download "$REPO" --include "$QUANT/*" --local-dir "$DEST"
-# vision projector, only for image input: WITH_MMPROJ=1
-if [ "${WITH_MMPROJ:-0}" = 1 ]; then
-    HF_XET_HIGH_PERFORMANCE=1 hf download "$REPO" --include "mmproj-F16.gguf" --local-dir "$DEST"
-fi
 
-ls -la "$DEST/$QUANT"
+REV=${REV:-2632aa1e9d49e6f005868d53ce26115cf102750d}
+QUANT_NAME=${1:-Q4_K_M}   # Q4_K_M (primary) or IQ4_XS (fallback)
+DEST="$MODELS/Cyber-$QUANT_NAME"
+mkdir -p "$DEST" "$MODELS/DFlash2"
+
+HF_XET_HIGH_PERFORMANCE=1 hf download sergiogmn/Qwen4-35B-A3B-Cyber-GGUF \
+  "Qwen4-35B-A3B-Cyber-${QUANT_NAME}.gguf" SHA256SUMS \
+  --revision "$REV" --local-dir "$DEST"
+
+HF_XET_HIGH_PERFORMANCE=1 hf download foobarbif/Qwen4-35B-A3B-DFlash2-GGUF \
+  dflash2-Qwen4-35B-A3B-Q8_0.gguf --local-dir "$MODELS/DFlash2"
+
+echo "Verify SHA256:"
+(cd "$DEST" && grep "Qwen4-35B-A3B-Cyber-${QUANT_NAME}.gguf" SHA256SUMS | sha256sum -c -)

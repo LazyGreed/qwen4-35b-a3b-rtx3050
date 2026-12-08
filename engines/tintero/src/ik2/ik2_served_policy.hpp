@@ -1,0 +1,374 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <numeric>
+#include <vector>
+
+namespace ik2 {
+
+// Sentinel in GPU-served pick records meaning a cold miss was skipped by opt-in cold-expert pruning.
+inline constexpr int kServedPruned = (-2147483647 - 1);
+
+// Rank expert indices descending by saved profile count (tie-broken by expert index) and return the top `hot`.
+inline std::vector<int> rank_hot_experts(const uint64_t* layer_counts, int experts, int hot) {
+    const int k = std::clamp(hot, 0, experts);
+    std::vector<int> ord(experts);
+    std::iota(ord.begin(), ord.end(), 0);
+    if (layer_counts) {
+        bool any = false;
+        for (int e = 0; e < experts; ++e)
+            if (layer_counts[e] > 0) {
+                any = true;
+                break;
+            }
+        if (any) {
+            std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
+                if (layer_counts[a] != layer_counts[b]) return layer_counts[a] > layer_counts[b];
+                return a < b;
+            });
+        }
+    }
+    ord.resize(k);
+    return ord;
+}
+
+// Allocate per-layer hot expert slot counts within `hot_budget` bytes by greedily maximizing
+// expected decode time saved per byte of VRAM: looped layers (visited multiple times per token)
+// and higher-frequency profile experts receive proportionally more VRAM slots.
+// Layers with `pinned[l]` set keep all of their experts and are left out of the budget.
+inline std::vector<int> allocate_served_hot_slots(const std::vector<std::size_t>& slot_bytes,
+                                                  const std::vector<int>& visits_per_token, int experts,
+                                                  std::size_t hot_budget, const uint64_t* counts = nullptr,
+                                                  const std::vector<bool>& pinned = {}) {
+    const int n_layer = int(slot_bytes.size());
+    std::vector<int> hot(n_layer, 0);
+    auto is_pinned = [&](int l) { return l < int(pinned.size()) && pinned[l]; };
+    for (int l = 0; l < n_layer; ++l)
+        if (is_pinned(l)) hot[l] = experts;
+    if (n_layer == 0 || experts <= 0 || hot_budget == 0) return hot;
+
+    std::size_t full_need = 0;
+    for (int l = 0; l < n_layer; ++l)
+        if (!is_pinned(l)) full_need += std::size_t(experts) * slot_bytes[l];
+    if (hot_budget >= full_need) {
+        std::fill(hot.begin(), hot.end(), experts);
+        return hot;
+    }
+
+    // Zipf prior blended with empirical profile frequencies so unseen prompts still get balanced coverage.
+    std::vector<double> zipf(experts, 0.0);
+    double zipf_sum = 0.0;
+    for (int k = 0; k < experts; ++k) {
+        zipf[k] = 1.0 / std::pow(double(k + 1), 0.85);
+        zipf_sum += zipf[k];
+    }
+    for (double& v : zipf) v /= zipf_sum;
+
+    std::vector<std::vector<double>> gain(n_layer, std::vector<double>(experts, 0.0));
+    for (int l = 0; l < n_layer; ++l) {
+        std::vector<double> emp;
+        double sum = 0.0;
+        if (counts) {
+            emp.resize(experts);
+            for (int e = 0; e < experts; ++e) {
+                emp[e] = double(counts[std::size_t(l) * experts + e]);
+                sum += emp[e];
+            }
+            if (sum > 0.0) {
+                std::sort(emp.begin(), emp.end(), std::greater<double>());
+                for (double& v : emp) v /= sum;
+            }
+        }
+        const double vis = double(std::max(1, visits_per_token[l]));
+        const double mb = double(std::max<std::size_t>(1, slot_bytes[l])) / 1048576.0;
+        // Bandwidth term (slot_bytes cancels) + small per-miss fixed-overhead term (~0.5 MiB equivalent).
+        const double byte_factor = 1.0 + 0.5 / std::max(0.5, mb);
+        for (int k = 0; k < experts; ++k) {
+            const double p = (sum > 0.0) ? (0.7 * emp[k] + 0.3 * zipf[k]) : zipf[k];
+            gain[l][k] = vis * p * byte_factor;
+        }
+    }
+
+    std::size_t rem = hot_budget;
+    for (;;) {
+        int best_l = -1;
+        double best_g = -1.0;
+        for (int l = 0; l < n_layer; ++l) {
+            if (is_pinned(l) || hot[l] >= experts || slot_bytes[l] > rem) continue;
+            const double g = gain[l][hot[l]];
+            if (g > best_g) {
+                best_g = g;
+                best_l = l;
+            }
+        }
+        if (best_l < 0) break;
+        ++hot[best_l];
+        rem -= slot_bytes[best_l];
+    }
+    return hot;
+}
+
+// Decayed LFU scores for the GPU-served hot sets: each pick adds 1 (capped), every token multiplies by `decay`.
+// The saved profile seeds the scores, so a fresh session starts from the usual experts and then follows the
+// conversation.
+struct ServedScores {
+    std::vector<float> score;
+    int experts = 0;
+    float decay = 0.96f, cap = 4.0f;
+
+    void init(int layers, int n_experts, const uint64_t* counts) {
+        experts = n_experts;
+        score.assign(std::size_t(layers) * n_experts, 0.0f);
+        if (!counts) return;
+        for (int l = 0; l < layers; ++l) {
+            uint64_t top = 0;
+            for (int e = 0; e < n_experts; ++e) top = std::max(top, counts[std::size_t(l) * n_experts + e]);
+            if (!top) continue;
+            for (int e = 0; e < n_experts; ++e)
+                score[std::size_t(l) * n_experts + e] = cap * float(double(counts[std::size_t(l) * n_experts + e]) / double(top));
+        }
+    }
+    void next_token() {
+        for (float& v : score) v *= decay;
+    }
+    void pick(int layer, int expert) {
+        float& v = score[std::size_t(layer) * experts + expert];
+        v = std::min(cap, v + 1.0f);
+    }
+    const float* layer(int l) const { return score.data() + std::size_t(l) * experts; }
+};
+
+// Each reserve is dedicated to one router pick of one physical layer visit.
+// A miss temporarily makes that expert resident for the rest of the token.
+struct ServedSlots {
+    std::vector<int> owner, reserve;
+    int hot = 0;
+
+    ServedSlots() = default;
+    ServedSlots(int slots, int visits_times_k, const std::vector<int>& initial_hot = {})
+        : owner(slots, -1), reserve(visits_times_k), hot(slots - visits_times_k) {
+        if (!initial_hot.empty()) {
+            const int n = std::min(hot, int(initial_hot.size()));
+            for (int i = 0; i < n; ++i) owner[i] = initial_hot[i];
+        } else {
+            for (int i = 0; i < hot; ++i) owner[i] = i;
+        }
+        for (int i = 0; i < visits_times_k; ++i) reserve[i] = hot + i;
+    }
+
+    void write_table(const uint8_t** table, int experts, const uint8_t* cold, const uint8_t* cache, std::size_t bytes) const {
+        for (int e = 0; e < experts; ++e) table[e] = cold + e * bytes;
+        for (int s = 0; s < int(owner.size()); ++s)
+            if (owner[s] >= 0) table[owner[s]] = cache + s * bytes;
+        for (int i = 0; i < int(reserve.size()); ++i) table[experts + i] = cache + reserve[i] * bytes;
+    }
+
+    template <class Score>
+    void refill(const Score* frequency) {
+        std::vector<int> used;
+        for (int s = 0; s < int(owner.size()); ++s)
+            if (owner[s] >= 0) used.push_back(s);
+        std::sort(used.begin(), used.end(), [&](int a, int b) {
+            if (frequency[owner[a]] != frequency[owner[b]]) return frequency[owner[a]] > frequency[owner[b]];
+            return owner[a] < owner[b];
+        });
+        for (int i = hot; i < int(used.size()); ++i) owner[used[i]] = -1;
+        int next = 0;
+        for (int s = 0; s < int(owner.size()); ++s)
+            if (owner[s] < 0) reserve[next++] = s;
+    }
+};
+
+// Arena-backed per-layer hot expert pool: every slot in `owner[0..active-1]` is a hot VRAM slot
+// (no per-visit reserve slots locked per layer). Misses during a token land in a shared GPU miss
+// arena (for cross-pass loop reuse) or a shared K-slot scratch buffer, and `plan_promotions`
+// selectively promotes only the missed experts that outscore the coldest resident hot slots.
+struct ServedHotPool {
+    struct Promotion {
+        int expert = -1;
+        int slot = -1;
+        int evicted = -1;
+        int arena_slot = -1;   // >= 0: copy D2D from shared arena; < 0: copy H2D from host
+    };
+    struct Move {
+        int src_slot = -1;
+        int dst_slot = -1;
+        int expert = -1;
+    };
+
+    std::vector<int> owner;     // [max_slots]: expert id or -1
+    std::vector<int> slot_of;   // [experts]: slot index or -1
+    int max_slots = 0;
+    int active = 0;
+
+    ServedHotPool() = default;
+    ServedHotPool(int cap, int experts, const std::vector<int>& initial_hot = {}) {
+        init(cap, cap, experts, initial_hot);
+    }
+
+    void init(int cap, int active_slots, int experts, const std::vector<int>& initial_hot = {}) {
+        max_slots = std::max(0, cap);
+        active = std::clamp(active_slots, 0, max_slots);
+        owner.assign(max_slots, -1);
+        slot_of.assign(std::max(0, experts), -1);
+        if (!initial_hot.empty()) {
+            const int n = std::min(active, int(initial_hot.size()));
+            for (int i = 0; i < n; ++i) {
+                const int e = initial_hot[i];
+                if (e >= 0 && e < experts && slot_of[e] < 0) {
+                    owner[i] = e;
+                    slot_of[e] = i;
+                }
+            }
+        } else {
+            const int n = std::min(active, experts);
+            for (int i = 0; i < n; ++i) {
+                owner[i] = i;
+                slot_of[i] = i;
+            }
+        }
+    }
+
+    void write_table(const uint8_t** table, int experts, const uint8_t* cold, const uint8_t* cache,
+                     std::size_t bytes) const {
+        for (int e = 0; e < experts; ++e) table[e] = cold + std::size_t(e) * bytes;
+        for (int s = 0; s < active; ++s) {
+            if (owner[s] >= 0) table[owner[s]] = cache + std::size_t(s) * bytes;
+        }
+    }
+
+    // Given this token's (expert, arena_slot) misses for this layer, plan promotions into `0..active-1`.
+    // Deduplicates repeated misses (preferring a valid arena_slot >= 0 for fast D2D promotion).
+    template <class Score>
+    std::vector<Promotion> plan_promotions(const std::vector<std::pair<int, int>>& misses, const Score* scores) {
+        std::vector<Promotion> out;
+        if (active <= 0 || misses.empty()) return out;
+
+        // Deduplicate misses not already resident; keep any valid arena_slot >= 0.
+        std::vector<std::pair<int, int>> cand;
+        cand.reserve(misses.size());
+        for (const auto& [e, aslot] : misses) {
+            if (e < 0 || e >= int(slot_of.size()) || slot_of[e] >= 0) continue;
+            bool found = false;
+            for (auto& c : cand) {
+                if (c.first == e) {
+                    if (c.second < 0 && aslot >= 0) c.second = aslot;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) cand.push_back({e, aslot});
+        }
+        if (cand.empty()) return out;
+
+        // Sort candidates descending by score (tie-break by smaller expert id).
+        std::sort(cand.begin(), cand.end(), [&](const auto& a, const auto& b) {
+            if (scores[a.first] != scores[b.first]) return scores[a.first] > scores[b.first];
+            return a.first < b.first;
+        });
+
+        // 1. Fill any free active slots first.
+        std::size_t ci = 0;
+        for (int s = 0; s < active && ci < cand.size(); ++s) {
+            if (owner[s] >= 0) continue;
+            const int e = cand[ci].first;
+            const int aslot = cand[ci].second;
+            ++ci;
+            owner[s] = e;
+            slot_of[e] = s;
+            out.push_back({e, s, -1, aslot});
+        }
+        if (ci >= cand.size()) return out;
+
+        // 2. Compare remaining candidates against coldest resident slots in 0..active-1.
+        std::vector<int> resident;
+        resident.reserve(active);
+        for (int s = 0; s < active; ++s) {
+            if (owner[s] >= 0) resident.push_back(s);
+        }
+        std::sort(resident.begin(), resident.end(), [&](int a, int b) {
+            if (scores[owner[a]] != scores[owner[b]]) return scores[owner[a]] < scores[owner[b]];
+            return owner[a] > owner[b];
+        });
+
+        std::size_t ri = 0;
+        while (ci < cand.size() && ri < resident.size()) {
+            const int e = cand[ci].first;
+            const int aslot = cand[ci].second;
+            const int s = resident[ri];
+            const int old_e = owner[s];
+            const bool better = (scores[e] > scores[old_e]) || (scores[e] == scores[old_e] && e < old_e);
+            if (!better) break;
+            slot_of[old_e] = -1;
+            owner[s] = e;
+            slot_of[e] = s;
+            out.push_back({e, s, old_e, aslot});
+            ++ci;
+            ++ri;
+        }
+        return out;
+    }
+
+    // Shrink `active` down to `new_active` so trailing slots `[new_active .. old_active - 1]`
+    // can be unmapped via elastic VMM. Moves any hotter experts out of the tail into colder head slots.
+    template <class Score>
+    std::vector<Move> shrink_to(int new_active, const Score* scores) {
+        std::vector<Move> moves;
+        new_active = std::clamp(new_active, 0, active);
+        if (new_active == active) return moves;
+
+        // Gather tail experts (hottest first) and head slots (empty first, then coldest first).
+        std::vector<int> tail_slots;
+        for (int s = new_active; s < active; ++s) {
+            if (owner[s] >= 0) tail_slots.push_back(s);
+        }
+        std::sort(tail_slots.begin(), tail_slots.end(), [&](int a, int b) {
+            if (scores[owner[a]] != scores[owner[b]]) return scores[owner[a]] > scores[owner[b]];
+            return owner[a] < owner[b];
+        });
+
+        std::vector<int> head_slots;
+        head_slots.reserve(new_active);
+        for (int s = 0; s < new_active; ++s) head_slots.push_back(s);
+        std::sort(head_slots.begin(), head_slots.end(), [&](int a, int b) {
+            if ((owner[a] < 0) != (owner[b] < 0)) return owner[a] < 0;
+            if (owner[a] < 0) return a < b;
+            if (scores[owner[a]] != scores[owner[b]]) return scores[owner[a]] < scores[owner[b]];
+            return owner[a] > owner[b];
+        });
+
+        std::size_t ti = 0, hi = 0;
+        while (ti < tail_slots.size() && hi < head_slots.size()) {
+            const int ts = tail_slots[ti];
+            const int hs = head_slots[hi];
+            const int te = owner[ts];
+            const int he = owner[hs];
+            const bool keep_tail = (he < 0) || (scores[te] > scores[he]) || (scores[te] == scores[he] && te < he);
+            if (!keep_tail) break;
+            if (he >= 0) slot_of[he] = -1;
+            owner[hs] = te;
+            slot_of[te] = hs;
+            owner[ts] = -1;
+            moves.push_back({ts, hs, te});
+            ++ti;
+            ++hi;
+        }
+        for (int s = new_active; s < active; ++s) {
+            if (owner[s] >= 0) {
+                slot_of[owner[s]] = -1;
+                owner[s] = -1;
+            }
+        }
+        active = new_active;
+        return moves;
+    }
+
+    void grow_to(int new_active) {
+        active = std::clamp(new_active, active, max_slots);
+    }
+};
+}
