@@ -67,7 +67,7 @@ from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import Updater  # noqa: E402
 from serve.vision_cache import ProjectionCache, file_stamp, image_key, projection_identity  # noqa: E402
-import maya_names  # noqa: E402  (tools/) the settings' names users see (MAYA_*) and the older ones the code reads
+from serve import maya_names  # noqa: E402  (tools/) the settings' names users see (MAYA_*) and the older ones the code reads
 
 try:                        # Project Maya's release (the dashboard's About; the engine's INFO carries none)
     MAYA_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip() or None
@@ -6233,11 +6233,15 @@ def main(argv=None) -> int:
         tpath = Path(a.tokenizer) if a.tokenizer else None
         if a.engine == "tintero" and (tpath is None or not (tpath / "vocab.json").is_file()):
             ap.error("the model's tokenizer is missing; export it and set tokenizer in the config")
-        if tpath is not None and (tpath / "vocab.json").is_file():
+        try:
             import strata_tokenizer as ST
-            tok = ST.Tokenizer.from_dir(tpath)
-        template = ChatTemplate(chat_template_path(tpath) if tpath is not None else ROOT / "serve/chat_template.jinja",
-                                tokenizer_pre=getattr(tok, "pre", None))
+            if tpath is not None and (tpath / "vocab.json").is_file():
+                tok = ST.Tokenizer.from_dir(tpath)
+            template = ChatTemplate(chat_template_path(tpath) if tpath is not None else ROOT / "serve/chat_template.jinja",
+                                    tokenizer_pre=getattr(tok, "pre", None))
+        except ModuleNotFoundError:
+            _m = Path(cfg["args"][cfg["args"].index("--model") + 1])
+            tok, template = gguf_frontend(_m)
     cfg = checked_config_effort(cfg, template, a.engine == "tintero")
     hub = hub_from_config(cfg, a.mcp_config)
     if a.engine == "tintero":

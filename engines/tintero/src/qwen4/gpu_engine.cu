@@ -4,6 +4,7 @@
 #include "elastic_vmm.hpp"
 #include "head_proxy.cuh"
 #include "lora.hpp"
+#include "moe_cpu_avx.hpp"
 #include "qsa_topk.cuh"
 #include "top20.cuh"
 
@@ -5681,7 +5682,8 @@ __global__ void moe_reduce_parts_kernel(const float* __restrict__ down_parts,
                                         const float* __restrict__ shexp_out,
                                         const float* __restrict__ shexp_logit,
                                         float* __restrict__ out,
-                                        int width, int k_used, int M) {
+                                        int width, int k_used, int M,
+                                        const float* __restrict__ cpu_out = nullptr) {
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
     const int m = blockIdx.y;
     if (row >= width || m >= M) return;
@@ -5692,6 +5694,7 @@ __global__ void moe_reduce_parts_kernel(const float* __restrict__ down_parts,
         const float w = ew[slot];
         if (w != 0.0f) acc = fmaf(parts[size_t(slot) * width + row], w, acc);
     }
+    if (cpu_out) acc += cpu_out[size_t(m) * width + row];
     const float sg = d_sigmoid(shexp_logit[m]);
     out[size_t(m) * width + row] = fmaf(shexp_out[size_t(m) * width + row], sg, acc);
 }
@@ -8187,6 +8190,16 @@ struct GpuModel::Impl {
 
     // Split hit/miss MoE overlap & opt-in cold-expert pruning knobs
     bool split_hit_overlap = env_flag_default_on("TINTERO_QWEN4_HIT_OVERLAP");
+    bool cpu_moe_enabled = env_flag("TINTERO_QWEN4_CPU_MOE");
+    int cpu_promote_thresh = []() {
+        const char* v = std::getenv("TINTERO_QWEN4_CPU_PROMOTE");
+        return v ? std::max(0, std::atoi(v)) : 8;
+    }();
+    float* h_cpu_hidden = nullptr;
+    size_t h_cpu_hidden_cap = 0;
+    float* h_cpu_moe_out = nullptr;
+    size_t h_cpu_moe_out_cap = 0;
+    GpuBuf d_cpu_moe_out;
     int cold_min = 0;
     int cold_cap = 0;
     float cold_mass = 0.0f;
@@ -9380,6 +9393,8 @@ struct GpuModel::Impl {
         if (h_ple_emb) cudaFreeHost(h_ple_emb);
         if (h_route_ids) cudaFreeHost(h_route_ids);
         if (h_route_w) cudaFreeHost(h_route_w);
+        if (h_cpu_hidden) cudaFreeHost(h_cpu_hidden);
+        if (h_cpu_moe_out) cudaFreeHost(h_cpu_moe_out);
         if (h_row_updates) cudaFreeHost(h_row_updates);
         for (int i = 0; i < kFenceSlots; ++i) {
             if (dma_fences[i]) cudaEventDestroy(dma_fences[i]);
@@ -10984,24 +10999,45 @@ struct GpuModel::Impl {
         // Start copying routed expert IDs (and weights if cold pruning) to host immediately on
         // copy_stream so the GPU runs the shared expert + VRAM-resident hits in parallel while
         // the CPU schedules miss uploads.
+        const bool use_cpu_moe = cpu_moe_enabled && use_overlap && host_store.active && !L.moe_fused &&
+                                 L.gate_exps.type == QUANT_Q4_K && L.up_exps.type == QUANT_Q4_K &&
+                                 L.down_exps.type == QUANT_Q4_K && (width % 256 == 0) && (ff_dim % 256 == 0);
         if (use_cache) {
             if (count > route_ids_capacity) {
                 if (h_route_ids) cudaFreeHost(h_route_ids);
                 check_cuda(cudaMallocHost(&h_route_ids, count * sizeof(int)), "allocate routed expert ids");
                 route_ids_capacity = count;
             }
-            if (cold_prune && count > route_w_capacity) {
+            if ((cold_prune || use_cpu_moe) && count > route_w_capacity) {
                 if (h_route_w) cudaFreeHost(h_route_w);
                 check_cuda(cudaMallocHost(&h_route_w, count * sizeof(float)), "allocate routed expert weights");
                 route_w_capacity = count;
+            }
+            const size_t hid_elems = size_t(M) * width;
+            if (use_cpu_moe && hid_elems > h_cpu_hidden_cap) {
+                if (h_cpu_hidden) cudaFreeHost(h_cpu_hidden);
+                check_cuda(cudaMallocHost(&h_cpu_hidden, hid_elems * sizeof(float)), "allocate h_cpu_hidden");
+                h_cpu_hidden_cap = hid_elems;
+            }
+            if (use_cpu_moe && hid_elems > h_cpu_moe_out_cap) {
+                if (h_cpu_moe_out) cudaFreeHost(h_cpu_moe_out);
+                check_cuda(cudaMallocHost(&h_cpu_moe_out, hid_elems * sizeof(float)), "allocate h_cpu_moe_out");
+                h_cpu_moe_out_cap = hid_elems;
+            }
+            if (use_cpu_moe) {
+                d_cpu_moe_out.alloc(hid_elems * sizeof(float));
             }
             check_cuda(cudaEventRecord(route_ready_ev, stream), "record route_ready");
             check_cuda(cudaStreamWaitEvent(copy_stream, route_ready_ev, 0), "wait route_ready");
             check_cuda(cudaMemcpyAsync(h_route_ids, d_exp_ids.ptr, count * sizeof(int),
                                        cudaMemcpyDeviceToHost, copy_stream), "copy routed experts");
-            if (cold_prune) {
+            if (cold_prune || use_cpu_moe) {
                 check_cuda(cudaMemcpyAsync(h_route_w, d_exp_w.ptr, count * sizeof(float),
                                            cudaMemcpyDeviceToHost, copy_stream), "copy routed weights");
+            }
+            if (use_cpu_moe) {
+                check_cuda(cudaMemcpyAsync(h_cpu_hidden, d_hidden.ptr, hid_elems * sizeof(float),
+                                           cudaMemcpyDeviceToHost, copy_stream), "copy hidden for cpu moe");
             }
             check_cuda(cudaEventRecord(route_d2h_ev, copy_stream), "record route_d2h");
         }
@@ -11085,9 +11121,11 @@ struct GpuModel::Impl {
 
             int used_bypass_bank = -1;
             BypassClears bypass_clears;
+            bool cpu_used = false;
             tick(kMoe, M);
             const bool has_misses = cache_routed_experts(
-                L, M, cold_prune, (M == 1) ? &used_bypass_bank : nullptr, (M == 1) ? &bypass_clears : nullptr);
+                L, M, cold_prune, (M == 1) ? &used_bypass_bank : nullptr, (M == 1) ? &bypass_clears : nullptr,
+                use_cpu_moe, &cpu_used);
             tick(kExpertUpload, M);
 
             if (has_misses) {
@@ -11129,7 +11167,8 @@ struct GpuModel::Impl {
             moe_reduce_parts_kernel<<<dim3((width + 255) / 256, M), 256, 0, stream>>>(
                 d_moe_down_parts.as<float>(), d_exp_w.as<float>(),
                 d_shexp_out.as<float>(), d_shexp_logit.as<float>(),
-                d_block_out.as<float>(), width, k_used, M);
+                d_block_out.as<float>(), width, k_used, M,
+                cpu_used ? d_cpu_moe_out.as<float>() : nullptr);
             check_cuda(cudaEventRecord(moe_done_ev, stream), "record moe_done");
             moe_done_recorded = true;
             return;
@@ -11935,7 +11974,9 @@ struct GpuModel::Impl {
     // Returns true if any missed experts were uploaded (requiring the miss pass on `stream`).
     bool cache_routed_experts(GpuLayer& L, int M, bool cold_prune,
                               int* used_bypass_bank_out = nullptr,
-                              BypassClears* bypass_clears_out = nullptr) {
+                              BypassClears* bypass_clears_out = nullptr,
+                              bool use_cpu_moe = false,
+                              bool* cpu_used_out = nullptr) {
         const size_t count = size_t(M) * k_used;
         const bool is_decode = (M <= kSmallBatch);
         const int pi = cache.layer_pool[L.id];
@@ -12056,10 +12097,17 @@ struct GpuModel::Impl {
             }
         }
 
-        // Pass 2: allocate victim rows (or streaming bypass slots for cold 1..3-hit misses).
+        // Pass 2: allocate victim rows (or route to CPU MoE / streaming bypass slots).
         bool any_eviction = false;
         int used_bypass_bank = -1;
         int bypass_used = 0;
+        int promote_budget = 1;
+        std::vector<int> cpu_miss_slots;
+        std::vector<float> cpu_orig_w;
+        if (use_cpu_moe) {
+            cpu_miss_slots.reserve(count);
+            cpu_orig_w.assign(count, 0.0f);
+        }
         for (size_t i = 0; i < count; ++i) {
             if (cold_prune && i < sizeof(slot_pruned) && slot_pruned[i]) continue;
             const int expert = h_route_ids[i];
@@ -12068,6 +12116,18 @@ struct GpuModel::Impl {
             if (is_decode && cache.seen_freq[key] < 255) ++cache.seen_freq[key];
             ++cache.misses;
             if (is_decode) ++cache.decode_misses;
+            if (use_cpu_moe && P.free_rows == 0 &&
+                !(cpu_promote_thresh > 0 && int(cache.seen_freq[key]) >= cpu_promote_thresh && promote_budget > 0)) {
+                cpu_miss_slots.push_back(static_cast<int>(i));
+                cpu_orig_w[i] = h_route_w[i];
+                h_route_w[i] = 0.0f;
+                weights_modified = true;
+                continue;
+            }
+            if (use_cpu_moe && P.free_rows == 0 && cpu_promote_thresh > 0 &&
+                int(cache.seen_freq[key]) >= cpu_promote_thresh && promote_budget > 0) {
+                --promote_budget;
+            }
             const bool use_bypass = (M == 1) && (used_bypass_bank_out != nullptr) && (bypass_clears_out != nullptr) &&
                                     (P.bypass_per_bank > 0) && (P.free_rows == 0) &&
                                     (int(cache.seen_freq[key]) < cache.bypass_min_freq) &&
@@ -12113,7 +12173,7 @@ struct GpuModel::Impl {
             if (used_bypass_bank_out) *used_bypass_bank_out = used_bypass_bank;
         }
 
-        if (cache.missed.empty() && !weights_modified) {
+        if (cache.missed.empty() && cpu_miss_slots.empty() && !weights_modified) {
             return false;
         }
 
@@ -12244,6 +12304,65 @@ struct GpuModel::Impl {
                 }
             }
 
+            if (use_cpu_moe && !cpu_miss_slots.empty()) {
+                const int ol = cache.offload_layer[L.id];
+                static constexpr size_t kCpuHostBank = 32;
+                std::vector<int> uniq_exp;
+                uniq_exp.reserve(cpu_miss_slots.size());
+                for (int sl : cpu_miss_slots) {
+                    const int e = h_route_ids[sl];
+                    if (std::find(uniq_exp.begin(), uniq_exp.end(), e) == uniq_exp.end()) {
+                        uniq_exp.push_back(e);
+                    }
+                }
+                bool first_chunk = true;
+                for (size_t first = 0; first < uniq_exp.size(); first += kCpuHostBank) {
+                    const size_t n = std::min(kCpuHostBank, uniq_exp.size() - first);
+                    auto& items = cache.batch_items;
+                    items.resize(n);
+                    for (size_t idx = 0; idx < n; ++idx) items[idx] = {ol, uniq_exp[first + idx]};
+                    const int bank = cache.stage_buf_idx;
+                    if (!host_store.all_in_ram && cache.stage_ev[bank]) {
+                        check_cuda(cudaEventSynchronize(cache.stage_ev[bank]), "sync cpu moe host stage");
+                    }
+                    const uint64_t seq = ++dma_fence_seq;
+                    const uint64_t disk_b0 = host_store.disk_bytes, disk_n0 = host_store.disk_hits;
+                    std::vector<const uint8_t*> chunk_ptrs(n, nullptr);
+                    const bool used_stage = host_store.fetch_batch(
+                        items.data(), static_cast<int>(n), seq,
+                        [&](int idx, const uint8_t* host_ptr, size_t) {
+                            chunk_ptrs[idx] = host_ptr;
+                        },
+                        /*allow_evict=*/is_decode,
+                        /*stage_offset=*/bank * static_cast<int>(kCpuHostBank),
+                        /*init_freq=*/is_decode ? uint8_t(4) : uint8_t(0),
+                        ik2::tier::HostExpertStore::VramScoreFn{});
+                    cache.disk_bytes[is_decode] += host_store.disk_bytes - disk_b0;
+                    cache.disk_reads[is_decode] += long(host_store.disk_hits - disk_n0);
+
+                    std::vector<const uint8_t*> slot_ptrs(count, nullptr);
+                    for (int sl : cpu_miss_slots) {
+                        const int e = h_route_ids[sl];
+                        for (size_t idx = 0; idx < n; ++idx) {
+                            if (uniq_exp[first + idx] == e) {
+                                slot_ptrs[sl] = chunk_ptrs[idx];
+                                break;
+                            }
+                        }
+                    }
+                    cpu_moe_q4k_forward(M, width, ff_dim, k_used, h_cpu_hidden, h_route_ids,
+                                        cpu_orig_w.data(), slot_ptrs.data(), h_cpu_moe_out, !first_chunk);
+                    first_chunk = false;
+                    if (used_stage) {
+                        check_cuda(cudaEventRecord(cache.stage_ev[bank], copy_stream), "record cpu moe stage");
+                        cache.stage_buf_idx ^= 1;
+                    }
+                }
+                check_cuda(cudaMemcpyAsync(d_cpu_moe_out.ptr, h_cpu_moe_out,
+                                           size_t(M) * width * sizeof(float),
+                                           cudaMemcpyHostToDevice, copy_stream), "upload cpu moe out");
+                if (cpu_used_out) *cpu_used_out = true;
+            }
             if (weights_modified) {
                 check_cuda(cudaMemcpyAsync(d_exp_w.ptr, h_route_w, count * sizeof(float),
                                            cudaMemcpyHostToDevice, copy_stream), "upload pruned expert weights");

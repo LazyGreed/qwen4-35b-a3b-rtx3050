@@ -15,7 +15,7 @@ PORT=${PORT:-8080}
 HOST=${HOST:-127.0.0.1}
 CTX=${CTX:-131072}
 TINTERO_BIN="$TINTERO_BUILD/tintero"
-DF2_MODEL=${DFLASH2_MODEL:-$MODELS/DFlash2/dflash2-Qwen4-35B-A3B-Q4_0.gguf}
+DF2_MODEL=${DFLASH2_MODEL:-$MODELS/DFlash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf}
 
 case "$PROFILE" in
   q4km-dflash2)
@@ -44,6 +44,7 @@ esac
 
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}
 export TINTERO_QWEN4_KV=${TINTERO_QWEN4_KV:-q4_0}
+export TINTERO_QWEN4_VRAM_RESERVE_MIB=${TINTERO_QWEN4_VRAM_RESERVE_MIB:-256}
 export TINTERO_QWEN4_ELASTIC=${TINTERO_QWEN4_ELASTIC:-1}
 export TINTERO_QWEN4_HIT_OVERLAP=${TINTERO_QWEN4_HIT_OVERLAP:-1}
 export TINTERO_QWEN4_COOP_TIER=${TINTERO_QWEN4_COOP_TIER:-1}
@@ -66,4 +67,7 @@ with open(cfg_path, "w") as f:
 PY
 
 cd "$TINTERO_SRC"
-exec python3 -m serve.server --engine tintero --config "$CFG" --host "$HOST" --port "$PORT"
+export PYTHONPATH="$TINTERO_SRC/serve:${PYTHONPATH:-}"
+TOK=${TOK:-$MODELS/Cyber-Q4_K_M/tokenizer}
+PYBIN=${PYBIN:-$QWEN4_REPO/.venv/bin/python}
+exec "$PYBIN" -m serve.server --engine tintero --config "$CFG" --tokenizer "$TOK" --host "$HOST" --port "$PORT"

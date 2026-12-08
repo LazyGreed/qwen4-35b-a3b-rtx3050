@@ -611,10 +611,16 @@ struct Weights::Impl {
         std::vector<std::vector<std::string>> expert_by_layer(n_blocks);
         std::string ple_embd_name;
 
+        const bool host_embd = []() {
+            const char* v = std::getenv("TINTERO_QWEN4_HOST_EMBD");
+            return v && v[0] != '\0' && std::strcmp(v, "0") != 0;
+        }();
         for (auto& kv : tensors) {
             const std::string& name = kv.first;
             if (name == "per_layer_token_embd.weight") {
                 ple_embd_name = name;
+            } else if (host_embd && name == "token_embd.weight") {
+                continue;
             } else if (is_routed_expert_tensor(name) && parse_block_index(name) < n_blocks - draft_blocks) {
                 const int blk = parse_block_index(name);
                 if (blk >= 0) {

@@ -43,6 +43,7 @@ add_executable(tintero
   src/qwen4/recurrent.cpp
   src/qwen4/ple.cpp
   src/qwen4/moe.cpp
+  src/qwen4/moe_cpu_avx.cpp
   src/qwen4/model.cpp
   src/qwen4/protocol.cpp
 )
@@ -52,7 +53,7 @@ target_compile_definitions(tintero PRIVATE TINTERO_QWEN4_CUDA=1)
 find_package(OpenMP QUIET COMPONENTS CXX)
 if(OpenMP_CXX_FOUND)
   target_sources(tintero PRIVATE src/ik2/ik2_cpu_deep.cpp)
-  set_source_files_properties(src/ik2/ik2_cpu_deep.cpp PROPERTIES
+  set_source_files_properties(src/ik2/ik2_cpu_deep.cpp src/qwen4/moe_cpu_avx.cpp PROPERTIES
     COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni;-ffp-contract=off")
   target_compile_definitions(tintero PRIVATE IK2_HOST_AVX2=1)
   target_link_libraries(tintero PRIVATE OpenMP::OpenMP_CXX)
