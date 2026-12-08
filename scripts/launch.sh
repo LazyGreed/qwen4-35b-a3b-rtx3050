@@ -66,6 +66,10 @@ case "$PROFILE" in
     export LLAMA_DFLASH2_DYN_ROWS=${LLAMA_DFLASH2_DYN_ROWS:-1024}
     export LLAMA_HYBRID_COPY=${LLAMA_HYBRID_COPY:-1}
     export GGML_CUDA_GRAPH_MULTI_KEY=${GGML_CUDA_GRAPH_MULTI_KEY:-1}
+    export GGML_CUDA_ASYNC_SET_TENSOR=${GGML_CUDA_ASYNC_SET_TENSOR:-1}
+    export GGML_CUDA_GRAPH_CHUNK_SIZE=${GGML_CUDA_GRAPH_CHUNK_SIZE:-0}
+    export GGML_CUDA_GRAPH_FAST_REPLAY=${GGML_CUDA_GRAPH_FAST_REPLAY:-1}
+    export LLAMA_MOE_DOORBELL=${LLAMA_MOE_DOORBELL:-1}
     DF2_OTD=()
     case "$M" in
       *Heretic-v2*)
@@ -86,22 +90,27 @@ case "$PROFILE" in
         MC_BASE=${MC_BASE:-1792}
         DF2_OTD=( -otd "selector_(predecessor|successor)\.weight=CPU" ) ;;
     esac
-    common+=( -ngl 99 -ncmoe 40 -c 131072 -b 2048 -ub 256 -ctk q4_0 -ctv q4_0 --spec-type draft-dflash2 -md "$DFLASH2_MODEL" -ngld 99 "${DF2_OTD[@]}" -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 32 --spec-draft-n-max 7 --spec-draft-p-min 0.00 --moe-cache-mib "$MC_BASE" --no-warmup ) ;;
+    common+=( -ngl 99 -ncmoe 40 -c 131072 -b 2048 -ub 256 -ctk q4_0 -ctv q4_0 -bs --spec-type draft-dflash2 -md "$DFLASH2_MODEL" -ngld 99 "${DF2_OTD[@]}" -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 32 --spec-draft-n-max 7 --spec-draft-p-min 0.00 --moe-cache-mib "$MC_BASE" --no-warmup ) ;;
   mtp-l2a)
     M=${SLIM2_MODEL:-$MODELS/GSQ-RCO-IQ2_S-Slim2/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-Slim2-00001-of-00002.gguf}
     common[1]="$M"
     MTP_MODEL=${MTP_MODEL:-$MODELS/MTP/mtp-Qwen4-35B-A3B-shared-Q4_0.gguf}
     export LLAMA_KV_RESIDENT=${LLAMA_KV_RESIDENT:-16384}
+    export LLAMA_MTP_N_CTX=${LLAMA_MTP_N_CTX:-8192}
     export LLAMA_LIGHTCONE_MOE=${LLAMA_LIGHTCONE_MOE:-1}
     export LLAMA_LIGHTCONE_MOE_H2D=${LLAMA_LIGHTCONE_MOE_H2D:-0}
     export LLAMA_HYBRID_COPY=${LLAMA_HYBRID_COPY:-1}
     export GGML_CUDA_GRAPH_MULTI_KEY=${GGML_CUDA_GRAPH_MULTI_KEY:-1}
+    export GGML_CUDA_ASYNC_SET_TENSOR=${GGML_CUDA_ASYNC_SET_TENSOR:-1}
+    export GGML_CUDA_GRAPH_CHUNK_SIZE=${GGML_CUDA_GRAPH_CHUNK_SIZE:-0}
+    export GGML_CUDA_GRAPH_FAST_REPLAY=${GGML_CUDA_GRAPH_FAST_REPLAY:-1}
+    export LLAMA_MOE_DOORBELL=${LLAMA_MOE_DOORBELL:-1}
     export LLAMA_MOE_CACHE_WEIGHTS=${LLAMA_MOE_CACHE_WEIGHTS:-"$SLIM2_MOE_WEIGHTS"}
     if [ -z "${LLAMA_MOE_PROFILE_LOAD+x}" ] && [ -f "$QWEN4_REPO/profiles/slim2_40x256_heat.prof" ]; then
       export LLAMA_MOE_PROFILE_LOAD="$QWEN4_REPO/profiles/slim2_40x256_heat.prof"
     fi
     MC_BASE=${MC_BASE:-2560}
-    common+=( -ngl 99 -ncmoe 41 -c 131072 -b 2048 -ub 256 -ctk q4_0 -ctv q4_0 --spec-type draft-mtp -md "$MTP_MODEL" -ngld 99 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-max 2 --moe-cache-mib "$MC_BASE" --no-warmup ) ;;
+    common+=( -ngl 99 -ncmoe 41 -c 131072 -b 2048 -ub 256 -ctk q4_0 -ctv q4_0 -bs --spec-type draft-mtp -md "$MTP_MODEL" -ngld 99 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-max 2 --moe-cache-mib "$MC_BASE" --no-warmup ) ;;
   256k-spill)
     M=${SLIM2_MODEL:-$MODELS/GSQ-RCO-IQ2_S-Slim2/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-Slim2-00001-of-00002.gguf}
     common[1]="$M"
@@ -116,12 +125,16 @@ case "$PROFILE" in
     export LLAMA_DFLASH2_DYN_ROWS=${LLAMA_DFLASH2_DYN_ROWS:-1024}
     export LLAMA_HYBRID_COPY=${LLAMA_HYBRID_COPY:-1}
     export GGML_CUDA_GRAPH_MULTI_KEY=${GGML_CUDA_GRAPH_MULTI_KEY:-1}
+    export GGML_CUDA_ASYNC_SET_TENSOR=${GGML_CUDA_ASYNC_SET_TENSOR:-1}
+    export GGML_CUDA_GRAPH_CHUNK_SIZE=${GGML_CUDA_GRAPH_CHUNK_SIZE:-0}
+    export GGML_CUDA_GRAPH_FAST_REPLAY=${GGML_CUDA_GRAPH_FAST_REPLAY:-1}
+    export LLAMA_MOE_DOORBELL=${LLAMA_MOE_DOORBELL:-1}
     export LLAMA_MOE_CACHE_WEIGHTS=${LLAMA_MOE_CACHE_WEIGHTS:-"$SLIM2_MOE_WEIGHTS"}
     if [ -z "${LLAMA_MOE_PROFILE_LOAD+x}" ] && [ -f "$QWEN4_REPO/profiles/slim2_40x256_heat.prof" ]; then
       export LLAMA_MOE_PROFILE_LOAD="$QWEN4_REPO/profiles/slim2_40x256_heat.prof"
     fi
     MC_BASE=${MC_BASE:-2816}
-    common+=( -ngl 99 -ncmoe 41 -c 262144 -b 2048 -ub 256 -ctk q4_0 -ctv q4_0 --spec-type draft-dflash2 -md "$DFLASH2_MODEL" -ngld 99 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 32 --spec-draft-n-max 7 --spec-draft-p-min 0.00 --moe-cache-mib "$MC_BASE" --no-warmup ) ;;
+    common+=( -ngl 99 -ncmoe 41 -c 262144 -b 2048 -ub 256 -ctk q4_0 -ctv q4_0 -bs --spec-type draft-dflash2 -md "$DFLASH2_MODEL" -ngld 99 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 32 --spec-draft-n-max 7 --spec-draft-p-min 0.00 --moe-cache-mib "$MC_BASE" --no-warmup ) ;;
   heretic-l2a)
     M=${HERETIC_MODEL:-$MODELS/Heretic-v2-IQ2_S/Qwen4-35B-A3B-Uncensored-Heretic-v2-GSQ-RCO-IQ2_S-00001-of-00002.gguf}
     common[1]="$M"
@@ -134,9 +147,13 @@ case "$PROFILE" in
     export LLAMA_DFLASH2_DYN_ROWS=${LLAMA_DFLASH2_DYN_ROWS:-1024}
     export LLAMA_HYBRID_COPY=${LLAMA_HYBRID_COPY:-1}
     export GGML_CUDA_GRAPH_MULTI_KEY=${GGML_CUDA_GRAPH_MULTI_KEY:-1}
+    export GGML_CUDA_ASYNC_SET_TENSOR=${GGML_CUDA_ASYNC_SET_TENSOR:-1}
+    export GGML_CUDA_GRAPH_CHUNK_SIZE=${GGML_CUDA_GRAPH_CHUNK_SIZE:-0}
+    export GGML_CUDA_GRAPH_FAST_REPLAY=${GGML_CUDA_GRAPH_FAST_REPLAY:-1}
+    export LLAMA_MOE_DOORBELL=${LLAMA_MOE_DOORBELL:-1}
     export LLAMA_MOE_CACHE_WEIGHTS=${LLAMA_MOE_CACHE_WEIGHTS:-"$HERETIC_V2_MOE_WEIGHTS"}
     MC_BASE=${MC_BASE:-2816}
-    common+=( -ngl 99 -ncmoe 41 -c 131072 -b 2048 -ub 256 -ctk q4_0 -ctv q4_0 --spec-type draft-dflash2 -md "$DFLASH2_MODEL" -ngld 99 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 32 --spec-draft-n-max 7 --spec-draft-p-min 0.00 --moe-cache-mib "$MC_BASE" --no-warmup ) ;;
+    common+=( -ngl 99 -ncmoe 41 -c 131072 -b 2048 -ub 256 -ctk q4_0 -ctv q4_0 -bs --spec-type draft-dflash2 -md "$DFLASH2_MODEL" -ngld 99 -ctkd q4_0 -ctvd q4_0 --spec-draft-n-ubatch 32 --spec-draft-n-max 7 --spec-draft-p-min 0.00 --moe-cache-mib "$MC_BASE" --no-warmup ) ;;
   256k)
     common+=( -ngl 99 -ncmoe 38 -c 262144 -ctk q4_0 -ctv q4_0 --no-warmup ) ;;
   256k-mtp)
@@ -162,6 +179,12 @@ if [ -n "${LLAMA_LIGHTCONE_MOE:-}" ]; then export LLAMA_LIGHTCONE_MOE; fi
 if [ -n "${LLAMA_LIGHTCONE_MOE_H2D:-}" ]; then export LLAMA_LIGHTCONE_MOE_H2D; fi
 if [ -n "${LLAMA_MOE_PROFILE_LOAD:-}" ]; then export LLAMA_MOE_PROFILE_LOAD; fi
 if [ -n "${LLAMA_MOE_PROFILE_SAVE:-}" ]; then export LLAMA_MOE_PROFILE_SAVE; fi
+if [ -n "${LLAMA_MTP_N_CTX:-}" ]; then export LLAMA_MTP_N_CTX; fi
+if [ -n "${GGML_CUDA_ASYNC_SET_TENSOR:-}" ]; then export GGML_CUDA_ASYNC_SET_TENSOR; fi
+if [ -n "${GGML_CUDA_GRAPH_CHUNK_SIZE:-}" ]; then export GGML_CUDA_GRAPH_CHUNK_SIZE; fi
+if [ -n "${GGML_CUDA_GRAPH_FAST_REPLAY:-}" ]; then export GGML_CUDA_GRAPH_FAST_REPLAY; fi
+if [ -n "${GGML_CUDA_MMF_DETERMINISTIC:-}" ]; then export GGML_CUDA_MMF_DETERMINISTIC; fi
+if [ -n "${LLAMA_MOE_DOORBELL:-}" ]; then export LLAMA_MOE_DOORBELL; fi
 
 # Drop the engram from the page cache only when memory gets tight. Measured to
 # hurt decode when it evicts the table aggressively, so it is off by default.

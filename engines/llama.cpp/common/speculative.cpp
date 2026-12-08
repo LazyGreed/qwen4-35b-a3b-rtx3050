@@ -2518,6 +2518,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (!dp.drafting) {
                 continue;
             }
+            if ((uint64_t) dp.pos0 + 1 >= llama_n_ctx_seq(ctx_dft)) {
+                continue;
+            }
 
             n_drafting++;
             drafting[seq_id] = true;
@@ -3513,6 +3516,16 @@ common_speculative_init_result::common_speculative_init_result(
 
     // the draft context holds as many tokens per sequence as the target context
     cparams.n_ctx = llama_n_ctx(ctx_tgt);
+    if (spec_mtp) {
+        if (const char * env_mtp_ctx = std::getenv("LLAMA_MTP_N_CTX")) {
+            const uint32_t cap = (uint32_t) std::strtoul(env_mtp_ctx, nullptr, 10);
+            if (cap > 0 && cap < cparams.n_ctx) {
+                cparams.n_ctx = cap;
+                LOG_INF("%s: capping MTP draft context to LLAMA_MTP_N_CTX=%u (target n_ctx=%u)\n",
+                        __func__, cparams.n_ctx, llama_n_ctx(ctx_tgt));
+            }
+        }
+    }
 
     // note: for small models maybe we can set this to the maximum possible draft from all speculative types
     //       the extra memory for small models is likely negligible?

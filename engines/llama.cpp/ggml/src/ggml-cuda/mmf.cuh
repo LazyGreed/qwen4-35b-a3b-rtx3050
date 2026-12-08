@@ -592,9 +592,13 @@ void mul_mat_f_cuda(
         }
     }
 
+    static const bool mmf_deterministic = []() {
+        const char * env = std::getenv("GGML_CUDA_MMF_DETERMINISTIC");
+        return env != nullptr && env[0] == '1' && env[1] == '\0';
+    }();
     int split_k = 1;
     if constexpr (rows_per_block == MMF_ROWS_PER_BLOCK_SMALL) {
-        if (!ids_data && nsamples_dst == 1 && nchannels_dst == 1 && stride_col_dst == nrows_x &&
+        if (!mmf_deterministic && !ids_data && nsamples_dst == 1 && nchannels_dst == 1 && stride_col_dst == nrows_x &&
             nrows_x <= 64 && ncols_x >= 1024 && nwarps_best >= 4) {
             split_k = 4;
             nwarps_best = 2;

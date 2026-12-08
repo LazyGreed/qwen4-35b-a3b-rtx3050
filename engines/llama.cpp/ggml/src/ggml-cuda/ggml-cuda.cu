@@ -997,6 +997,8 @@ static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
+static void ggml_cuda_h2d_ring_on_stream_destroy(int device, cudaStream_t stream);
+
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
@@ -1018,6 +1020,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
+                ggml_cuda_h2d_ring_on_stream_destroy(i, streams[i][j]);
                 CUDA_CHECK(cudaStreamDestroy(streams[i][j]));
             }
             if (cublas_handles[i][j] != nullptr) {
@@ -1097,10 +1100,176 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
+static bool ggml_cuda_async_set_tensor_enabled() {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_ASYNC_SET_TENSOR");
+    return enabled;
+}
+
+struct ggml_cuda_async_h2d_ring {
+    static constexpr size_t RING_SIZE = 4 * 1024 * 1024; // 4 MiB pinned H2D staging ring
+    static constexpr size_t MAX_STAGE = 1024 * 1024;     // stage transfers <= 1 MiB
+
+    std::mutex   mtx;
+    char       * host_buf           = nullptr;
+    size_t       offset             = 0;
+    cudaEvent_t  h2d_done_event     = nullptr;
+    cudaEvent_t  compute_done_event = nullptr;
+    cudaStream_t last_compute_stream = nullptr;
+    bool         h2d_dirty          = false;
+    bool         compute_pending    = false;
+    bool         init_failed        = false;
+
+    ~ggml_cuda_async_h2d_ring() {
+        if (h2d_done_event != nullptr) {
+            (void) cudaEventDestroy(h2d_done_event);
+        }
+        if (compute_done_event != nullptr) {
+            (void) cudaEventDestroy(compute_done_event);
+        }
+        if (host_buf != nullptr) {
+            (void) cudaFreeHost(host_buf);
+        }
+    }
+
+    bool ensure_init(int device) {
+        if (host_buf != nullptr) {
+            return true;
+        }
+        if (init_failed) {
+            return false;
+        }
+        ggml_cuda_set_device(device);
+        void * ptr = nullptr;
+        cudaError_t err = cudaHostAlloc(&ptr, RING_SIZE, cudaHostAllocWriteCombined);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = cudaHostAlloc(&ptr, RING_SIZE, cudaHostAllocDefault);
+            if (err != cudaSuccess) {
+                (void) cudaGetLastError();
+                init_failed = true;
+                return false;
+            }
+        }
+        if (cudaEventCreateWithFlags(&h2d_done_event, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&compute_done_event, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (h2d_done_event)     { (void) cudaEventDestroy(h2d_done_event);     h2d_done_event = nullptr; }
+            if (compute_done_event) { (void) cudaEventDestroy(compute_done_event); compute_done_event = nullptr; }
+            (void) cudaFreeHost(ptr);
+            init_failed = true;
+            return false;
+        }
+        host_buf = (char *) ptr;
+        offset   = 0;
+        return true;
+    }
+
+    bool stage_and_copy(int device, void * dst, const void * src, size_t size, cudaStream_t stream, bool is_per_thread_stream) {
+        if (size == 0 || size > MAX_STAGE) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(mtx);
+        if (!ensure_init(device)) {
+            return false;
+        }
+        ggml_cuda_set_device(device);
+        if (is_per_thread_stream && compute_pending) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream, compute_done_event, 0));
+            compute_pending = false;
+        }
+        const size_t aligned = (size + 255) & ~size_t(255);
+        if (offset + aligned > RING_SIZE) {
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+            if (last_compute_stream != nullptr) {
+                CUDA_CHECK(cudaStreamSynchronize(last_compute_stream));
+                compute_pending = false;
+            }
+            h2d_dirty = false;
+            offset    = 0;
+        }
+        std::memcpy(host_buf + offset, src, size);
+        CUDA_CHECK(cudaMemcpyAsync(dst, host_buf + offset, size, cudaMemcpyHostToDevice, stream));
+        offset += aligned;
+        if (is_per_thread_stream) {
+            h2d_dirty = true;
+        } else {
+            last_compute_stream = stream;
+        }
+        return true;
+    }
+
+    void wait_on_compute(int device, cudaStream_t compute_stream) {
+        std::lock_guard<std::mutex> lock(mtx);
+        last_compute_stream = compute_stream;
+        if (!h2d_dirty || host_buf == nullptr) {
+            return;
+        }
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaEventRecord(h2d_done_event, cudaStreamPerThread));
+        CUDA_CHECK(cudaStreamWaitEvent(compute_stream, h2d_done_event, 0));
+        h2d_dirty = false;
+    }
+
+    void mark_compute_done(int device, cudaStream_t compute_stream) {
+        std::lock_guard<std::mutex> lock(mtx);
+        last_compute_stream = compute_stream;
+        if (host_buf == nullptr) {
+            return;
+        }
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaEventRecord(compute_done_event, compute_stream));
+        compute_pending = true;
+    }
+
+    void sync_and_clear(int device) {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (host_buf == nullptr) {
+            return;
+        }
+        if (h2d_dirty) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+            h2d_dirty = false;
+        }
+        compute_pending = false;
+    }
+};
+
+static ggml_cuda_async_h2d_ring & ggml_cuda_get_h2d_ring(int device) {
+    static ggml_cuda_async_h2d_ring rings[GGML_CUDA_MAX_DEVICES];
+    return rings[device];
+}
+
+static void ggml_cuda_h2d_ring_on_stream_destroy(int device, cudaStream_t stream) {
+    auto & ring = ggml_cuda_get_h2d_ring(device);
+    std::lock_guard<std::mutex> lock(ring.mtx);
+    if (ring.last_compute_stream == stream) {
+        ring.last_compute_stream = nullptr;
+        ring.compute_pending     = false;
+    }
+}
+
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
+    if (ggml_cuda_async_set_tensor_enabled() &&
+        ggml_cuda_get_h2d_ring(ctx->device).stage_and_copy(ctx->device, (char *) tensor->data + offset, data, size, cudaStreamPerThread, true)) {
+        return;
+    }
+
     ggml_cuda_set_device(ctx->device);
+    if (ggml_cuda_async_set_tensor_enabled()) {
+        auto & ring = ggml_cuda_get_h2d_ring(ctx->device);
+        std::lock_guard<std::mutex> lock(ring.mtx);
+        if (ring.compute_pending && ring.compute_done_event != nullptr) {
+            CUDA_CHECK(cudaStreamWaitEvent(cudaStreamPerThread, ring.compute_done_event, 0));
+            ring.compute_pending = false;
+        }
+        CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        ring.h2d_dirty = false;
+        return;
+    }
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -3000,6 +3169,11 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    if (ggml_cuda_async_set_tensor_enabled() &&
+        ggml_cuda_get_h2d_ring(cuda_ctx->device).stage_and_copy(cuda_ctx->device, (char *) tensor->data + offset, data, size, cuda_ctx->stream(), false)) {
+        return;
+    }
+
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 
@@ -3202,6 +3376,9 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     if (cuda_ctx->moe_copy_stream != nullptr) {
         CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->moe_copy_stream));
     }
+    if (ggml_cuda_async_set_tensor_enabled()) {
+        ggml_cuda_get_h2d_ring(cuda_ctx->device).sync_and_clear(cuda_ctx->device);
+    }
 
     GGML_UNUSED(backend);
 }
@@ -3209,6 +3386,11 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 #ifdef USE_CUDA_GRAPH
 static bool ggml_cuda_graph_debug_enabled() {
     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_GRAPH_DEBUG");
+    return enabled;
+}
+
+static bool ggml_cuda_graph_fast_replay_enabled() {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_GRAPH_FAST_REPLAY");
     return enabled;
 }
 
@@ -3808,6 +3990,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
 
+    if (ggml_cuda_async_set_tensor_enabled()) {
+        ggml_cuda_get_h2d_ring(cuda_ctx->device).wait_on_compute(cuda_ctx->device, cuda_ctx->stream());
+    }
+
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
     const void * graph_key = nullptr;
@@ -3820,33 +4006,52 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
     if (graph->is_enabled()) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
-        const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
-        const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
-        if (graph_compatible) {
+        const bool graph_reused = cgraph->uid != 0 && cgraph->uid == graph->uid;
+        const bool fast_replay  = ggml_cuda_graph_fast_replay_enabled() &&
+                                  graph->warmup_complete &&
+                                  !graph->instances.empty() &&
+                                  (int) graph->node_props.size() == cgraph->n_nodes;
+        if (fast_replay) {
+            // Fast path: verify node params directly against the already-validated warm graph,
+            // skipping the redundant O(N) ggml_cuda_graph_check_compability scan when unchanged.
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
-
-            if (!graph->warmup_complete) {
-                // Warmup: need at least 2 calls with no property change on the 2nd call
-                if (!properties_changed) {
-                    graph->warmup_complete = true;
-                    if (ggml_cuda_graph_debug_enabled()) {
-                        GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
-                    }
-                    use_cuda_graph = true;
-                    cuda_graph_update_required = true;
+            if (!properties_changed) {
+                use_cuda_graph             = true;
+                cuda_graph_update_required = false;
+            } else if (ggml_cuda_graph_check_compability(cgraph)) {
+                graph->warmup_complete = false;
+                if (ggml_cuda_graph_debug_enabled()) {
+                    GGML_LOG_DEBUG("%s: CUDA graph warmup reset (fast_replay)\n", __func__);
                 }
-                // else: properties changed or first call - execute directly (use_cuda_graph stays false)
-            } else {
-                // Post-warmup: normal CUDA graph operation
-                if (properties_changed) {
-                    // Properties changed - reset warmup, execute directly until stable again
-                    graph->warmup_complete = false;
-                    if (ggml_cuda_graph_debug_enabled()) {
-                        GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+            }
+        } else {
+            const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
+            if (graph_compatible) {
+                const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+
+                if (!graph->warmup_complete) {
+                    // Warmup: need at least 2 calls with no property change on the 2nd call
+                    if (!properties_changed) {
+                        graph->warmup_complete = true;
+                        if (ggml_cuda_graph_debug_enabled()) {
+                            GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
+                        }
+                        use_cuda_graph = true;
+                        cuda_graph_update_required = true;
                     }
+                    // else: properties changed or first call - execute directly (use_cuda_graph stays false)
                 } else {
-                    use_cuda_graph = true;
-                    cuda_graph_update_required = graph->instances.empty();
+                    // Post-warmup: normal CUDA graph operation
+                    if (properties_changed) {
+                        // Properties changed - reset warmup, execute directly until stable again
+                        graph->warmup_complete = false;
+                        if (ggml_cuda_graph_debug_enabled()) {
+                            GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+                        }
+                    } else {
+                        use_cuda_graph = true;
+                        cuda_graph_update_required = graph->instances.empty();
+                    }
                 }
             }
         }
@@ -3871,6 +4076,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         cuda_ctx->moe_h2d_wait_armed = false;
     }
 #endif
+
+    if (ggml_cuda_async_set_tensor_enabled()) {
+        ggml_cuda_get_h2d_ring(cuda_ctx->device).mark_compute_done(cuda_ctx->device, cuda_ctx->stream());
+    }
 
     return GGML_STATUS_SUCCESS;
 }
