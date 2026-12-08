@@ -88,7 +88,17 @@
 
 ### P0 — Sustained TPS & Benchmark Integrity *(In Progress)*
 - [x] **Streaming SSE Rolling-TPS & Integrity Harness (`scripts/bench_p0_occupied.py`):** Per-token/chunk wall-clock timestamps, rolling `512`-token and `1,024`-token sustained TPS curves (`min`/`median`/`p10`/`p90`/`mean`, peak vs. sustained, cold vs. warm), explicit configured `-c` vs. genuinely occupied (`tokens_cached + prompt_n`) accounting, `5`-trial & `32K` (`--max-tokens 32768`) continuous-generation support, L2-A ON vs. OFF multi-domain suite (`rust_2k`, `code_edit`, `reasoning`, `tool_calling`), per-trial GPU/RSS/VmSwap/NVMe-spill telemetry, model GGUF metadata + SHA-256 fingerprint, and raw JSONL trace emission (`benchmarks/traces/<run_id>.jsonl`).
-- [ ] **5-Trial Sustained & Occupied Baselines:** Execute 5-trial `rust_2k`, `code_edit`, `reasoning`, and `tool_calling` runs plus `32K` continuous generation and occupied `8K`/`32K`/`128K` curves; archive raw JSONL traces and publish median/p10/p90 sustained TPS.
+- [x] **P0 Genuinely Occupied Context Sustained Throughput Sweep (`benchmarks/occupied_context_sweep.json`):** Explicitly distinguishes **configured capacity** (`-c 262144`) from **genuinely occupied context** (`Slim2 + DFlash2 Q4_0`, `L2-A`, `KV_RES=16K`, `256K` NVMe spill, `mc2816`, `512` committed output tokens per depth):
+
+  | Target Depth | Occupied Context | Sustained `tg` | Prefill `pp` | DFlash2 Acc | Needle Recall | VRAM Used / Free | `RssAnon` | Telemetry Notes |
+  | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+  | **16K** | `16,947` tok | **`44.76 tok/s`** | `272.7 tok/s` | `51.6%` | **PASS** | `5579 / 247 MiB` | `2069.8 MiB` | `NVMe 1440 MiB`, `splits=52` |
+  | **32K** | `33,801` tok | **`45.64 tok/s`** | `167.3 tok/s` | `50.5%` | **PASS** | `5583 / 243 MiB` | `1541.6 MiB` | `NVMe 1440 MiB`, `splits=54` |
+  | **64K** | `67,419` tok | **`39.70 tok/s`** | `82.5 tok/s` | `54.5%` | **PASS** | `5595 / 231 MiB` | `691.1 MiB` | `NVMe 1440 MiB`, `splits=54` |
+  | **128K** | `132,865` tok | **`37.63 tok/s`** | `67.4 tok/s` | `52.3%` | **PASS** | `5557 / 269 MiB` | `761.4 MiB` | `MoE hit 83.11%`, `NVMe 1440 MiB`, `splits=52` |
+  | **192K** | `198,565` tok | **`34.22 tok/s`** | `34.8 tok/s` | `52.0%` | **FAIL** @100K spill | `5581 / 245 MiB` | `587.1 MiB` | `NVMe 1440 MiB`, `splits=52` |
+
+- [ ] **5-Trial Sustained & Multi-Domain Baselines:** Execute 5-trial `rust_2k`, `code_edit`, `reasoning`, and `tool_calling` runs plus `32K` continuous generation; investigate `192K` needle recall **FAIL** @100K spill and publish median/p10/p90 sustained TPS.
 
 ### P1 — L2-A Validation & Launch Profile Sync *(In Progress)*
 - [x] **Reproducible Launch Profiles (`scripts/launch.sh`):** Added `mtp-l2a` (`Slim2 + MTP shared-Q4_0`, `128K`, `KV_RES=16K`, `L2-A`, `mc2560`, `n_max=2`, 41-float Slim2 weights), `256k-spill` (`Slim2 + DFlash2 Q4_0`, `256K`, `KV_RES=16K`, `LLAMA_KV_SPILL_DIR`, `L2-A`, `mc2816`), and `heretic-l2a` (`Heretic-v2 IQ2_S + DFlash2 Q4_0`, `128K`, `KV_RES=16K`, `L2-A`, `mc2816`, calibrated 41-float weights) while preserving backwards compatibility and `DEV_MODE=1` `mmap` `<= 2 GiB RssAnon` safety.

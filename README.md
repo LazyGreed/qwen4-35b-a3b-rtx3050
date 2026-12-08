@@ -3,7 +3,7 @@
 # Qwen4-35B-A3B on a 6 GB Laptop GPU
 
 **63.64 tok/s sustained `rust_2k` (Native MTP `shared-Q4_0`, L2-A Lightcone-MoE), 85.18 tok/s peak on a single 6 GB RTX 3050 Laptop**<br>
-**71.69 tok/s at 256K (`36.42–39.52 tok/s` occupied 35K–96K NVMe spill)**
+**71.69 tok/s at 256K capacity (`45.64 → 34.22 tok/s` genuinely occupied 16K–192K NVMe spill)**
 
 [![128K Decode](./docs/assets/badges/decode-128k.svg)](#benchmarks)
 [![256K Tiered](./docs/assets/badges/decode-256k.svg)](#benchmarks)
@@ -37,6 +37,18 @@
 | **`IQ3_XXS` + `DF2 Q8_0`** (`mmap`, `mc1280`, `ub512`) | **128K** | **`37.26 tok/s`** | `336.7 tok/s` | **5.8×** | `99.6%` BF16 recovery |
 | `Strata 0.1.75.1 Compact` + `MTP.strata` (`128K`, `q4_0`, external control) | **128K** | `16.60 / 23.80` | — | `2.6×` | `rust_2k` / `code_edit`; our `Slim2` MTP `62.65` / DF2 `71.69` is **3.77× / 3.01× faster** |
 | `UD-IQ3_XXS` + `MTP` (original baseline) | **256K** | `6.42 tok/s` | — | `1.0×` | Initial 6 GB port |
+
+### P0 Genuinely Occupied Context Sustained Throughput
+
+**Configured capacity** (`-c 262144`) is kept strictly separate from **genuinely occupied context** (`tokens_cached + prompt_n`). Measured on `Slim2 + DFlash2 Q4_0`, `L2-A`, `KV_RES=16K`, `256K` NVMe spill, `mc2816`, `512` committed output tokens per depth ([`benchmarks/occupied_context_sweep.json`](benchmarks/occupied_context_sweep.json)):
+
+| Target Depth | Occupied Context | Sustained `tg` | Prefill `pp` | DFlash2 Acc | Needle Recall | VRAM Used / Free | `RssAnon` | Notes |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **16K** | `16,947` tok | **`44.76 tok/s`** | `272.7 tok/s` | `51.6%` | **PASS** | `5579 / 247 MiB` | `2069.8 MiB` | `NVMe 1440 MiB`, `splits=52` |
+| **32K** | `33,801` tok | **`45.64 tok/s`** | `167.3 tok/s` | `50.5%` | **PASS** | `5583 / 243 MiB` | `1541.6 MiB` | `NVMe 1440 MiB`, `splits=54` |
+| **64K** | `67,419` tok | **`39.70 tok/s`** | `82.5 tok/s` | `54.5%` | **PASS** | `5595 / 231 MiB` | `691.1 MiB` | `NVMe 1440 MiB`, `splits=54` |
+| **128K** | `132,865` tok | **`37.63 tok/s`** | `67.4 tok/s` | `52.3%` | **PASS** | `5557 / 269 MiB` | `761.4 MiB` | `MoE hit 83.11%`, `NVMe 1440 MiB`, `splits=52` |
+| **192K** | `198,565` tok | **`34.22 tok/s`** | `34.8 tok/s` | `52.0%` | **FAIL** @100K spill | `5581 / 245 MiB` | `587.1 MiB` | `NVMe 1440 MiB`, `splits=52` |
 
 ## Quick Start
 
