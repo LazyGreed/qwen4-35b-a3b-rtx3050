@@ -9,6 +9,15 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS_DIR = ROOT / "docs" / "assets"
+BADGES_DIR = ASSETS_DIR / "badges"
+
+BADGES = [
+    ("decode-128k.svg", "128K Decode", "63.64 / 85.18 tok/s", "#16A34A"),
+    ("decode-256k.svg", "256K Tiered", "71.69 / 36.42@96K", "#2563EB"),
+    ("vram.svg", "VRAM", "6 GB SM86", "#76B900"),
+    ("quick-start.svg", "Quick Start", "3 Steps", "#0891B2"),
+    ("quality.svg", "Quality", "6/6 PASS", "#7C3AED"),
+]
 
 SANS = '-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif'
 MONO = 'ui-monospace, SFMono-Regular, Menlo, monospace'
@@ -308,8 +317,60 @@ def render_architecture_svg(theme_name: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _estimate_badge_text_width(text: str) -> int:
+    """Estimate Verdana/sans 11px text width in px for flat-square badges."""
+    w = 0.0
+    for ch in text:
+        if ch in " ilI.,:;!'|":
+            w += 4.2
+        elif ch in "fjrt/":
+            w += 4.8
+        elif ch in "mwMW@":
+            w += 9.8
+        elif ch.isupper():
+            w += 7.8
+        elif ch.isdigit():
+            w += 7.0
+        else:
+            w += 6.5
+    return int(round(w))
+
+
+def render_badge_svg(label: str, value: str, color: str) -> str:
+    """Render a Shields.io-style flat-square SVG badge (height 20px)."""
+    pad = 14
+    lw = _estimate_badge_text_width(label) + pad
+    rw = _estimate_badge_text_width(value) + pad
+    total_w = lw + rw
+    h = 20
+    lx = lw / 2.0
+    rx = lw + rw / 2.0
+    aria = escape(f"{label}: {value}")
+    lbl_esc = escape(label)
+    val_esc = escape(value)
+    font = "Verdana,Geneva,DejaVu Sans,sans-serif"
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_w}" height="{h}" '
+        f'viewBox="0 0 {total_w} {h}" role="img" aria-label="{aria}">\n'
+        f'  <title>{aria}</title>\n'
+        f'  <g shape-rendering="crispEdges">\n'
+        f'    <rect width="{lw}" height="{h}" fill="#555555"/>\n'
+        f'    <rect x="{lw}" width="{rw}" height="{h}" fill="{escape(color)}"/>\n'
+        f'  </g>\n'
+        f'  <g fill="#ffffff" text-anchor="middle" font-family="{font}" '
+        f'text-rendering="geometricPrecision" font-size="11">\n'
+        f'    <text x="{lx:.1f}" y="14.5" fill="#010101" fill-opacity="0.3">{lbl_esc}</text>\n'
+        f'    <text x="{lx:.1f}" y="13.5" fill="#ffffff">{lbl_esc}</text>\n'
+        f'    <text x="{rx:.1f}" y="14.5" fill="#010101" fill-opacity="0.3">{val_esc}</text>\n'
+        f'    <text x="{rx:.1f}" y="13.5" fill="#ffffff">{val_esc}</text>\n'
+        f'  </g>\n'
+        f'</svg>\n'
+    )
+
+
 def main() -> None:
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
+    BADGES_DIR.mkdir(parents=True, exist_ok=True)
     outputs = {
         "benchmarks-dark.svg": render_benchmarks_svg("dark"),
         "benchmarks-light.svg": render_benchmarks_svg("light"),
@@ -319,6 +380,13 @@ def main() -> None:
     for name, content in outputs.items():
         ET.fromstring(content)
         out_path = ASSETS_DIR / name
+        out_path.write_text(content, encoding="utf-8")
+        print(f"wrote {out_path.relative_to(ROOT)} ({len(content)} bytes)")
+
+    for filename, label, value, color in BADGES:
+        content = render_badge_svg(label, value, color)
+        ET.fromstring(content)
+        out_path = BADGES_DIR / filename
         out_path.write_text(content, encoding="utf-8")
         print(f"wrote {out_path.relative_to(ROOT)} ({len(content)} bytes)")
 

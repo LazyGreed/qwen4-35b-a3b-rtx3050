@@ -2,14 +2,14 @@
 
 # Qwen4-35B-A3B on a 6 GB Laptop GPU
 
-**62.65 tok/s sustained `rust_2k` (Native MTP `shared-Q4_0`), 85.18 tok/s peak on a single 6 GB RTX 3050 Laptop**<br>
+**63.64 tok/s sustained `rust_2k` (Native MTP `shared-Q4_0`, L2-A Lightcone-MoE), 85.18 tok/s peak on a single 6 GB RTX 3050 Laptop**<br>
 **71.69 tok/s at 256K (`36.42–39.52 tok/s` occupied 35K–96K NVMe spill)**
 
-[![128K Decode](https://img.shields.io/badge/128K_Decode-62.65_tps_%7C_85.18_peak-16A34A?style=flat-square)](#benchmarks)
-[![256K Decode](https://img.shields.io/badge/256K_Tiered-71.69_tps_%7C_36.42@96K-2563EB?style=flat-square)](#benchmarks)
-[![Architecture](https://img.shields.io/badge/VRAM-6_GB_SM86-76B900?style=flat-square&logo=nvidia&logoColor=white)](#architecture)
-[![Quick Start](https://img.shields.io/badge/Quick_Start-3_Steps-0891B2?style=flat-square)](#quick-start)
-[![Quality](https://img.shields.io/badge/Quality-6_of_6_PASS-7C3AED?style=flat-square)](#quality)
+[![128K Decode](./docs/assets/badges/decode-128k.svg)](#benchmarks)
+[![256K Tiered](./docs/assets/badges/decode-256k.svg)](#benchmarks)
+[![VRAM](./docs/assets/badges/vram.svg)](#architecture)
+[![Quick Start](./docs/assets/badges/quick-start.svg)](#quick-start)
+[![Quality](./docs/assets/badges/quality.svg)](#quality)
 
 [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Profiles](#profiles) · [Quality](#quality) · [Docs](docs/README.md)
 
