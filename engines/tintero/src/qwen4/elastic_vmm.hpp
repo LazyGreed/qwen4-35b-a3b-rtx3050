@@ -27,6 +27,8 @@ struct ElasticBuf {
     size_t chunk = 0;
     int dev_id = 0;
     bool vmm = false;
+    bool host_mapped = false;
+    void* host_ptr = nullptr;
     std::vector<CUmemGenericAllocationHandle> handles;
 
     ElasticBuf() = default;
@@ -34,10 +36,13 @@ struct ElasticBuf {
     ElasticBuf& operator=(const ElasticBuf&) = delete;
     ElasticBuf(ElasticBuf&& o) noexcept
         : ptr(o.ptr), reserved(o.reserved), mapped(o.mapped), chunk(o.chunk),
-          dev_id(o.dev_id), vmm(o.vmm), handles(std::move(o.handles)) {
+          dev_id(o.dev_id), vmm(o.vmm), host_mapped(o.host_mapped), host_ptr(o.host_ptr),
+          handles(std::move(o.handles)) {
         o.ptr = nullptr;
+        o.host_ptr = nullptr;
         o.reserved = o.mapped = o.chunk = 0;
         o.vmm = false;
+        o.host_mapped = false;
     }
     ElasticBuf& operator=(ElasticBuf&& o) noexcept {
         if (this != &o) {
@@ -48,10 +53,14 @@ struct ElasticBuf {
             chunk = o.chunk;
             dev_id = o.dev_id;
             vmm = o.vmm;
+            host_mapped = o.host_mapped;
+            host_ptr = o.host_ptr;
             handles = std::move(o.handles);
             o.ptr = nullptr;
+            o.host_ptr = nullptr;
             o.reserved = o.mapped = o.chunk = 0;
             o.vmm = false;
+            o.host_mapped = false;
         }
         return *this;
     }
@@ -123,6 +132,28 @@ struct ElasticBuf {
         ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(va));
         mapped = 0;
         vmm = true;
+    }
+
+    // Zero-copy pinned host RAM mapped into GPU address space (for 128K KV on 6GB VRAM).
+    void alloc_host_mapped(size_t bytes) {
+        if (host_mapped && ptr && bytes <= mapped) return;
+        release();
+        if (bytes == 0) return;
+        cudaError_t err = cudaHostAlloc(&host_ptr, bytes, cudaHostAllocMapped);
+        if (err != cudaSuccess) {
+            throw std::runtime_error(std::string("Qwen4 cudaHostAllocMapped: ") + cudaGetErrorString(err));
+        }
+        err = cudaHostGetDevicePointer(&ptr, host_ptr, 0);
+        if (err != cudaSuccess) {
+            cudaFreeHost(host_ptr);
+            host_ptr = nullptr;
+            throw std::runtime_error(std::string("Qwen4 cudaHostGetDevicePointer: ") + cudaGetErrorString(err));
+        }
+        reserved = bytes;
+        mapped = bytes;
+        chunk = bytes;
+        vmm = false;
+        host_mapped = true;
     }
 
     // Static fallback using regular cudaMalloc.
@@ -198,6 +229,10 @@ struct ElasticBuf {
     }
 
     void zero(cudaStream_t s = nullptr) {
+        if (host_mapped && host_ptr && mapped) {
+            std::memset(host_ptr, 0, mapped);
+            return;
+        }
         if (ptr && mapped) {
             cudaError_t err = cudaMemsetAsync(ptr, 0, mapped, s);
             if (err != cudaSuccess) {
@@ -208,7 +243,9 @@ struct ElasticBuf {
 
     void release() {
         if (!ptr) return;
-        if (vmm) {
+        if (host_mapped) {
+            if (host_ptr) cudaFreeHost(host_ptr);
+        } else if (vmm) {
             const CUdeviceptr base = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(ptr));
             while (mapped > 0 && !handles.empty()) {
                 mapped -= chunk;
@@ -221,8 +258,10 @@ struct ElasticBuf {
             cudaFree(ptr);
         }
         ptr = nullptr;
+        host_ptr = nullptr;
         reserved = mapped = chunk = 0;
         vmm = false;
+        host_mapped = false;
         handles.clear();
     }
 

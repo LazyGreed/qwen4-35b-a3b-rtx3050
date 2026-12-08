@@ -8235,6 +8235,7 @@ struct GpuModel::Impl {
 
     // Elastic CUDA VMM state for on-demand KV growth + dynamic expert pool resize
     bool elastic_enabled = false;
+    bool kv_host = env_flag("TINTERO_QWEN4_KV_HOST");
     size_t vmm_gran = size_t(2) << 20;
     size_t vram_headroom = size_t(1100) << 20;
     int kv_mapped_ctx = 0;
@@ -8581,7 +8582,7 @@ struct GpuModel::Impl {
         }
         kv_mapped_ctx = kv_floor_ctx;
 
-        const size_t kv_init_bytes = size_t(n_attn) * kv_total_bytes_per_layer(kv_mapped_ctx);
+        const size_t kv_init_bytes = kv_host ? 0 : size_t(n_attn) * kv_total_bytes_per_layer(kv_mapped_ctx);
         const size_t rec_bytes = size_t(n_rec) * size_t(ssm_val_heads) * ssm_dim * ssm_dim * sizeof(float);
         const size_t win_res_bytes = (!(has_mtp || has_dflash) && prefill_window > prefill_chunk)
             ? size_t(prefill_window) * size_t(streams) * size_t(width) * sizeof(float) : 0;
@@ -8610,7 +8611,7 @@ struct GpuModel::Impl {
         // Under elastic VMM only the KV floor is reserved. Resident experts could never give memory back, so they are
         // made resident only when the KV for the whole context still fits beside them; otherwise the expert cache
         // takes them and shrinks as the context grows.
-        w.prepare_gpu(reserve, elastic_enabled ? (kv_max_bytes - std::min(kv_max_bytes, kv_init_bytes)) : 0);
+        w.prepare_gpu(reserve, (elastic_enabled && !kv_host) ? (kv_max_bytes - std::min(kv_max_bytes, kv_init_bytes)) : 0);
 
         token_embd = w.view("token_embd.weight");
         output_w = w.view(w.has("output.weight") ? "output.weight" : "token_embd.weight");
@@ -8675,7 +8676,9 @@ struct GpuModel::Impl {
         const size_t kv_vmm_chunk = std::max(vmm_gran, size_t(2) << 20);
         auto init_elastic_kv_buf = [&](ElasticBuf& buf, size_t max_b, size_t init_b) {
             if (max_b == 0) return;
-            if (elastic_enabled && max_b >= vmm_gran) {
+            if (kv_host) {
+                buf.alloc_host_mapped(max_b);
+            } else if (elastic_enabled && max_b >= vmm_gran) {
                 buf.reserve_vmm(max_b, kv_vmm_chunk, device_id);
                 if (!buf.ensure_mapped(init_b)) {
                     throw std::runtime_error("Qwen4 GPU: out of VRAM mapping initial elastic KV buffer");
@@ -9411,11 +9414,13 @@ struct GpuModel::Impl {
         const size_t sc_b = kv_scale_bytes_per_layer(min_ctx);
         for (GpuLayer& L : layers) {
             if (L.is_recurrent) continue;
-            L.d_k_cache.resize(kv_b);
-            L.d_v_cache.resize(kv_b);
-            if (sc_b > 0) {
-                L.d_k_scales.resize(sc_b);
-                L.d_v_scales.resize(sc_b);
+            if (!kv_host) {
+                L.d_k_cache.resize(kv_b);
+                L.d_v_cache.resize(kv_b);
+                if (sc_b > 0) {
+                    L.d_k_scales.resize(sc_b);
+                    L.d_v_scales.resize(sc_b);
+                }
             }
             if (L.pool_size > 0) {
                 const int pools = (min_ctx + L.pool_size - 1) / L.pool_size;
