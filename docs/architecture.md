@@ -1,16 +1,33 @@
-# The Physics of 6 GB MoE Inference
+# Why the laptop is the bottleneck
 
-*Mechanistic architecture, PCIe roofline analysis, speculative alignment, three-tier KV residency, and negative results for `Qwen4-35B-A3B` on an RTX 3050 Laptop 6 GB.*
+*Research report · audited engine baseline [6a513d8](https://github.com/LazyGreed/qwen4-35b-a3b-rtx3050/commit/6a513d89410ea0c40ccac79f3e6f742023f3f336).*
 
----
+A 6 GiB device cannot keep the entire sparse model resident. The engineering objective is to minimize critical-path time per committed output token while preserving a useful model, not merely maximize an attractive TPS number.
 
-Running a 55B-parameter hybrid model (`35B` sparse MoE trunk with `3B` active parameters across `256` experts × `40` layers, `30` Gated DeltaNet + `10` QSA attention layers, plus a `20.5B` lazy NVMe Engram table) inside `5,826 MiB` of usable VRAM on Ampere `sm_86` (`PCIe Gen4 x8`, Core i5-12450HX, `20 GB` DDR5, NVMe `btrfs nodatacow`, CachyOS, CUDA 13.x) breaks datacenter intuition. Over the course of this work, sustained committed throughput rose **11.0×** from the initial `6.42 tok/s` port to **`70.37` mean / `71.43` peak tok/s** (`rust_2k`), **`85.18 tok/s`** code-edit peak, **`49.495 tok/s`** across a continuous `32,768`-token `DEV_MODE=1` soak with zero spill cliff, and **`30.23 tok/s`** at `192K` (`201,873` occupied tokens) with passing deep-spill needle recall.
+```mermaid
+flowchart LR
+  P["Prompt / token history"] --> T["Target GPU: GDN, QSA, dense layers"]
+  T --> R["MoE router"]
+  R --> C["VRAM expert cache"]
+  H["Host expert weights"] -->|"Cold expert misses over PCIe"| C
+  N["NVMe: lazy Engram + cold KV"] --> H
+  H <-->|"QSA staging"| T
+  C --> T
+  T --> D["DFlash2 or MTP draft"]
+  D -->|"Verify and commit"| T
+```
 
-Every accepted patch targets one of three physical walls: the PCIe transfer roofline, representational alignment in speculative decoding, or the three-tier memory hierarchy. Every rejected patch was measured on the same laptop and reverted when hardware telemetry refuted its payoff.
+A useful cycle-level accounting model is
+
+$$\mathrm{TPS} = \frac{\mathbb{E}[\text{committed tokens per cycle}]}{\mathbb{E}[T_{\mathrm{cycle}}]}.$$
+
+The cycle is constrained by GPU computation, critical-path PCIe transfers, synchronization and other overhead. Overlapped work must not be double-counted. Historical counters are diagnostic, not physical link-bandwidth measurements; in particular the archived `eff_bw_gbs` values should not be interpreted as PCIe wire rate.
+
+This report preserves the project’s mechanistic experiment history. Numerical observations not directly backed by the [archived receipts](benchmarking.md) are **reported historical results**, not independently replicated findings. The two throughput families (unpruned and approximate) must be kept separate.
 
 ## 1. The PCIe Roofline
 
-Once dense projections, GDN recurrent state, and the hot MoE working set sit in VRAM, **GPU FLOPs stop determining end-to-end throughput.** Across decode and speculative verification cycles, `MoE sync_wait` consumes **`21.7–32.5 ms/cyc`** (~65% of total step time) stalling on cold expert weights crossing `PCIe Gen4 x8`.
+Once dense projections, GDN recurrent state, and the hot MoE working set sit in VRAM, **GPU FLOPs alone do not determine end-to-end throughput.** Across decode and speculative verification cycles, `MoE sync_wait` consumes **`21.7–32.5 ms/cyc`** (~65% of total step time) stalling on cold expert weights crossing `PCIe Gen4 x8`.
 
 > Any optimization that does not shrink `mb/cyc`, overlap or hide `sync_wait`, or increase committed tokens per PCIe transfer cycle vanishes behind the bus. This is why an `IQ2_S` Tensor Core kernel (`mmq-few.cu`) delivered a `+15–44%` microbenchmark speedup yet produced flat end-to-end throughput and was reverted.
 
@@ -33,7 +50,7 @@ With `256` experts per layer across `40` layers, only ~25–30% of experts fit i
 2. **Heat-profile warm-start (`19b4570`):** `LLAMA_MOE_PROFILE_LOAD` pre-populates the VRAM cache on boot from `profiles/slim2_40x256_heat.prof` (`1,745,696` recorded selections), removing the cold-cache ramp.
 3. **Cross-layer future-cone eviction protection (`L2-A`, `f228a58`):** Even though global QSA attention has infinite causal range ($v_{\text{LR}} = \infty$), residual streams across adjacent MoE layers (`l → l+1`) are smooth enough that router activations at layer `l` carry strong predictive mutual information about layer `l+1`. `LLAMA_LIGHTCONE_MOE=1` maintains an online fixed-width `(l-1, e_prev) → top-8 (e_next, EMA score)` table (`~656 KiB` host RAM, `0` VRAM, `0.96` decay) and scales the victim age score of predicted next-layer experts by `0.25×` (`LLAMA_LIGHTCONE_MOE_PIN_SCALE`).
 
-Because protecting an already-resident expert costs **zero PCIe bytes** and preserves **100% exact math**, `L2-A` is strictly positive across workloads:
+Protecting an already-resident expert does not itself issue a PCIe fetch; eviction policy is intended to preserve the routed computation. However, `L2-A` is workload-dependent. The archived comparison gives:
 
 | Workload (`Slim2 + MTP`, `mc2560`) | `L2-A` OFF | `L2-A` ON | Delta |
 | :--- | :---: | :---: | :---: |
@@ -72,18 +89,28 @@ Static `256K` KV allocation starves the GPU MoE cache and OOMs on `6 GB`. Instea
 | Tier | Medium | Role & Budget |
 | :--- | :--- | :--- |
 | **Tier 0** | GPU VRAM | `LLAMA_KV_RESIDENT=16384` keeps the active `16K` QSA KV working set resident alongside GPU `k_stage`/`v_stage` buffers, freeing VRAM for `2,816 MiB` of MoE cache. |
-| **Tier 1** | Host DDR5 | Reclaimable `mmap` + `32 MiB` pinned staging ring. Under `DEV_MODE=1` (cgroup v2 cap), `RssAnon` peaks at `1,429.83 MiB <= 2,048 MiB`, leaving `~14.4 GiB` free for `cargo` / `rust-analyzer`. |
+| **Tier 1** | Host DDR5 | Reclaimable `mmap` + `32 MiB` pinned staging ring. Under `DEV_MODE=1` (cgroup v2 cap), `RssAnon` peaks at `1,429.83 MiB <= 2,048 MiB`, The archived soak nevertheless records swap growth from 199.24 to 1343.62 MiB and minimum system available RAM of 1001.93 MiB; anonymous RSS is not total memory use. |
 | **Tier 2** | NVMe SSD (`btrfs nodatacow`) | `LLAMA_KV_SPILL_DIR` spills cold QSA pages (`720–1,440 MiB`) via `MAP_SHARED` (auto-`unlink()` on exit), while the `20.5B` Engram table streams lazily via `mmap`. |
 
-### Zero-Cliff 32K Spill & 192K Overflow Masking
+### 32K soak and 192K overflow masking
 
-- **32K continuous soak (`f228a58`):** Across `32,768` continuous tokens (`663.07 s`, `DEV_MODE=1`), crossing the `16K` spill threshold showed zero throughput cliff: pre-16K median **`49.45 tok/s`** → post-16K spilled median **`49.79 tok/s`** (`49.495 tok/s` overall, `0 MiB` post-spill VRAM drift, `0` thermal throttle at `83.6 °C`).
-- **192K deep-spill needle recall (`a233df2`):** At `198K+` occupied tokens, unstaged QSA VRAM pool overflow entries initially leaked unmasked garbage logits into attention, failing needle recall in the archived sweep (`benchmarks/occupied_context_sweep.json`, `198,565` occ, `34.22 tok/s`, `needle_pass=false`). Masking `tail_idxs`, `pool_idxs`, and Tier-0 overflow entries to `-INFINITY` in `engines/llama.cpp/src/llama-kv-tiered.cpp` recovered `192K` (`201,873` occupied tokens) needle recall (`CENTURION-OCC-192K-VORTEX63` **PASS** at `30.23 tok/s` decode / `214.81 tok/s` prefill, `5,561 MiB` VRAM). **Limitation:** masking unstaged overflow entries to `-INFINITY` recovers needle recall but does **not** establish full-attention logit or perplexity parity against an unspilled QSA baseline at `>16K` occupied context.
+- **32K continuous soak (`f228a58`):** Across `32,768` continuous tokens (`663.07 s`, `DEV_MODE=1`), crossing the `16K` spill threshold showed no observed median throughput cliff: pre-16K median **`49.45 tok/s`** → post-16K spilled median **`49.79 tok/s`** (`49.495 tok/s` overall, `0 MiB` post-spill VRAM drift, `0` thermal throttle at `83.6 °C`).
+- **192K deep-spill needle recall (`a233df2`):** At `198K+` occupied tokens, unstaged QSA VRAM pool overflow entries initially leaked unmasked garbage logits into attention, failing needle recall in the archived sweep (`benchmarks/occupied_context_sweep.json`, `198,565` occ, `34.22 tok/s`, `needle_pass=false`). Masking `tail_idxs`, `pool_idxs`, and Tier-0 overflow entries to `-INFINITY` in `engines/llama.cpp/src/llama-kv-tiered.cpp` was reported to recover `192K` (`201,873` occupied tokens) needle recall (`CENTURION-OCC-192K-VORTEX63` **PASS** at `30.23 tok/s` decode / `214.81 tok/s` prefill, `5,561 MiB` VRAM). No matching post-fix machine-readable receipt is present at the audited head. **Limitation:** masking unstaged overflow entries to `-INFINITY` recovers needle recall but does **not** establish full-attention logit or perplexity parity against an unspilled QSA baseline at `>16K` occupied context.
 - **Memory-safety audit (`80938ab`):** Fixed a static `cudaMalloc` UAF/leak in `gated_delta_net.cu`, constructor-throw FD/`mmap` leaks in `llama-kv-tiered.cpp`, a CUDA graph replay `moe_h2d_wait_armed` race, and `move_head(0)` LRU age-masking.
 
-## 4. Negative Results (What Failed and Why)
+## 4. Cache-aware tail pruning changes the problem
 
-Negative results constrain the design space as strongly as wins. Every hypothesis below was implemented, measured on the target RTX 3050 6 GB laptop, and reverted:
+At each MoE layer, unpruned inference loads every routed expert on cache miss. The new `LLAMA_MOE_TAIL_PRUNE=K` mode in [6a513d8](https://github.com/LazyGreed/qwen4-35b-a3b-rtx3050/commit/6a513d89410ea0c40ccac79f3e6f742023f3f336) retains the top K routed experts plus cached tail hits, and redirects cold tail misses to zero slots. It therefore saves transfers by changing the computation, not by reproducing it more efficiently.
+
+For a mixture output $y = \sum_i w_i E_i(h)$, the omitted contribution is $\Delta y = \sum_{i \in D} w_i E_i(h)$ for the dropped cold-tail set $D$, before any other routing or normalization changes. Small router weights alone do not certify a small final logit error. A 10-case smoke pass cannot establish equivalence.
+
+Reported Slim2 stock versus prune-3: edit 86.36 → 102.77 TPS, traffic 136.39 → 26.67 MB/cycle, PPL 1.751 → 1.813. At the aggressive UD-IQ1_M k=4/prune-2 point: 162.26 TPS edit, 12.53 MB/cycle, math/tool failures. These measurements are historical notes, not raw receipts; see the [full frontier](benchmarking.md#experimental-tail-pruning).
+
+The new hypothesis: as traffic shrinks, graph splits/host synchronization become more important. Profile and ablate GPU-side hit checks and graph fusion before attributing a speed ceiling to either one. Do not use pruning as the unqualified default.
+
+## 5. Negative results (what failed and why)
+
+Negative results constrain the design space as strongly as wins. These are historical experiment notes from the project; not every entry has a matching committed raw receipt. Preserve the negative outcomes, but treat causal explanations as hypotheses unless supported by a controlled ablation.
 
 | Experiment | Measured Outcome | Root Cause |
 | :--- | :--- | :--- |
@@ -98,7 +125,16 @@ Negative results constrain the design space as strongly as wins. Every hypothesi
 | **`-ctk/-ctv iq4_nl`** | Saved `110 MiB` VRAM, slashed decode `50.09 → 27.58 tok/s` | Dequantization overhead destroys attention throughput; keep `q4_0`. |
 | **Kinetic CUDA Port** | Missing Qwen4 HC, QSA, and multi-stream MTP on CUDA | `engines/llama.cpp` remains unblocked; `engines/kinetic/` removed. |
 
-## 5. Open Directions
+## 6. Open directions
 
 - **Layer-wise sensitivity-aware quantization (`L4`, deferred):** Profiling `Slim2` (`9,612 MiB` MoE, `86.40 MiB/cyc`) showed an inverted bit-allocation relative to PCIe streaming: early layers (`L00–L05`, `90.2%–98.1%` cached, highest perturbation amplification) are quantized down to `IQ1_S`/`IQ1_M`, while late miss-heavy layers (`L20`, `L32–L33`, `L35–L39`, `L39` alone burning `5.95 MiB/cyc` at `74.48%` hit) are bloated with `IQ3_S` (`274–330 MiB/lyr`). Rebalancing bits toward hot early layers and compressing cold late experts projects a `-22.5%` to `-39.8%` PCIe traffic reduction once full `Q8_0`/`BF16` source weights and a matching `.imatrix` are available for quality-gated requantization.
 - **Ampere `sm_86` kernel fusion:** Fusing 4-stream rank-256 hyper-connections, GDN updates, and `IQ2_S` dequantization only if future cache/quant reductions shift the bottleneck off PCIe `sync_wait`.
+
+## 7. Falsifiable next experiments
+
+| Hypothesis | Control and acceptance criterion |
+|---|---|
+| Cache-aware pruning is useful | Same checkpoint, prompt, seed, residency and draft configuration; compare exact output/logits, task correctness and PPL, then Pareto frontier across k/prune settings. |
+| Graph splits dominate the low-traffic regime | Capture per-cycle H2D bytes and CUDA timeline; matched no-prune/prune runs with and without graph optimization. No quality regression for the graph-only change. |
+| Deep spill is correct | Post-fix receipt with multiple needle positions, full-reference logit checks where feasible, 512/2K decode and capacity/headroom constraints. |
+| L4 improves the trade-off | Matched checkpoint provenance, calibration and sensitivity experiments, held-out quality gate before full-system benchmark. |

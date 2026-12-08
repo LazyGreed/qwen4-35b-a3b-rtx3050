@@ -1,102 +1,77 @@
-# Measurement Protocol, Occupied-Context Scaling & Empirical Ledger
+# Evidence ledger
 
-*Reproducible benchmarking discipline, residency controls, quality verification, and provenance for `Qwen4-35B-A3B` on RTX 3050 Laptop 6 GB.*
+*Snapshot: 2026-12-08; engine baseline [6a513d8](https://github.com/LazyGreed/qwen4-35b-a3b-rtx3050/commit/6a513d89410ea0c40ccac79f3e6f742023f3f336). No GPU experiments were rerun for this documentation revision.*
 
----
+## How to read a result
 
-On a 6 GB laptop GPU streaming a 55B-parameter hybrid model across `PCIe Gen4 x8`, single-point TPS numbers are meaningless unless **memory residency**, **configured vs. genuinely occupied context**, **thermal/power throttling**, and **SHA-256 checkpoint provenance** are locked down.
+- **Archived:** machine-readable summary is committed; underlying trace exists for the integrity suite. This is evidence of the recorded run, not independent replication.
+- **Reported:** historical commit or experiment notes; raw matching per-run artifact is absent or not identified. Preserve, but do not promote to an audited headline.
+- **Open:** unsupported as a general claim, or still needs a correctness/replication gate.
 
-`scripts/bench_api.py` measures any running OpenAI-compatible `llama-server` endpoint (`scripts/launch.sh` or `scripts/serve.sh`); `scripts/quality_check.py` scores it against fixed deterministic cases. Both are stdlib-only and emit versioned JSON with full provenance.
+Decode TPS counts committed generated tokens and excludes prompt prefill and rejected drafts. Record the exact denominator: server generation interval, rolling client stream or end-to-end elapsed time. Configured capacity is not prompt occupancy. A short decode probe at a deep prompt is not a long generation soak at that depth.
 
-## 1. Residency & Provenance Protocol
+## Archived integrity suite
 
-### 1.1 Conditions Are Never Averaged Together
+Source: [p0_p1_p4_verified.json](../benchmarks/p0_p1_p4_verified.json), recorded Git head `7b88bfd`. Five trials per workload (one labeled cold, four warm); not five warm trials and not a matched cross-engine comparison.
 
-Every `bench_api.py` run is labeled with one of three residency conditions and summarized independently—never averaged across conditions:
+| Workload | Configured tokens | Cold TPS | Warm median TPS | All-trial P10 TPS | Rolling-512 median TPS | Heuristic passes | VRAM peak MiB | RssAnon peak MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| MTP / Rust | 131,072 | 58.626 | 59.890 | 58.599 | 59.336 | 5/5 | 5581 | 1728.61 |
+| DFlash2 / edit | 131,072 | 53.268 | 53.779 | 52.097 | 53.627 | 2/5 | 5371 | 1620.92 |
 
-| Condition | Meaning | Preparation |
-| :--- | :--- | :--- |
-| **`cold_weights`** | First touch: checkpoint pages are absent from the OS page cache. | `posix_fadvise(POSIX_FADV_DONTNEED)` on every checkpoint file before each run (`--drop-caches` also writes `/proc/sys/vm/drop_caches=3` as root). |
-| **`warm_weights`** | Model weights are resident. | Single-token warmup request prior to measurement. |
-| **`warm_kv`** | Exact prompt KV is prefilled and reused. | Exact prompt sent once with `max_tokens=1`; measured runs reuse the prefix. |
+Actual prompts: Rust 73 tokens, edit 217 tokens; 2,048 generated per trial. The recorded occupancy fields are ~2.1K/2.3K, not 128K. The labels cold/warm do not independently prove OS page-cache residency. Sources: [MTP trace](../benchmarks/traces/p0_mtp_5trial.jsonl) and [DFlash2 trace](../benchmarks/traces/p0_df2_5trial.jsonl).
 
-`verified` and `verification` record whether the intended residency held, and `timings.cache_n` is logged per run so accidental prefix reuse is visible rather than hidden.
+L2-A validation at low occupancy: Rust +3.10%, edit −2.38%, reasoning +2.01%, tools +3.49%; one trial per arm per workload in the archived multidomain data. Rust spilled-32K +8.81% in the historical report. Edit and reasoning failed their heuristics in both arms, and tool calling failed with L2-A enabled. These do not establish universal improvement or correctness.
 
-> Configured capacity (`-c 262144`) is never conflated with genuinely occupied context (`tokens_cached + prompt_n`), and rejected speculative drafts or prefill tokens are never counted toward decode TPS.
+### 32K continuous MTP generation
 
-### 1.2 Logged Evidence & Schema (`qwen4.bench.result` v2)
+[Summary](../benchmarks/p0_p1_p4_verified.json) · [Telemetry](../benchmarks/traces/p4_32k_telemetry.jsonl)
 
-Every result records:
-- **Checkpoint & prompt:** absolute path, byte size, SHA-256 (`benchmarks/machine-manifest.json` via `scripts/manifest.py --hash`, or `--hash-model` / `--model-sha256`), exact prompt text + SHA-256 + `/tokenize` count.
-- **Provenance:** repo `HEAD`, branch, dirty state/paths, engine version, machine manifest, server PID, full command line, and benchmark CLI.
-- **Distributions:** `n, mean, median, p90, p99, min, max, stdev` (linear interpolation for percentiles; sample `n-1` stdev). Prefill and decode TPS are separate (`pp` is `null` on KV cache hits).
-- **Hardware telemetry:** sampled `VmRSS` / `VmHWM`, swap pages/bytes, major faults, VRAM `min`/`max`, GPU temp/power/utilization/throttle bitmask (`clocks_throttle_reasons.active`), NVMe sector deltas (`/sys/block/<dev>/stat` + `/proc/<pid>/io`), and CPU thermal zones.
+| Metric | Observed |
+|---|---:|
+| Output tokens / duration | 32,768 / 663.07 s |
+| Overall generation TPS | **49.495** |
+| Rolling-512 median / P10 / P90 | 49.690 / 47.044 / 52.066 |
+| Resident / spilled rolling median | 49.454 / 49.785 |
+| VRAM peak / post-spill drift | 5,607 MiB / 0 MiB |
+| Anonymous RSS peak | 1,429.83 MiB |
+| Process swap, first → last / peak | 199.24 → 1,343.62 / 1,368.78 MiB |
+| System available RAM, minimum | 1,001.93 MiB |
+| NVMe spill allocation | 720 MiB |
+| Temperature median / max | 83.56 / 84.75 °C |
+| Sampled thermal-throttle flags | 0 |
 
-Inspect the schema without touching a server: `python3 scripts/bench_api.py --print-schema`.
+No observed rolling-median cliff when crossing the 16K resident threshold. The anonymous RSS criterion passed, not a total RAM/swap or leak-proof guarantee. One run; no 32K-generation-at-128K/256K proof.
 
-### 1.3 Deterministic Quality Suite (`scripts/quality_check.py`)
+## Occupied-context sweep
 
-Reads `benchmarks/quality/prompts.json` and scores six deterministic categories:
+Source: [occupied_context_sweep.json](../benchmarks/occupied_context_sweep.json), pre-fix, 256K configured, 16K resident KV, Slim2 + DFlash2 Q4_0, cache 2816 MiB, 512 output tokens per depth. Some depths reuse prompt KV, so prefill is delta throughput and not directly comparable to full prefill at every depth.
 
-| Kind | Scoring Rule |
-| :--- | :--- |
-| **`coding`** | Generated Python executed against fixed unit tests. |
-| **`math`** | Regex-extracted numeric answer checked within tolerance. |
-| **`tool`** | Function name, JSON arguments, required values, and schema validation. |
-| **`structured`** | Extracted JSON validated against a JSON schema subset. |
-| **`needle`** | Exact code retrieval across context lengths and NVMe spill depths. |
-| **`perplexity`** | `exp(-mean logprob)` over greedy continuation tokens from `/v1/completions` (reported separately). |
+![Archived sweep](assets/occupied-context.svg)
 
-## 2. Reproducible Commands
+| Target | Prompt/cache occupancy | Decode TPS | Prefill TPS | Needle evidence | VRAM MiB | Anonymous RSS MiB |
+|---|---:|---:|---:|---|---:|---:|
+| 16K | 16,947 | 44.76 | 272.69 | Pass; matching excerpt | 5579 | 2069.8 |
+| 32K | 33,801 | 45.64 | 167.33 | Pass; matching excerpt | 5583 | 1541.6 |
+| 64K | 67,419 | 39.70 | 82.55 | Pass; matching excerpt | 5595 | 691.1 |
+| 128K | 132,865 | 37.63 | 67.42 | Pass flag; excerpt insufficient | 5557 | 761.4 |
+| 192K | 198,565 | 34.22 | 34.80 | Fail | 5581 | 587.1 |
 
-```bash
-# Schema v2 API throughput (warm weights, cold weights, warm KV)
-python3 scripts/bench_api.py --runs 3 --condition warm_weights --json-out benchmarks/bench_api_warm_weights.json
-python3 scripts/bench_api.py --runs 3 --condition cold_weights --model-file ~/qwen4/models/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf
-python3 scripts/bench_api.py --runs 3 --condition warm_kv --context 16384
+- 128K: `needle_pass=true`, but the stored excerpt does not contain the expected needle. Do not label it independently verified recall from this excerpt.
+- 192K: archived expected `CENTURION-OCC-192K-VORTEX63`, recalled a different value. Failure remains in the data.
+- [a233df2](https://github.com/LazyGreed/qwen4-35b-a3b-rtx3050/commit/a233df27624946af6d555f7e9675d46f476f49e1) masks unstaged QSA overflow entries to negative infinity. Historical docs report a separate post-fix run at 201,873 occupied tokens, 30.23 decode TPS, 214.81 prefill TPS and passing retrieval. **No matching structured post-fix receipt** is in the audited tree. Even a passing needle does not establish full-reference logit fidelity.
+- 16K exceeded 2,048 MiB RssAnon (2,069.8 MiB); the sweep is not a universal sub-2-GiB claim.
+- No archived 256K occupied measurement. Reserve generation space inside the configured window: `prompt + cached prefix + output + template overhead <= capacity`. A 32K output at near-256K occupancy needs a larger window or a separately evaluated eviction policy.
 
-# Deterministic quality parity
-python3 scripts/quality_check.py --json-out benchmarks/quality_result.json
+## Experimental tail pruning
 
-# Occupied-context, 5-trial, 32K soak, and L2-A multi-domain harness
-python3 -u scripts/bench_p0_occupied.py --help
-python3 -u scripts/bench_occupied_context_sweep.py
-
-# 6-suite local quality check & LiveCodeBench v6 (175 problems)
-python3 -u scripts/bench_suite.py --thinking \
-  --suites bfcl_v4,livecodebench,humanbench,reviewbench,testgeneval,contextbench_256k \
-  --out benchmarks/suite_latest.json
-python3 -u scripts/eval_lcb_v6.py --effort high --out benchmarks/lcb_v6_gsq_256k_dflash2.jsonl
-```
-
-## 3. Verified Throughput Ledger
-
-| Commit / Artifact | Model & Configuration | Ctx | Warm `tg` | `pp` | VRAM (Free) | Notes |
-| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| Post-cleanup clean build | `Slim2` + `DF2 Q4_0` (`dio`, `mc3136`, `KV_RES=8192`, `32K+1024`) | **128K** | **`68.48 / 91.48`** | — | `5,639 MiB` (`187`) | Clean build `[409/409]` PASS + `quality_check.py` **10/10 PASS**; **`91.48 tok/s`** code-edit peak (`80.4%` acc) |
-| `c15ca56` | `Slim2` + MTP `shared-Q2_K` (`mc2816`, `MTP_N_CTX=8192`, GDN `n_r>0`) + `IQ4_NL` PLE | **128K** | **`59.96 / 58.48`** *(+`4.40` PLE)* | — | `5,425 MiB` (`401`) | `-330 MiB` reclaimed; `IQ4_NL` PLE `38.15 → 10.73 GiB` (cos `0.9973–0.9976`, `VmPin=0`) |
-| `47adbf8` | `Slim2` + `DF2 Q4_0` (`-bs`, `ASYNC_SET_TENSOR`, `CHUNK_SIZE=0`, `FAST_REPLAY`, `mc2816`) | **128K** | **`68.49 / 67.55`** *(peak `70.56 / 71.69`)* | — | — | `+15.0%` `rust_2k` (`+4.95` from `-bs`); `MMF_DETERMINISTIC=1` hits `69.87 / 72.27` `code_edit` |
-| `b3c29b5` | `Slim2` + `DF2 Q4_0` (`mc2816`, `attn_mix.cur`, `32K+1024` DynCtx, DMA kick, `dio`) | **128K** | **`70.37 / 68.09`** *(peak `71.43 / 70.36`)* | — | `5,357 MiB` (`469`) | **All-time `rust_2k` record** (`dl=4.14`, `68.72%` acc) / `code_edit` (`dl=3.96`, `71.12%` acc) |
-| `b3c29b5` | `Heretic-v2-GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`mc2816`, cal 41-wt) | **128K** | **`67.78 / 67.05`** *(peak `68.26 / 67.16`)* | — | — | `rust_2k` (`dl=4.04`) / `code_edit`; **`6/6` PASS**, **`PPL 1.843`**, **`0/5` refusal** |
-| `p0_p1_p4_verified.json` (`f228a58`) | `Slim2` + `DEV_MODE=1` 32K Continuous Soak (`32,768` tok, `KV_RES=16K`, `L2-A`) | **128K** | **`49.495 tok/s`** | — | `5,585–5,607 MiB` | `0` cliff @ 16K spill (`49.45 → 49.79`), `0 MiB` post-spill drift, `RssAnon 1,429.83 MiB` **PASS** |
-| `050ce5f` | `Slim2` + MTP `shared-Q4_0` (`mc2560`, `n_max=2`, `KV_RES=16K`, `L2-A`) | **128K** | **`63.64 / 63.83`** | — | `5,535 MiB` (`291`) | `59.89` warm 5-trial median (`p0_p1_p4_verified.json`), `77–84%` acc |
-| `050ce5f` | `Slim2` + `DF2 Q4_0` Tiered 16K QSA KV + 256K NVMe Spill (`mc2816`, `splits=42`) | **256K** | **`71.69 / 53.54`** | `269.3` (35K) | `5,537 MiB` | Short-prompt `code_edit` (`73.44%` / `4.44` len) / `rust_2k`; `96K` occ: `36.42 tok/s` (`KEY_96K` **PASS**) |
-| `8d2b5f8` | `Slim2` + `DF2 Q4_0` (`dio`, `mc2528`, `VOCAB=32768`, 40L weighted) | **128K** | **`85.18 tok/s`** | `422.5 tok/s` | `5,611–5,655 MiB` | Code-edit peak (`13.3×` vs `6.42`, `n-max 7`); `DEV_MODE=1`: `50.94 / 54.79` (`1,152 MiB` `RssAnon`) |
-| `IQ3_XXS` | `GSQ-RCO-IQ3_XXS` + `DF2 Q8_0` (`mmap`, `mc1280`, `ub512`) | **128K** | **`37.26 tok/s`** | `336.7 tok/s` | `5,419 MiB` (`407`) | `99.6%` BF16 recovery (`128k-dflash2`) |
-| External Control | `Strata 0.1.75.1` Compact + `MTP.strata` (`128K`, `q4_0`) | **128K** | `16.60 / 23.80` | — | — | `rust_2k` / `code_edit` |
-| Initial Port | `UD-IQ3_XXS` + `MTP` (`n_max=2`) | **256K** | `6.42 tok/s` | — | `5,677 MiB` (`149`) | Starting 6 GB baseline |
-
-## 3.5 Cache-Aware Tail Pruning (`LLAMA_MOE_TAIL_PRUNE`) & 1-bit `UD-IQ1_M` Frontier (`100–162 tok/s`)
-
-Implemented in `engines/llama.cpp/src/llama-moe-cache.cpp`: setting `LLAMA_MOE_TAIL_PRUNE=K` keeps the top-`K` routed experts (loading on miss) plus any VRAM-cached tail experts, while zeroing only cold tail misses into dedicated zero slots (avoiding PCIe fetches and LRU churn). Default behavior when unset is unchanged (`128k-iq2s-dflash2` post-build regression check: **10/10 PASS**, `PPL 1.751`).
-
-All runs below use `DFlash2 Q4_0` (`--spec-type draft-dflash2 --spec-draft-n-max 7`, `-bs`, `LLAMA_KV_RESIDENT=8192`). `UD-IQ1_M` uses [unsloth/Qwen4-35B-A3B-GGUF `UD-IQ1_M`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ1_M) part-1 (`10.8 GB`) symlinked to local `IQ4_NL` n-gram table (`mc3008`).
+Source: [6a513d8](https://github.com/LazyGreed/qwen4-35b-a3b-rtx3050/commit/6a513d89410ea0c40ccac79f3e6f742023f3f336). Reported historical observations, **not** a digest-pinned set of per-run receipts. All use DFlash2 Q4_0, draft n-max 7, backend sampling and 8K resident KV per the experiment notes. UD-IQ1_M used a different target and local IQ4_NL Engram.
 
 | Configuration | `RUST` (`tok/s`) | `EDIT` (`tok/s`) | Cache Hit | `MB/cyc` | `quality_check.py` (`--no-thinking`) | Notes |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `Slim2` (`k=8`, stock) | `66.03` | `86.36` | `85.23%` | `136.39` | **10/10 PASS** (`PPL 1.751`) | Zero-regression default |
+| `Slim2` (`k=8`, stock) | `66.03` | `86.36` | `85.23%` | `136.39` | **10/10 PASS** (`PPL 1.751`) | Reported default smoke pass |
 | `Slim2` (`k=8`, `LLAMA_MOE_TAIL_PRUNE=4`) | `71.02` | `98.16` | `94.51%` | `42.04` | **10/10 PASS** (`PPL 1.788`) | Cache-aware tail prune |
-| `Slim2` (`k=8`, `LLAMA_MOE_TAIL_PRUNE=3`) | `70.02` | **`102.77`** | `96.47%` | `26.67` | **10/10 PASS** (`PPL 1.813`) | Lossless `>100 tok/s` on `Slim2` |
+| `Slim2` (`k=8`, `LLAMA_MOE_TAIL_PRUNE=3`) | `70.02` | **`102.77`** | `96.47%` | `26.67` | **10/10 PASS** (`PPL 1.813`) | Approximate `>100 tok/s` edit; smoke pass only |
 | `Slim2` (`k=5`, `--override-kv`) | `76.22` | **`117.40`** | `90.00%` | `58.43` | **10/10 PASS** (`PPL 1.868`) | Static top-5 routing |
 | `Slim2` (`k=4`, `--override-kv`) | `89.80` | **`137.52`** | `92.12%` | `44.20` | **10/10 PASS** (`PPL 2.425`) | Higher PPL; `103.5 tok/s` coding |
 | `Slim2` (`k=4`, `LLAMA_MOE_TAIL_PRUNE=2`) | `99.33` | **`155.44`** | `96.98%` | `15.13` | — | Aggressive speed mode |
@@ -106,50 +81,51 @@ All runs below use `DFlash2 Q4_0` (`--spec-type draft-dflash2 --spec-draft-n-max
 | `UD-IQ1_M` (`k=4`, `LLAMA_MOE_TAIL_PRUNE=2`) | **`145.95`** | **`162.26`** | `97.35%` | `12.53` | Degraded (math/tool fail) | Peak edit throughput (`151.04` 2nd run); quality tradeoff |
 
 - **Draft block cap (`DFlash2`):** Extending `n_max` to `11` or `15` on `UD-IQ1_M` (`k=4, tp=2`) drops acceptance (`75% → 65.8%–70.1%`) and slows `EDIT` to `118.47–134.05 tok/s` because `DFlash2` is trained for `block_size=8` (`n_max=7`).
-- **Next bottleneck (`~162 → 200 tok/s`):** At `12.53 MB/cyc`, PCIe transfer is no longer dominant—`~22–24 ms/cycle` is spent in `42` host-device CUDA graph splits (`sync_wait`). Breaking `200 tok/s` cleanly requires GPU-side hit-check / fused graph execution to eliminate per-layer host syncs.
+- **Next bottleneck (`~162 → 200 tok/s`):** At `12.53 MB/cyc`, the reported lower traffic suggests PCIe transfer may no longer dominate—`~22–24 ms/cycle` is spent in `42` host-device CUDA graph splits (`sync_wait`). A candidate route toward `200 tok/s` is GPU-side hit-check / fused graph execution to eliminate per-layer host syncs.
 
-## 4. Integrity Suites (`benchmarks/p0_p1_p4_verified.json`)
+Changed routing/zeroed expert contributions can alter logits. PPL and smoke results are not evidence of losslessness. Do not equate short edit rates with 32K sustained generation or real agentic task completion. Raw traces, matched task correctness, seeds and exact launch flags are required before promoting this frontier.
 
-Raw per-token and telemetry traces are archived under `benchmarks/traces/` (`p0_mtp_5trial.jsonl`, `p0_df2_5trial.jsonl`, `p4_32k_telemetry.jsonl`).
+## Historical throughput ledger
 
-- **Multidomain heuristic checks (`suite1_p1_l2a_validation.multidomain_0k`):** `rust_2k` and `spilled_32k` passed, whereas `multidomain_0k` recorded heuristic failures on `code_edit` (`has_class=false` on both `L2-A` OFF and ON), `reasoning` (`exact_answer_ok=false` on both OFF and ON), and `tool_calling` (`invalid_json_blocks=1` / `service=false` on `L2-A` ON).
-- **Post-cleanup clean build & regression:** After stripping `engines/llama.cpp/` and wiping `build/`, `./scripts/build.sh` completed `[409/409]` cleanly and `scripts/quality_check.py --no-thinking` (`128k-iq2s-dflash2`) passed **10/10** scored cases (`coding/merge_sorted`, `math/average_speed`, `tool/weather_paris`, `structured/person`, `needle@1024/{0.1,0.5,0.9}`, `needle@4096/{0.1,0.5,0.9}`).
+Preserved from the pre-rewrite docs for research provenance. Treat each row as **reported**, except where explicitly linked to the integrity receipt above. Allocation labels do not prove occupancy. Cross-model / workload / context speedup ratios are descriptive, not controlled comparisons.
 
-- **5-Trial Cold vs. Warm (`MTP shared-Q4_0 + L2-A`, `mc2560`, `rust_2k`):** Cold trial 1 `58.626 tok/s` → warm trials 2–5 median **`59.890 tok/s`** (range `58.581–60.861`, rolling-512 median `59.336` / peak `62.900`, VRAM peak `5,581 MiB`, `RssAnon` peak `1,728.61 MiB`).
-- **32,768-Token Continuous `DEV_MODE=1` Soak (`663.07 s`, `132` samples @ `5 s`):**
+| Commit / Artifact | Model & Configuration | Ctx | Warm `tg` | `pp` | VRAM (Free) | Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| Post-cleanup clean build | `Slim2` + `DF2 Q4_0` (`dio`, `mc3136`, `KV_RES=8192`, `32K+1024`) | **128K** | **`68.48 / 91.48`** | — | `5,639 MiB` (`187`) | Clean build `[409/409]` PASS + `quality_check.py` **10/10 PASS**; **`91.48 tok/s`** reported code-edit peak (`80.4%` acc) |
+| `c15ca56` | `Slim2` + MTP `shared-Q2_K` (`mc2816`, `MTP_N_CTX=8192`, GDN `n_r>0`) + `IQ4_NL` PLE | **128K** | **`59.96 / 58.48`** *(+`4.40` PLE)* | — | `5,425 MiB` (`401`) | `-330 MiB` reclaimed; `IQ4_NL` PLE `38.15 → 10.73 GiB` (cos `0.9973–0.9976`, `VmPin=0`) |
+| `47adbf8` | `Slim2` + `DF2 Q4_0` (`-bs`, `ASYNC_SET_TENSOR`, `CHUNK_SIZE=0`, `FAST_REPLAY`, `mc2816`) | **128K** | **`68.49 / 67.55`** *(peak `70.56 / 71.69`)* | — | — | `+15.0%` `rust_2k` (`+4.95` from `-bs`); `MMF_DETERMINISTIC=1` hits `69.87 / 72.27` `code_edit` |
+| `b3c29b5` | `Slim2` + `DF2 Q4_0` (`mc2816`, `attn_mix.cur`, `32K+1024` DynCtx, DMA kick, `dio`) | **128K** | **`70.37 / 68.09`** *(peak `71.43 / 70.36`)* | — | `5,357 MiB` (`469`) | Reported historical `rust_2k` record (`dl=4.14`, `68.72%` acc) / `code_edit` (`dl=3.96`, `71.12%` acc) |
+| `b3c29b5` | `Heretic-v2-GSQ-RCO-IQ2_S` + `DF2 Q4_0` (`mc2816`, cal 41-wt) | **128K** | **`67.78 / 67.05`** *(peak `68.26 / 67.16`)* | — | — | `rust_2k` (`dl=4.04`) / `code_edit`; **`6/6` PASS**, **`PPL 1.843`**, **`0/5` refusal** |
+| `p0_p1_p4_verified.json` (`f228a58`) | `Slim2` + `DEV_MODE=1` 32K Continuous Soak (`32,768` tok, `KV_RES=16K`, `L2-A`) | **128K** | **`49.495 tok/s`** | — | `5,585–5,607 MiB` | `0` cliff @ 16K spill (`49.45 → 49.79`), `0 MiB` post-spill drift, `RssAnon 1,429.83 MiB` **PASS** |
+| `050ce5f` | `Slim2` + MTP `shared-Q4_0` (`mc2560`, `n_max=2`, `KV_RES=16K`, `L2-A`) | **128K** | **`63.64 / 63.83`** | — | `5,535 MiB` (`291`) | `59.89` warm 5-trial median (`p0_p1_p4_verified.json`), `77–84%` acc |
+| `050ce5f` | `Slim2` + `DF2 Q4_0` Tiered 16K QSA KV + 256K NVMe Spill (`mc2816`, `splits=42`) | **256K** | **`71.69 / 53.54`** | `269.3` (35K) | `5,537 MiB` | Short-prompt `code_edit` (`73.44%` / `4.44` len) / `rust_2k`; `96K` occ: `36.42 tok/s` (`KEY_96K` **PASS**) |
+| `8d2b5f8` | `Slim2` + `DF2 Q4_0` (`dio`, `mc2528`, `VOCAB=32768`, 40L weighted) | **128K** | **`85.18 tok/s`** | `422.5 tok/s` | `5,611–5,655 MiB` | Code-edit peak (`13.3×` vs `6.42`, `n-max 7`); `DEV_MODE=1`: `50.94 / 54.79` (`1,152 MiB` `RssAnon`) |
+| `IQ3_XXS` | `GSQ-RCO-IQ3_XXS` + `DF2 Q8_0` (`mmap`, `mc1280`, `ub512`) | **128K** | **`37.26 tok/s`** | `336.7 tok/s` | `5,419 MiB` (`407`) | `99.6%` external BF16 recovery reference (`128k-dflash2`) |
+| External Control | `Strata 0.1.75.1` Compact + `MTP.strata` (`128K`, `q4_0`) | **128K** | `16.60 / 23.80` | — | — | `rust_2k` / `code_edit` |
+| Initial Port | `UD-IQ3_XXS` + `MTP` (`n_max=2`) | **256K** | `6.42 tok/s` | — | `5,677 MiB` (`149`) | Starting 6 GB baseline |
 
-| Telemetry Metric | Pre-16K Resident | Post-16K Spilled | Overall / Gate |
-| :--- | :---: | :---: | :--- |
-| **Rolling-512 Median TPS** | `49.454 tok/s` | **`49.785 tok/s`** | **`49.495 tok/s`** (`p10 47.044`, `p90 52.066`, `0` cliff) |
-| **GPU VRAM Used** | `5,585 → 5,587 MiB` | **`5,607 → 5,607 MiB`** | **`0 MiB` post-spill drift** (`leak_detected=false`) |
-| **GPU Thermal / Clock / Power** | — | — | `83.56 °C` median (`84.75 °C` max), `1,920 MHz`, `78.79 W`, **`0` throttle** |
-| **Host `RssAnon` / NVMe Spill** | — | — | Peak **`1,429.83 MiB <= 2,048 MiB`** (**PASS**), flat `720.0 MiB` NVMe spill |
+## Quality evidence and external references
 
-## 5. Genuinely Occupied Context Scaling (`16K`–`192K`)
+- [Deterministic prompt suite](../benchmarks/quality/prompts.json): coding, math, tools, structured data, needle retrieval and perplexity. The reported 10/10 and 6/6 results are smoke tests with different configurations, not broad model-quality estimates.
+- [LiveCodeBench archive](../benchmarks/lcb_v6_gsq_256k_dflash2.jsonl): **1/1** recorded easy problem (43 tests). Not a 175-problem run or a statistically meaningful 100% benchmark score.
+- Reported BFCL and ContextBench smoke results have no matching full-suite receipts at this head. Do not compare them to official full-suite scores.
+- [Official/external baselines](../benchmarks/official-baselines.json) are captured references, not local evaluations. For example, 99.6% recovery for IQ3_XXS is the external reported aggregate over selected tasks, not measured local Slim2 recovery.
 
-Measured on `Slim2 + DFlash2 Q4_0`, `L2-A`, `KV_RES=16K`, `256K` NVMe spill, `mc2816` (`-ncmoe 41`, `dio`), `512` committed output tokens per depth ([`benchmarks/occupied_context_sweep.json`](../benchmarks/occupied_context_sweep.json)). **Note:** `benchmarks/occupied_context_sweep.json` still archives the pre-fix `192K` failure (`198,565` occ, `34.22 tok/s`, `needle_pass=false`); the `192K` row below reflects the post-`a233df2` verification run, and needle recall recovery at `192K` does **not** establish full-attention logit parity at `>16K` spill:
+## Provenance and hashes
 
-| Target | Occupied Context | Sustained `tg` | Prefill `pp` | DF2 Acc | Needle Recall | VRAM Used / Free | `RssAnon` | Telemetry |
-| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **16K** | `16,947` tok | **`44.76 tok/s`** | `272.7 tok/s` | `51.6%` | **PASS** | `5579 / 247 MiB` | `2069.8 MiB` | `NVMe 1440 MiB`, `splits=52`, `hit 80.72%`, `sync_wait 21.94 ms` |
-| **32K** | `33,801` tok | **`45.64 tok/s`** | `167.3 tok/s` | `50.5%` | **PASS** | `5583 / 243 MiB` | `1541.6 MiB` | `NVMe 1440 MiB`, `splits=54`, `hit 82.98%`, `sync_wait 21.36 ms` |
-| **64K** | `67,419` tok | **`39.70 tok/s`** | `82.5 tok/s` | `54.5%` | **PASS** | `5595 / 231 MiB` | `691.1 MiB` | `NVMe 1440 MiB`, `splits=54`, `hit 82.77%`, `sync_wait 21.37 ms` |
-| **128K** | `132,865` tok | **`37.63 tok/s`** | `67.4 tok/s` | `52.3%` | **PASS** | `5557 / 269 MiB` | `761.4 MiB` | `NVMe 1440 MiB`, `splits=52`, `hit 83.11%`, `sync_wait 20.48 ms` |
-| **192K** | `201,873` tok | **`30.23 tok/s`** | `214.8 tok/s` | — | **PASS** @~100K | `5561 / 265 MiB` | — | `a233df2` Tier-0 overflow `-INFINITY` mask fix (`CENTURION-OCC-192K-VORTEX63`) |
+The machine [manifest](../benchmarks/machine-manifest.json) and [integrity summary](../benchmarks/p0_p1_p4_verified.json) are primary records. The latter contains launch commands, environment, model paths and hash values. Hash and verify every weight shard independently; a missing hash remains missing.
 
-## 6. Artifact & Commit Provenance
+| Checkpoint | Bytes | SHA-256 from integrity summary |
+|---|---:|---|
+| slim2_part1 | 12,973,187,360 | `3fe33056d84159c43288c6667cdc2121464b6efed8447af80b53815978de45b7` |
+| slim2_part2_engram | 40,960,917,696 | Not recorded |
+| mtp_shared_q4_0 | 523,464,064 | `e345fe9dd214f88a472c11321967d00c8a4f6cae8610b6d535700d3d1fe1bc15` |
+| dflash2_q4_0 | 233,599,008 | `079e71e3fdf8e4dac2a7413c5e12fd486b04672df6d2ef05841556aa0edbc817` |
 
-| Artifact / Commit | Scope / Size | SHA-256 / Summary |
-| :--- | :---: | :--- |
-| `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-Slim2-00001-of-00002.gguf` | `12,973,187,360 B` | `3fe33056d84159c43288c6667cdc2121464b6efed8447af80b53815978de45b7` |
-| `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf` *(Engram)* | `40,960,917,696 B` | *(lazy NVMe mmap shard)* |
-| `mtp-Qwen4-35B-A3B-shared-Q4_0.gguf` *(Dec 7 `e45bb952`)* | `523,464,064 B` | `fe7abe1e5c1a3562e9894eb320a7cf13b0284b945397f172ec5112ed478baada` |
-| `dflash2-Qwen4-35B-A3B-Q4_0.gguf` | `233,599,008 B` | `079e71e3fdf8e4dac2a7413c5e12fd486b04672df6d2ef05841556aa0edbc817` |
-| **`80938ab`** | Engine & launch | DFlash2 post-PLE `attn_mix.cur`, CUDA graph H2D race, MoE LRU age-mask, CUDA/NVMe leaks, `DEV_MODE=1` |
-| **`fcbf7c9`** | CUDA DMA | `cudaStreamQuery(copy_stream)` DMA kick in `moe_h2d_mark` |
-| **`a233df2`** | Tiered KV | Tier-0 QSA VRAM pool overflow `-INFINITY` mask + `tail_idxs`/`pool_idxs` fix (`192K` recall) |
-| **`b3c29b5`** | DFlash2 | `32K + 1,024` dynamic context draft vocabulary |
-| **`528ca29`** | CUDA sync | Mapped-memory doorbell + bounded SpinWait (`LLAMA_MOE_DOORBELL`) |
-| **`19b4570`** | MoE cache | `40×256` expert heat-profile warm-start & export (`profiles/slim2_40x256_heat.prof`) |
-| **`47adbf8`** | CUDA / MTP | `-bs`, `ASYNC_SET_TENSOR=1`, `CHUNK_SIZE=0`, `FAST_REPLAY=1`, `MMF_DETERMINISTIC`, `LLAMA_MTP_N_CTX=8192` |
-| **`c15ca56`** | CUDA / PLE | GDN `n_r > 0` write guard, `mtp-l2a` `mc2816` (`59.96/58.48`), `IQ4_NL` PLE (`10.73 GiB`, `+4.40 tok/s`) |
+The older documentation gave a different MTP hash (`fe7abe1e5c1a3562e9894eb320a7cf13b0284b945397f172ec5112ed478baada`) for a similarly sized file. Retain the recorded integrity hash above; do not silently identify those artifacts as identical.
+
+Historical mechanisms are linked to commits in the [research report](architecture.md). For exact historical docs, see [the pinned original ledger](https://github.com/LazyGreed/qwen4-35b-a3b-rtx3050/blob/6a513d89410ea0c40ccac79f3e6f742023f3f336/docs/benchmarking.md).
+
+## Acceptance gates for future headlines
+
+Pin repo/engine revision, command, environment, every weight digest, prompt digest, workload/seed and raw output. Separate cold weights, warm weights, warm KV. At each feasible occupied depth, measure at least five trials, per-token traces, TTFT, median/P10 decode TPS, end-to-end TPS, accepted length, correctness, VRAM, anonymous RSS, cgroup memory, swap, NVMe I/O, temperatures and clocks. Label smoke, exact parity, external reference and approximation separately. Preserve failed runs.
