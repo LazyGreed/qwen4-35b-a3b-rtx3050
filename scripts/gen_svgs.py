@@ -29,7 +29,7 @@ for i, row in enumerate(rows):
         f'<text x="28" y="{y+16}" font-size="13">{row["target_depth"]}</text>',
         f'<rect x="91" y="{y}" width="{tps*10:.2f}" height="22" rx="3" fill="{color}"/>',
         f'<text x="{103+tps*10:.2f}" y="{y+16}" font-size="13" font-weight="600">{tps:.2f} TPS</text>',
-        f'<text x="620" y="{y+16}" font-size="12" fill="{color}">{status}</text>',
+        f'<text x="650" y="{y+16}" font-size="12" fill="{color}">{status}</text>',
     ])
 lines.extend([
     '<text x="28" y="306" font-size="12" fill="#526171">Source: benchmarks/occupied_context_sweep.json · no archived 256K occupied point.</text>',
