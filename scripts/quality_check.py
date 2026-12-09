@@ -99,7 +99,7 @@ def completion_with_logprobs(base, prompt, n_predict, timeout):
         choice = (j.get("choices") or [{}])[0]
         logprobs = ((choice.get("logprobs") or {}).get("content") or [])
         text = choice.get("text") or ""
-    except RuntimeError:
+    except (RuntimeError, urllib.error.HTTPError):
         chat_payload = {
             "model": "qwen4",
             "messages": [{"role": "user", "content": f"Continue the following text verbatim without commentary:\n\n{prompt}"}],
