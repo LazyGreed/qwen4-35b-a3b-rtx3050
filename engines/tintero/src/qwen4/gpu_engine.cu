@@ -8109,6 +8109,7 @@ struct GpuModel::Impl {
     cudaEvent_t route_ready_ev = nullptr;
     cudaEvent_t route_d2h_ev = nullptr;
     cudaEvent_t upload_done_ev = nullptr;
+    cudaEvent_t cpu_out_done_ev = nullptr;
     cudaEvent_t moe_done_ev = nullptr;
     cudaEvent_t qsa_fork_ev = nullptr;
     cudaEvent_t qsa_join_ev = nullptr;
@@ -8456,6 +8457,7 @@ struct GpuModel::Impl {
         check_cuda(cudaEventCreateWithFlags(&route_ready_ev, cudaEventDisableTiming), "create route_ready_ev");
         check_cuda(cudaEventCreateWithFlags(&route_d2h_ev, cudaEventDisableTiming), "create route_d2h_ev");
         check_cuda(cudaEventCreateWithFlags(&upload_done_ev, cudaEventDisableTiming), "create upload_done_ev");
+        check_cuda(cudaEventCreateWithFlags(&cpu_out_done_ev, cudaEventDisableTiming), "create cpu_out_done_ev");
         check_cuda(cudaEventCreateWithFlags(&moe_done_ev, cudaEventDisableTiming), "create moe_done_ev");
         check_cuda(cudaEventCreateWithFlags(&qsa_fork_ev, cudaEventDisableTiming), "create qsa_fork_ev");
         check_cuda(cudaEventCreateWithFlags(&qsa_join_ev, cudaEventDisableTiming), "create qsa_join_ev");
@@ -9495,6 +9497,7 @@ struct GpuModel::Impl {
         if (route_ready_ev) cudaEventDestroy(route_ready_ev);
         if (route_d2h_ev) cudaEventDestroy(route_d2h_ev);
         if (upload_done_ev) cudaEventDestroy(upload_done_ev);
+        if (cpu_out_done_ev) cudaEventDestroy(cpu_out_done_ev);
         if (moe_done_ev) cudaEventDestroy(moe_done_ev);
         if (qsa_fork_ev) cudaEventDestroy(qsa_fork_ev);
         if (qsa_join_ev) cudaEventDestroy(qsa_join_ev);
@@ -11222,11 +11225,12 @@ struct GpuModel::Impl {
             int used_bypass_bank = -1;
             BypassClears bypass_clears;
             bool cpu_used = false;
+            PendingCpuMoe pending_cpu;
             tick(kMoe, M);
             const bool has_misses = cache_routed_experts(
                 L, M, cold_prune, (M == 1 || (M <= kSmallBatch && cache.bypass_verify)) ? &used_bypass_bank : nullptr,
                 (M == 1 || (M <= kSmallBatch && cache.bypass_verify)) ? &bypass_clears : nullptr,
-                use_cpu_moe, &cpu_used);
+                use_cpu_moe, &cpu_used, use_cpu_moe ? &pending_cpu : nullptr);
             tick(kExpertUpload, M);
 
             if (has_misses) {
@@ -11264,6 +11268,9 @@ struct GpuModel::Impl {
                     check_cuda(cudaEventRecord(P.bypass_done_ev[used_bypass_bank], stream), "record bypass_done");
                     P.bypass_done_rec[used_bypass_bank] = true;
                 }
+            }
+            if (!pending_cpu.miss_slots.empty()) {
+                run_pending_cpu_moe(pending_cpu);
             }
             moe_reduce_parts_kernel<<<dim3((width + 255) / 256, M), 256, 0, stream>>>(
                 d_moe_down_parts.as<float>(), d_exp_w.as<float>(),
@@ -12097,13 +12104,92 @@ struct GpuModel::Impl {
         throw std::runtime_error("Qwen4 GPU: expert cache exhausted within a single layer call");
     }
 
+    struct PendingCpuMoe {
+        int layer_id = -1;
+        int M = 0;
+        bool is_decode = false;
+        std::vector<int> miss_slots;
+        std::vector<float> orig_w;
+    };
+
+    void run_pending_cpu_moe(const PendingCpuMoe& p) {
+        if (p.miss_slots.empty()) return;
+        const int ol = cache.offload_layer[p.layer_id];
+        const size_t count = size_t(p.M) * k_used;
+        static constexpr size_t kCpuHostBank = 32;
+        std::vector<int> uniq_exp;
+        uniq_exp.reserve(p.miss_slots.size());
+        for (int sl : p.miss_slots) {
+            const int e = h_route_ids[sl];
+            if (std::find(uniq_exp.begin(), uniq_exp.end(), e) == uniq_exp.end()) {
+                uniq_exp.push_back(e);
+            }
+        }
+        bool first_chunk = true;
+        for (size_t first = 0; first < uniq_exp.size(); first += kCpuHostBank) {
+            const size_t n = std::min(kCpuHostBank, uniq_exp.size() - first);
+            auto& items = cache.batch_items;
+            items.resize(n);
+            for (size_t idx = 0; idx < n; ++idx) items[idx] = {ol, uniq_exp[first + idx]};
+            const int bank = cache.stage_buf_idx;
+            bool all_cpu_in_ram = host_store.all_in_ram;
+            if (!all_cpu_in_ram) {
+                all_cpu_in_ram = true;
+                for (size_t idx = 0; idx < n; ++idx) {
+                    if (!host_store.has_in_ram(ol, uniq_exp[first + idx])) { all_cpu_in_ram = false; break; }
+                }
+            }
+            if (!all_cpu_in_ram && cache.stage_ev[bank]) {
+                check_cuda(cudaEventSynchronize(cache.stage_ev[bank]), "sync cpu moe host stage");
+            }
+            const uint64_t seq = ++dma_fence_seq;
+            const uint64_t disk_b0 = host_store.disk_bytes, disk_n0 = host_store.disk_hits;
+            std::vector<const uint8_t*> chunk_ptrs(n, nullptr);
+            const bool used_stage = host_store.fetch_batch(
+                items.data(), static_cast<int>(n), seq,
+                [&](int idx, const uint8_t* host_ptr, size_t) {
+                    chunk_ptrs[idx] = host_ptr;
+                },
+                /*allow_evict=*/p.is_decode,
+                /*stage_offset=*/bank * static_cast<int>(kCpuHostBank),
+                /*init_freq=*/p.is_decode ? uint8_t(4) : uint8_t(0),
+                ik2::tier::HostExpertStore::VramScoreFn{});
+            cache.disk_bytes[p.is_decode] += host_store.disk_bytes - disk_b0;
+            cache.disk_reads[p.is_decode] += long(host_store.disk_hits - disk_n0);
+
+            std::vector<const uint8_t*> slot_ptrs(count, nullptr);
+            for (int sl : p.miss_slots) {
+                const int e = h_route_ids[sl];
+                for (size_t idx = 0; idx < n; ++idx) {
+                    if (uniq_exp[first + idx] == e) {
+                        slot_ptrs[sl] = chunk_ptrs[idx];
+                        break;
+                    }
+                }
+            }
+            cpu_moe_q4k_forward(p.M, width, ff_dim, k_used, h_cpu_hidden, h_route_ids,
+                                p.orig_w.data(), slot_ptrs.data(), h_cpu_moe_out, !first_chunk);
+            first_chunk = false;
+            if (used_stage) {
+                check_cuda(cudaEventRecord(cache.stage_ev[bank], copy_stream), "record cpu moe stage");
+                cache.stage_buf_idx ^= 1;
+            }
+        }
+        check_cuda(cudaMemcpyAsync(d_cpu_moe_out.ptr, h_cpu_moe_out,
+                                   size_t(p.M) * width * sizeof(float),
+                                   cudaMemcpyHostToDevice, copy_stream), "upload cpu moe out");
+        check_cuda(cudaEventRecord(cpu_out_done_ev, copy_stream), "record cpu_out_done");
+        check_cuda(cudaStreamWaitEvent(stream, cpu_out_done_ev, 0), "wait cpu_out_done");
+    }
+
     // Bring the experts the router picked for M tokens into the VRAM cache asynchronously on copy_stream.
     // Returns true if any missed experts were uploaded (requiring the miss pass on `stream`).
     bool cache_routed_experts(GpuLayer& L, int M, bool cold_prune,
                               int* used_bypass_bank_out = nullptr,
                               BypassClears* bypass_clears_out = nullptr,
                               bool use_cpu_moe = false,
-                              bool* cpu_used_out = nullptr) {
+                              bool* cpu_used_out = nullptr,
+                              PendingCpuMoe* pending_cpu_out = nullptr) {
         const size_t count = size_t(M) * k_used;
         const bool is_decode = (M <= kSmallBatch);
         const int pi = cache.layer_pool[L.id];
@@ -12494,7 +12580,14 @@ struct GpuModel::Impl {
                 }
             }
 
-            if (use_cpu_moe && !cpu_miss_slots.empty()) {
+            if (use_cpu_moe && !cpu_miss_slots.empty() && pending_cpu_out) {
+                pending_cpu_out->layer_id = L.id;
+                pending_cpu_out->M = M;
+                pending_cpu_out->is_decode = is_decode;
+                pending_cpu_out->miss_slots = std::move(cpu_miss_slots);
+                pending_cpu_out->orig_w = std::move(cpu_orig_w);
+                if (cpu_used_out) *cpu_used_out = true;
+            } else if (use_cpu_moe && !cpu_miss_slots.empty()) {
                 const int ol = cache.offload_layer[L.id];
                 static constexpr size_t kCpuHostBank = 32;
                 std::vector<int> uniq_exp;
