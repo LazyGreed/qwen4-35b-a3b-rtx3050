@@ -669,7 +669,8 @@ SAMPLING_TYPES = (("temperature", False), ("top_p", False), ("min_p", False), ("
 
 
 IK2_SAMPLING_KEYS = {"temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
-                     "frequency_penalty", "presence_penalty", "penalty_last_n", "_inkling_end"}
+                     "frequency_penalty", "presence_penalty", "penalty_last_n", "_inkling_end",
+                     "logprobs", "top_logprobs"}
 LEGACY_SAMPLING_KEYS = {"cvec", "experimental_speed_projection", "strata_tune", "logit_bias", "_restore",
                         "pcie_frac", "spec_min_p", "spec_cum", "suffix_draft", "lookup_trust", "cpu_threads",
                         "read_chunks", "miss_skip_w", "miss_skip_from", "spec", "spec_n_min"}
@@ -1255,11 +1256,13 @@ class StrataEngine:
         if isinstance(sampling.get("_inkling_end"), int):
             tune_keys += f' stop_token={sampling["_inkling_end"]}'
         penalty_keys = StrataEngine.penalty_keys(sampling)
+        n_lp = logprobs_asked(sampling)
+        lp_key = f" logprobs={n_lp}" if n_lp is not None else ""
         if isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) <= 0.0:
             # temperature 0 is greedy: the engine reads temperature=0 as that whatever else the line says, and no other
             # sampler key goes (with only a config's top_p the engine took its sampled path: not deterministic) - but
             # the penalties do: they change the logits greedy picks from (#273: a greedy answer's loops)
-            return (" temperature=0" + penalty_keys + think + tune_keys + StrataEngine.projection_key(sampling) +
+            return (" temperature=0" + penalty_keys + think + tune_keys + lp_key + StrataEngine.projection_key(sampling) +
                     bias_key)
         if isinstance(t, (int, float)) and float(t) > 0.0:
             keys += f" temperature={float(t)!r}"
@@ -1277,7 +1280,7 @@ class StrataEngine:
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
         keys += think + tune_keys
-        return keys + StrataEngine.projection_key(sampling) + bias_key
+        return keys + lp_key + StrataEngine.projection_key(sampling) + bias_key
 
 
     @staticmethod
@@ -1379,6 +1382,7 @@ class StrataEngine:
         except OSError:                                  # the pipe is gone: the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         done = False
+        pending_lp = None
         heard, stall = time.monotonic(), {}               # the last line's time; the stall watchdog's samples
         try:
             while True:
@@ -1400,13 +1404,32 @@ class StrataEngine:
                     raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
                 heard = time.monotonic()
                 stall.clear()
-                if line.startswith("T "):
+                if line.startswith("LP "):
+                    parts = line[3:].split()
+                    if parts:
+                        try:
+                            tok_lp = float(parts[0])
+                            tops = []
+                            for pair in parts[1:]:
+                                k_s, v_s = pair.split(":", 1)
+                                tops.append((int(k_s), float(v_s)))
+                            pending_lp = (tok_lp, tops)
+                        except ValueError:
+                            pending_lp = None
+                elif line.startswith("T "):
                     if cancel.is_set():
                         return
                     if TURN_TRACE and "gen_start" in TURN and "first_t" not in TURN:
                         turn_mark("first_t")
                         turn_print(len(ids))
-                    yield engine_token(line[2:])
+                    tid = engine_token(line[2:])
+                    if pending_lp is not None:
+                        t_obj = LpToken(tid)
+                        t_obj.lp = pending_lp
+                        pending_lp = None
+                        yield t_obj
+                    else:
+                        yield tid
                 elif line.startswith("PP "):
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
@@ -2593,7 +2616,7 @@ class Service:
         if isinstance(req.get("top_logprobs"), str):
             req["top_logprobs"] = n
         top = (getattr(self.engine, "info", None) or {}).get("logprobs")
-        if n is not None and ik2:
+        if n is not None and ik2 and not (isinstance(top, int) and top >= n):
             raise ValueError("logprobs: this parameter is not supported by Tintero")
         if n is not None and not (isinstance(top, int) and top >= n):
             raise ValueError("logprobs: this model's engine does not report token log-probabilities (the DeepSeek "

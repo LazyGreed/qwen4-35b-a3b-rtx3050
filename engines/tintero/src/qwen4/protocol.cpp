@@ -1,3 +1,4 @@
+#include <iomanip>
 #include "protocol.hpp"
 #include "gpu_engine.hpp"
 #include "model.hpp"
@@ -108,6 +109,7 @@ struct Request {
     std::vector<int> prompt, stops;
     SampleCfg sampling;
     int64_t seed = -1;
+    int logprobs = -1;
     VisionPrompt vision;
     std::vector<ImageKey> images;
 };
@@ -273,7 +275,7 @@ struct Session {
         const int is_dflash = (gpu_model && gpu_model->has_dflash()) ? 1 : 0;
         const int is_mtp = (gpu_model && gpu_model->has_draft() && !is_dflash) ? 1 : 0;
         const int has_ablate = gpu_model && gpu_model->supports_ablate();
-        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=%d active_slots=%d slot_park_mib=%d image_input=%s dflash=%d mtp=%d ablate=%d ablate_per_request=%d live_lora=%d ctx=%d\n",
+        std::printf("INFO engine=qwen4-native engine_kind=qwen4 model=Qwen4 gpus=1 cache_slots=%d active_slots=%d slot_park_mib=%d image_input=%s dflash=%d mtp=%d ablate=%d ablate_per_request=%d live_lora=%d logprobs=20 ctx=%d\n",
                     cached, active, park_mib, image_input_enabled() ? "sve1" : "off", is_dflash, is_mtp, has_ablate, has_ablate, int(live_lora), context);
         std::printf("READY %d stop", context);
         if (multi) std::printf(" multi=%d", active);
@@ -332,7 +334,7 @@ struct Session {
             }
         }
         CandidateRows candidates;
-        const bool use_top20 = gpu_model && env_flag_default_on("TINTERO_QWEN4_TOP20") &&
+        const bool use_top20 = gpu_model && env_flag_default_on("TINTERO_QWEN4_TOP20") && req.logprobs < 0 &&
                                !req.sampling.penalizes() && (req.sampling.temp <= 0 ||
                                (req.sampling.top_k > 0 && req.sampling.top_k <= 20));
         auto* compact = use_top20 ? &candidates : nullptr;
@@ -478,11 +480,50 @@ struct Session {
             metrics.emit_prefix(window, window.accepted);
             if (!finished) pending_metrics.set(metrics, window, window.accepted);
         };
+        std::string pending_lp;
+        auto record_lp = [&](const float* ptr, int chosen) {
+            double mx = -std::numeric_limits<double>::infinity();
+            for (size_t i = 0; i < vocab; ++i) mx = std::max(mx, double(ptr[i]));
+            double sum_exp = 0.0;
+            for (size_t i = 0; i < vocab; ++i) sum_exp += std::exp(double(ptr[i]) - mx);
+            const double lse = mx + std::log(sum_exp);
+            const double chosen_lp = double(ptr[chosen]) - lse;
+            std::ostringstream oss;
+            oss << std::setprecision(6) << chosen_lp;
+            if (req.logprobs > 0) {
+                std::vector<std::pair<float, int>> top;
+                top.reserve(static_cast<size_t>(req.logprobs) + 1);
+                for (size_t i = 0; i < vocab; ++i) {
+                    const float v = ptr[i];
+                    if (static_cast<int>(top.size()) < req.logprobs) {
+                        top.push_back({v, int(i)});
+                        if (static_cast<int>(top.size()) == req.logprobs) {
+                            std::sort(top.begin(), top.end(), [](const auto& a, const auto& b){ return a.first > b.first; });
+                        }
+                    } else if (v > top.back().first) {
+                        top.back() = {v, int(i)};
+                        for (int k = req.logprobs - 1; k > 0 && top[k].first > top[k - 1].first; --k)
+                            std::swap(top[k], top[k - 1]);
+                    }
+                }
+                if (static_cast<int>(top.size()) < req.logprobs) {
+                    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b){ return a.first > b.first; });
+                }
+                for (const auto& [v, tid] : top) {
+                    oss << ' ' << tid << ':' << (double(v) - lse);
+                }
+            }
+            pending_lp = oss.str();
+        };
         auto pick = [&](const float* row) {
             if (!std::all_of(row, row + vocab, [](float x) { return std::isfinite(x); }))
                 throw std::runtime_error("invalid Qwen4 output logits");
             auto cands = ik2::engine::logit_candidates(row, static_cast<int>(vocab), req.sampling, history);
-            return ik2::engine::pick_weighted(cands, req.sampling, rng);
+            const int chosen = ik2::engine::pick_weighted(cands, req.sampling, rng);
+            if (req.logprobs >= 0) {
+                record_lp(row, chosen);
+            }
+            return chosen;
         };
         auto pick_row = [&](const Vec& full, int row) {
             if (!compact) return pick(full.data() + size_t(row) * vocab);
@@ -521,6 +562,10 @@ struct Session {
         auto emit = [&](int id) {
             out.push_back(id);
             if (stream) {
+                if (req.logprobs >= 0 && !pending_lp.empty()) {
+                    write_line("LP", rid, "%s", pending_lp.c_str());
+                    pending_lp.clear();
+                }
                 write_line("T", rid, "%d", id);
             }
             if (std::find(req.stops.begin(), req.stops.end(), id) != req.stops.end()) {
@@ -651,6 +696,7 @@ struct Session {
                         ++accepted;
                         ++acc_this;
                         kept = j + 2;
+                        if (req.logprobs >= 0) record_lp(rows.data() + size_t(j) * vocab, d_tok);
                         if (!emit(d_tok) || static_cast<int>(out.size()) >= limit) {
                             finished = true;
                             break;
@@ -804,6 +850,7 @@ struct Session {
             const auto key = word.substr(0, eq), value = word.substr(eq + 1);
             if (key == "stop_token") req.stops.push_back(parse_int(value));
             else if (key == "seed") req.seed = std::stoll(value);
+            else if (key == "logprobs") req.logprobs = std::clamp(parse_int(value), 0, 20);
             else if (key == "lora_generation" && live_lora) req.lora_generation = parse_generation(value);
             else if (key == "ablate") {
                 if (value != "0" && value != "1")
