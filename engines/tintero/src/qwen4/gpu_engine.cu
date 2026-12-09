@@ -13073,12 +13073,29 @@ struct GpuModel::Impl {
             dflash2_k::dflash2_conv_kernel<<<dim3((width + 255) / 256, B), 256, 0, stream>>>(
                 d_df_h.as<float>(), d_df_dyn.as<float>(), DL.d_attn_conv_base, d_df_conv_out.as<float>(),
                 B, width, df_conv_k, df_conv_g, 0);
-            launch_linear(cublas, DL.wq, d_df_conv_out.as<float>(), d_df_q.as<float>(), B,
-                          d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds);
-            launch_linear(cublas, DL.wk, d_df_conv_out.as<float>(), d_df_k.as<float>(), B,
-                          d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds);
-            launch_linear(cublas, DL.wv, d_df_conv_out.as<float>(), d_df_v.as<float>(), B,
-                          d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds);
+            if (B >= 2 && B <= kSmallBatch && cc_major >= 8 && (width % 256 == 0) &&
+                DL.wq.on_gpu && DL.wq.type == QUANT_Q8_0 &&
+                DL.wk.on_gpu && DL.wk.type == QUANT_Q8_0 &&
+                DL.wv.on_gpu && DL.wv.type == QUANT_Q8_0) {
+                const int n_blks = B * (width >> 5);
+                d_small_q8.alloc(size_t(B) * width * sizeof(int8_t));
+                d_small_ds.alloc(size_t(n_blks) * sizeof(__half2));
+                quantize_to_q8_1_kernel<float><<<(n_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
+                    d_df_conv_out.as<float>(), d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(), n_blks);
+                launch_gemv_q8_0_q8_1_multi(DL.wq, DL.wq.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
+                                            d_df_q.as<float>(), B, stream, is_sm89());
+                launch_gemv_q8_0_q8_1_multi(DL.wk, DL.wk.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
+                                            d_df_k.as<float>(), B, stream, is_sm89());
+                launch_gemv_q8_0_q8_1_multi(DL.wv, DL.wv.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
+                                            d_df_v.as<float>(), B, stream, is_sm89());
+            } else {
+                launch_linear(cublas, DL.wq, d_df_conv_out.as<float>(), d_df_q.as<float>(), B,
+                              d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds, is_sm89());
+                launch_linear(cublas, DL.wk, d_df_conv_out.as<float>(), d_df_k.as<float>(), B,
+                              d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds, is_sm89());
+                launch_linear(cublas, DL.wv, d_df_conv_out.as<float>(), d_df_v.as<float>(), B,
+                              d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds, is_sm89());
+            }
             dflash2_k::head_norm_rope_neox_kernel<<<dim3(df_heads, B), 32, 0, stream>>>(
                 d_df_q.as<float>(), DL.d_q_norm, B, df_heads, df_head_dim, df_rope_dim,
                 df_ctx_len, df_rope_base, df_eps);
@@ -13094,20 +13111,31 @@ struct GpuModel::Impl {
             dflash2_k::dflash2_conv_kernel<<<dim3((width + 255) / 256, B), 256, 0, stream>>>(
                 d_df_h.as<float>(), d_df_dyn.as<float>(), DL.d_attn_conv_base, d_df_conv_out.as<float>(),
                 B, width, df_conv_k, df_conv_g, 1);
-            dflash2_k::add_inplace_kernel<<<(bw + 255) / 256, 256, 0, stream>>>(
-                d_df_x.as<float>(), d_df_conv_out.as<float>(), bw);
-
-            dflash2_k::rmsnorm_rows_kernel<<<B, 256, 0, stream>>>(
-                d_df_x.as<float>(), DL.d_ffn_norm, d_df_h.as<float>(), B, width, df_eps);
+            dflash2_k::add_rmsnorm_rows_kernel<<<B, 256, 0, stream>>>(
+                d_df_x.as<float>(), d_df_conv_out.as<float>(), DL.d_ffn_norm, d_df_h.as<float>(), B, width, df_eps);
             launch_linear(cublas, DL.ffn_conv_proj, d_df_h.as<float>(), d_df_dyn.as<float>(), B,
                           d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds);
             dflash2_k::dflash2_conv_kernel<<<dim3((width + 255) / 256, B), 256, 0, stream>>>(
                 d_df_h.as<float>(), d_df_dyn.as<float>(), DL.d_ffn_conv_base, d_df_conv_out.as<float>(),
                 B, width, df_conv_k, df_conv_g, 0);
-            launch_linear(cublas, DL.ffn_gate, d_df_conv_out.as<float>(), d_df_ff_g.as<float>(), B,
-                          d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds);
-            launch_linear(cublas, DL.ffn_up, d_df_conv_out.as<float>(), d_df_ff_u.as<float>(), B,
-                          d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds);
+            if (B >= 2 && B <= kSmallBatch && cc_major >= 8 && (width % 256 == 0) &&
+                DL.ffn_gate.on_gpu && DL.ffn_gate.type == QUANT_Q8_0 &&
+                DL.ffn_up.on_gpu && DL.ffn_up.type == QUANT_Q8_0) {
+                const int n_blks = B * (width >> 5);
+                d_small_q8.alloc(size_t(B) * width * sizeof(int8_t));
+                d_small_ds.alloc(size_t(n_blks) * sizeof(__half2));
+                quantize_to_q8_1_kernel<float><<<(n_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
+                    d_df_conv_out.as<float>(), d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(), n_blks);
+                launch_gemv_q8_0_q8_1_multi(DL.ffn_gate, DL.ffn_gate.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
+                                            d_df_ff_g.as<float>(), B, stream, is_sm89());
+                launch_gemv_q8_0_q8_1_multi(DL.ffn_up, DL.ffn_up.data, d_small_q8.as<int8_t>(), d_small_ds.as<__half2>(),
+                                            d_df_ff_u.as<float>(), B, stream, is_sm89());
+            } else {
+                launch_linear(cublas, DL.ffn_gate, d_df_conv_out.as<float>(), d_df_ff_g.as<float>(), B,
+                              d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds, is_sm89());
+                launch_linear(cublas, DL.ffn_up, d_df_conv_out.as<float>(), d_df_ff_u.as<float>(), B,
+                              d_dequant_ws, d_dense_stage, stream, tile_ws(B), cc_major, &d_small_q8, &d_small_ds, is_sm89());
+            }
             dflash2_k::swiglu_kernel<<<(bf + 255) / 256, 256, 0, stream>>>(
                 d_df_ff_g.as<float>(), d_df_ff_u.as<float>(), d_df_ff_g.as<float>(), bf);
             launch_linear(cublas, DL.ffn_down, d_df_ff_g.as<float>(), d_df_h.as<float>(), B,

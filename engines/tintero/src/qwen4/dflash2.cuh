@@ -174,6 +174,42 @@ __global__ void rmsnorm_rows_kernel(const float* __restrict__ x, const float* __
     }
 }
 
+__global__ void add_rmsnorm_rows_kernel(float* __restrict__ x, const float* __restrict__ add,
+                                        const float* __restrict__ w, float* __restrict__ out,
+                                        int rows, int dim, float eps) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    float* xr = x + size_t(r) * dim;
+    const float* ar = add + size_t(r) * dim;
+    float* yr = out + size_t(r) * dim;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = blockDim.x >> 5;
+
+    float sq = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        const float v = xr[i] + ar[i];
+        xr[i] = v;
+        sq = fmaf(v, v, sq);
+    }
+    sq = warp_sum(sq);
+    __shared__ float s_sum[8];
+    __shared__ float s_inv;
+    if (lane == 0) s_sum[warp] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int k = 0; k < nwarps; ++k) tot += s_sum[k];
+        s_inv = rsqrtf(tot / float(dim) + eps);
+    }
+    __syncthreads();
+    const float inv = s_inv;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        yr[i] = xr[i] * inv * w[i];
+    }
+}
+
 // Per-head RMSNorm + NeoX split-half RoPE (all dims rotated, pairs (i, i + head_dim/2)).
 __global__ void head_norm_rope_neox_kernel(float* __restrict__ x, const float* __restrict__ norm_w,
                                            int rows, int heads, int head_dim, int rope_dim,

@@ -58,3 +58,32 @@ Prior `llama.cpp` `Slim2` / `UD-IQ1_M` / `256K` experiments, `p0_p1_p4_verified.
   - `CPU_MOE=1` (AVX-VNNI `Q4_K x Q8_K`, **32.1 GB/s** standalone): **12.32 tok/s** lossless `k=8` w/ `DFlash2` (+69% vs `7.3` stock), **33.98 tok/s** w/ `COLD_CAP=4` (slower than async GPU overlap **42.05 tok/s** when `COLD_CAP=4`).
   - `COLD_CAP=3` + `DRAFT_N=3`: failed `tool/weather_paris` in `quality_check.py` (**8/10** `--no-thinking`; [`benchmarks/quality_cap3_draft3.json`](benchmarks/quality_cap3_draft3.json)) — rejected in favor of `COLD_CAP=4`.
   - `BYPASS_VERIFY=1` (`M > 1` verify bypass in `gpu_engine.cu`): **31.6 tok/s** (`68.5%` decode hit, `7,842` bypass) and **30.4 tok/s** (`MIN_FREQ=2`, `66.7%` hit) vs **32.1 tok/s** (`72.4%` hit) with `BYPASS_VERIFY=0` — bypassing cold misses prevented newly relevant experts from warming the VRAM cache.
+
+## Priority Roadmap P1–P9 Verified Results (`Cyber-Q4_K_M`, `sm_86`)
+
+All nine priorities from the memory-hierarchy & adaptive-speculation roadmap are implemented, verified, and archived under [`benchmarks/`](benchmarks/):
+
+- **P1 (Benchmark Methodology):** Fixed `AGENTIC_REAL` Turn-2 prefill subtraction + realistic `src/lru.py` edit, added `--warmup-trials 1` excluded from medians, added `e2e_tps` + per-trial VRAM/RAM/SSD `io_read_bytes` (`scripts/bench_workloads.py`).
+- **P2 (Unpruned Lossless Baseline + Native `logprobs` PPL):**
+  - `q4km-lossless` (`COLD_CAP=0`, `ADAPTIVE_DRAFT=1`, `HOST_CACHE_MIB=8192`): **35/35 PASS** across all 7 workloads ([`benchmarks/cyber_q4km_lossless_5trial.json`](benchmarks/cyber_q4km_lossless_5trial.json)); **9/10** `--no-thinking` quality gate ([`benchmarks/quality_lossless_baseline.json`](benchmarks/quality_lossless_baseline.json)).
+  - Native exact `log_softmax` `logprobs` (`INFO logprobs=20` / `LP`) wired in `protocol.cpp` + `serve/server.py`: `perplexity/fixed_text` (64 greedy tok) = **`1.441`** (`COLD_CAP=0`, `5.77 tok/s`), **`1.293`** (`COLD_CAP=4`, `7.54 tok/s`), **`1.518`** (`COLD_CAP=4, COLD_MID_CAP=3 [6..34)`, `8.56 tok/s`).
+- **P3 (Portability & `IQ4_XS` Fallback):** Removed hardcoded paths in `scripts/launch.sh`, added `q4km-lossless` profile, portable tokenizer auto-fallback, `iq4xs-dflash2` preflight check, and `HOST_CACHE_MIB=8192` default.
+- **P4 (Adaptive DFlash2 Depth `1–7`):** `TINTERO_QWEN4_ADAPTIVE_DRAFT=1` (`1..7`, `streak_full >= 2` ramp-up, immediate backoff on `>= 2` rejections) in `engines/tintero/src/qwen4/protocol.cpp`.
+- **P5 (Layer-Wise Cold-Expert Budgets) + P6 (Hybrid GPU-Hot / Host-Cold KV):**
+  - `TINTERO_QWEN4_COLD_MID_CAP=3` on middle layers `[6..34)` with outer layers `[2..6)` and `[34..38)` protected at `COLD_CAP=4` **passed `quality_check.py` `9/10` (`tool/weather_paris PASS`, `6/6` needle PASS)** — fixing uniform `COLD_CAP=3`'s tool-calling failure ([`benchmarks/quality_p56_midcap3_kvgpu4.json`](benchmarks/quality_p56_midcap3_kvgpu4.json)).
+  - `TINTERO_QWEN4_KV_GPU_LAYERS=4` keeps the first 4/10 attention layers on GPU elastic VMM and 6/10 on host-mapped RAM: boosted `92.6K` occupied-context sustained decode from **`17.48 tok/s`** to **`23.82 tok/s` (`+36.3%`)** with `needle_pass=True` and `5,607 / 6,144 MiB` VRAM (zero OOM; [`benchmarks/cyber_q4km_128k_p56_kvgpu4.json`](benchmarks/cyber_q4km_128k_p56_kvgpu4.json)).
+- **P7 (Cross-Layer VRAM Eviction Protection):** Two-pass cyclic Belady lookahead (`TINTERO_QWEN4_PROTECT_AHEAD=8`) in `pick_vram_victim` protects upcoming layers `(L+1..L+8) mod 40` from decode eviction, lifting `RUST_1K` cold warmup `29.48 -> 33.48 tok/s` (`+13.6%`) and steady decode to **`39.19–40.28 tok/s`** ([`benchmarks/cyber_q4km_p7_iso_rust.json`](benchmarks/cyber_q4km_p7_iso_rust.json)).
+- **P8 (Prefix Caching & Incremental Prefill):** Opt-in `TINTERO_QWEN4_PREFIX=1` ([`benchmarks/cyber_q4km_p78_smoke.json`](benchmarks/cyber_q4km_p78_smoke.json)): `TOOL_CALLING` TTFT **`5.80s -> 0.132s` (`43.9x`)**, E2E **`6.96 -> 25.20 tok/s` (`3.62x`)**, SSD **`5,226 -> 103.5 MB` (`50.5x`)**; `VERBATIM_EDIT` TTFT **`5.60s -> 0.004s` (`1,400x`)**, E2E **`22.37 -> 37.35 tok/s` (`+70%`)**; `AGENTIC_REAL` TTFT **`6.37s -> 5.20s` (`-1.1s`)** (trades `~128 MiB` VRAM / `~3–4 tok/s` raw decode, so opt-in via `TINTERO_QWEN4_PREFIX=1`).
+- **P9 (`sm_86` DFlash2 Kernel Fusion):** Fused `dflash2_k::add_rmsnorm_rows_kernel` (`engines/tintero/src/qwen4/dflash2.cuh`) + single-pass shared-activation `Q8_1` quantization across DFlash2 `wq/wk/wv` and `ffn_gate/ffn_up` (30 fewer kernel launches/draft step; verified `4/4 ok=True`, `RUST_1K` `39.13–40.12 tok/s`, `VERBATIM_EDIT` `38.26–39.72 tok/s` in [`benchmarks/cyber_q4km_p9_smoke.json`](benchmarks/cyber_q4km_p9_smoke.json)).
+
+### Matched 5-Trial Workload Comparison (`warmup=1, trials=5`, `HOST_CACHE_MIB=8192`)
+
+| Workload | Lossless (`CAP=0`) Median | **P5+P6+P7 Default** Median | Speedup | P5+P6+P7 Pass |
+|---|---:|---:|---:|---:|
+| `RUST_1K` | 13.07 tok/s | **37.97 tok/s** | **2.91x** | 5/5 |
+| `CODE_EDIT_1K` | 12.16 tok/s | **30.34 tok/s** | **2.50x** | 3/5 |
+| `VERBATIM_EDIT` | 12.92 tok/s | **40.78 tok/s** | **3.16x** | 5/5 |
+| `SUSTAINED_2K` | 11.96 tok/s | **31.42 tok/s** | **2.63x** | 5/5 |
+| `AGENTIC_REAL` | 11.51 tok/s | **30.06 tok/s** | **2.61x** | 5/5 |
+| `REASONING_4K` | 14.51 tok/s | **38.61 tok/s** | **2.66x** | 5/5 |
+| `TOOL_CALLING` | 8.55 tok/s | **28.01 tok/s** | **3.28x** | 5/5 |
