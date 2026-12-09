@@ -1212,20 +1212,39 @@ struct HostExpertStore {
                 }
             }
 
-            // Pass 3: Read all unique disk-cold experts in parallel with DirectFile (sorted by offset).
-            std::vector<int> read_idx;
-            read_idx.reserve(disk_jobs.size());
-            for (int j = 0; j < (int)disk_jobs.size(); ++j)
-                if (!disk_jobs[j].dup) read_idx.push_back(j);
-            std::sort(read_idx.begin(), read_idx.end(), [&](int a, int b) {
-                const auto& da = disk[(size_t)disk_jobs[a].l * E + disk_jobs[a].e];
-                const auto& db = disk[(size_t)disk_jobs[b].l * E + disk_jobs[b].e];
-                if (da.file_idx[0] != db.file_idx[0]) return da.file_idx[0] < db.file_idx[0];
-                return da.off[0] < db.off[0];
+            // Pass 3 (P15): Flatten unique disk-cold experts into per-tensor DirectFile reads
+            // (gate/up/down in parallel across io_pool) so even 1-2 disk misses saturate NVMe QD>=3.
+            struct TensorRead {
+                int file_idx;
+                uint64_t off;
+                size_t bytes;
+                uint8_t* dst;
+            };
+            std::vector<TensorRead> treads;
+            treads.reserve(disk_jobs.size() * 3);
+            for (int j = 0; j < (int)disk_jobs.size(); ++j) {
+                if (disk_jobs[j].dup) continue;
+                const auto& J = disk_jobs[j];
+                const auto& d = disk[(size_t)J.l * E + J.e];
+                if (d.file_idx[0] == d.file_idx[1] && d.off[1] == d.off[0] + d.bytes[0]) {
+                    const size_t gu = d.bytes[0] + d.bytes[1];
+                    treads.push_back({d.file_idx[0], d.off[0], gu, J.dst});
+                    treads.push_back({d.file_idx[2], d.off[2], d.bytes[2], J.dst + gu});
+                } else {
+                    size_t off = 0;
+                    for (int r = 0; r < 3; ++r) {
+                        treads.push_back({d.file_idx[r], d.off[r], d.bytes[r], J.dst + off});
+                        off += d.bytes[r];
+                    }
+                }
+            }
+            std::sort(treads.begin(), treads.end(), [](const TensorRead& a, const TensorRead& b) {
+                if (a.file_idx != b.file_idx) return a.file_idx < b.file_idx;
+                return a.off < b.off;
             });
-            io_pool.parallel_for((int)read_idx.size(), [&](int k) {
-                const auto& J = disk_jobs[read_idx[k]];
-                read_expert_from_disk(J.l, J.e, J.dst);
+            io_pool.parallel_for((int)treads.size(), [&](int k) {
+                const auto& tr = treads[k];
+                files[tr.file_idx].pread_exact(tr.off, tr.bytes, tr.dst);
             });
 
             // Pass 4: Dispatch H2D copies for all disk-loaded experts and update tier counters.
