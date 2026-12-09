@@ -1,0 +1,554 @@
+{
+  "schema": "qwen4.quality.result",
+  "schema_version": 1,
+  "generated_at_utc": "2026-12-09T03:33:54Z",
+  "provenance": {
+    "command_line": "scripts/quality_check.py --url http://127.0.0.1:8080 --no-thinking --json-out benchmarks/quality_lossless_baseline.json",
+    "url": "http://127.0.0.1:8080",
+    "prompt_set": "benchmarks/quality/prompts.json",
+    "prompt_set_sha256": "ca438878ff554754401837621c4b50bb6bad830caec3841a92505c0b8d77232f",
+    "tokenizer_source": "server /tokenize",
+    "generation": {
+      "temperature": 0,
+      "seed": 0,
+      "thinking": false,
+      "max_tokens_override": null
+    }
+  },
+  "cases": [
+    {
+      "id": "coding/merge_sorted",
+      "kind": "coding",
+      "scoring": "python_tests",
+      "prompt_sha256": "0873c63be61add0621ab4b74fd3320f66f0cae61ad018a666ffa25ddf1d6b2ec",
+      "prompt_tokens": null,
+      "seconds": 13.46693193200008,
+      "usage": {
+        "prompt_tokens": 55,
+        "completion_tokens": 98,
+        "total_tokens": 153,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 55,
+        "prompt_ms": 6123.4,
+        "prompt_per_token_ms": 111.334,
+        "prompt_per_second": 9.0,
+        "predicted_n": 98,
+        "predicted_ms": 7338.6,
+        "predicted_per_token_ms": 74.883,
+        "predicted_per_second": 13.4,
+        "draft_n": 83,
+        "draft_n_accepted": 82
+      },
+      "pass": true,
+      "score": 1.0,
+      "detail": {
+        "answer": "```python\ndef merge_sorted(a, b):\n    merged = []\n    i = j = 0\n    while i < len(a) and j < len(b):\n        if a[i] <= b[j]:\n            merged.append(a[i])\n            i += 1\n        else:\n            merged.append(b[j])\n            j += 1\n    merged.extend(a[i:])\n    merged.extend(b[j:])\n    return merged\n```",
+        "code": "def merge_sorted(a, b):\n    merged = []\n    i = j = 0\n    while i < len(a) and j < len(b):\n        if a[i] <= b[j]:\n            merged.append(a[i])\n            i += 1\n        else:\n            merged.append(b[j])\n            j += 1\n    merged.extend(a[i:])\n    merged.extend(b[j:])\n    return merged\n",
+        "stdout": "OK\n",
+        "stderr": "",
+        "returncode": 0
+      },
+      "finish_reason": "stop",
+      "completion_tokens": 98,
+      "tokens_per_second": 7.277084379340533,
+      "prefill_tps": 9.0,
+      "decode_tps": 13.4,
+      "accuracy_per_second": 0.07425596305449524
+    },
+    {
+      "id": "math/average_speed",
+      "kind": "math",
+      "scoring": "numeric",
+      "prompt_sha256": "458b62a76febc509aafe514111095d7ea8d1abdeee38f667bfcae89bb22fffea",
+      "prompt_tokens": null,
+      "seconds": 2.740273360000174,
+      "usage": {
+        "prompt_tokens": 66,
+        "completion_tokens": 3,
+        "total_tokens": 69,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 66,
+        "prompt_ms": 2042.3,
+        "prompt_per_token_ms": 30.943,
+        "prompt_per_second": 32.3,
+        "predicted_n": 3,
+        "predicted_ms": 694.4,
+        "predicted_per_token_ms": 231.461,
+        "predicted_per_second": 4.3,
+        "draft_n": 2,
+        "draft_n_accepted": 0
+      },
+      "pass": false,
+      "score": 0.0,
+      "detail": {
+        "answer": "62",
+        "expected": 84.0,
+        "numbers": [
+          "62"
+        ]
+      },
+      "finish_reason": "stop",
+      "completion_tokens": 3,
+      "tokens_per_second": 1.0947812885353196,
+      "prefill_tps": 32.3,
+      "decode_tps": 4.3,
+      "accuracy_per_second": 0.0
+    },
+    {
+      "id": "tool/weather_paris",
+      "kind": "tool",
+      "scoring": "tool_call",
+      "prompt_sha256": "8cb942f65386668c61a3fb4875d42282d423383a5498bbddd6c99e1278fe80a4",
+      "prompt_tokens": null,
+      "seconds": 9.493982377000066,
+      "usage": {
+        "prompt_tokens": 214,
+        "completion_tokens": 39,
+        "total_tokens": 253,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 214,
+        "prompt_ms": 4068.9,
+        "prompt_per_token_ms": 19.014,
+        "prompt_per_second": 52.6,
+        "predicted_n": 39,
+        "predicted_ms": 5421.8,
+        "predicted_per_token_ms": 139.021,
+        "predicted_per_second": 7.2,
+        "draft_n": 30,
+        "draft_n_accepted": 19
+      },
+      "pass": true,
+      "score": 1.0,
+      "detail": {
+        "answer": "",
+        "tool_calls": [
+          {
+            "id": "call_5ae23bc4c91e4349a04755a2",
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": "{\"city\":\"Paris\",\"unit\":\"celsius\"}"
+            }
+          }
+        ],
+        "problems": []
+      },
+      "finish_reason": "tool_calls",
+      "completion_tokens": 39,
+      "tokens_per_second": 4.107865219392089,
+      "prefill_tps": 52.6,
+      "decode_tps": 7.2,
+      "accuracy_per_second": 0.10532987742030997
+    },
+    {
+      "id": "structured/person",
+      "kind": "structured",
+      "scoring": "json_schema",
+      "prompt_sha256": "548bf6ae342ad45cb1776459c13c85682e058c292cf12721d8ae8f0b9a417d6f",
+      "prompt_tokens": null,
+      "seconds": 5.2075033399996755,
+      "usage": {
+        "prompt_tokens": 78,
+        "completion_tokens": 26,
+        "total_tokens": 104,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 78,
+        "prompt_ms": 2583.5,
+        "prompt_per_token_ms": 33.122,
+        "prompt_per_second": 30.2,
+        "predicted_n": 26,
+        "predicted_ms": 2618.9,
+        "predicted_per_token_ms": 100.725,
+        "predicted_per_second": 9.9,
+        "draft_n": 21,
+        "draft_n_accepted": 20
+      },
+      "pass": true,
+      "score": 1.0,
+      "detail": {
+        "answer": "{\"name\": \"Ada\", \"age\": 36, \"tags\": [\"energetic\"], \"active\": true}",
+        "value": {
+          "name": "Ada",
+          "age": 36,
+          "tags": [
+            "energetic"
+          ],
+          "active": true
+        },
+        "schema_errors": []
+      },
+      "finish_reason": "stop",
+      "completion_tokens": 26,
+      "tokens_per_second": 4.9927956455236036,
+      "prefill_tps": 30.2,
+      "decode_tps": 9.9,
+      "accuracy_per_second": 0.19203060175090783
+    },
+    {
+      "id": "needle/vault_code@1024/0.1",
+      "kind": "needle",
+      "scoring": "retrieval_hit",
+      "prompt_sha256": "4d4eb44856b0c0da93a0a3f3ac497998e613e1d10d585ceb9ef92c16914d5a71",
+      "prompt_tokens": 997,
+      "seconds": 7.123428687000342,
+      "usage": {
+        "prompt_tokens": 1020,
+        "completion_tokens": 12,
+        "total_tokens": 1032,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 1020,
+        "prompt_ms": 5927.7,
+        "prompt_per_token_ms": 5.811,
+        "prompt_per_second": 172.1,
+        "predicted_n": 12,
+        "predicted_ms": 1192.0,
+        "predicted_per_token_ms": 99.334,
+        "predicted_per_second": 10.1,
+        "draft_n": 9,
+        "draft_n_accepted": 9
+      },
+      "pass": true,
+      "score": 1.0,
+      "detail": {
+        "answer": "ZQ7-4913-DELTA",
+        "needle": "ZQ7-4913-DELTA",
+        "depth": 0.1,
+        "length": 1024
+      },
+      "finish_reason": "stop",
+      "completion_tokens": 12,
+      "tokens_per_second": 1.6845820358809784,
+      "prefill_tps": 172.1,
+      "decode_tps": 10.1,
+      "accuracy_per_second": 0.14038183632341486
+    },
+    {
+      "id": "needle/vault_code@1024/0.5",
+      "kind": "needle",
+      "scoring": "retrieval_hit",
+      "prompt_sha256": "88a5becc700fdc8831503f62a54f462893d6e661ad91b2c9188db4a6daff8f17",
+      "prompt_tokens": 997,
+      "seconds": 7.186713180999504,
+      "usage": {
+        "prompt_tokens": 1020,
+        "completion_tokens": 12,
+        "total_tokens": 1032,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 1020,
+        "prompt_ms": 5969.4,
+        "prompt_per_token_ms": 5.852,
+        "prompt_per_second": 170.9,
+        "predicted_n": 12,
+        "predicted_ms": 1213.1,
+        "predicted_per_token_ms": 101.091,
+        "predicted_per_second": 9.9,
+        "draft_n": 9,
+        "draft_n_accepted": 9
+      },
+      "pass": true,
+      "score": 1.0,
+      "detail": {
+        "answer": "ZQ7-4913-DELTA",
+        "needle": "ZQ7-4913-DELTA",
+        "depth": 0.5,
+        "length": 1024
+      },
+      "finish_reason": "stop",
+      "completion_tokens": 12,
+      "tokens_per_second": 1.669748005489636,
+      "prefill_tps": 170.9,
+      "decode_tps": 9.9,
+      "accuracy_per_second": 0.13914566712413634
+    },
+    {
+      "id": "needle/vault_code@1024/0.9",
+      "kind": "needle",
+      "scoring": "retrieval_hit",
+      "prompt_sha256": "99e9c0afd5653f259c37d98418bb962009b6e7aa1603cb53ffd2fa62d46834da",
+      "prompt_tokens": 997,
+      "seconds": 7.385858748999453,
+      "usage": {
+        "prompt_tokens": 1020,
+        "completion_tokens": 12,
+        "total_tokens": 1032,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 1020,
+        "prompt_ms": 6303.0,
+        "prompt_per_token_ms": 6.179,
+        "prompt_per_second": 161.8,
+        "predicted_n": 12,
+        "predicted_ms": 1073.2,
+        "predicted_per_token_ms": 89.432,
+        "predicted_per_second": 11.2,
+        "draft_n": 9,
+        "draft_n_accepted": 9
+      },
+      "pass": true,
+      "score": 1.0,
+      "detail": {
+        "answer": "ZQ7-4913-DELTA",
+        "needle": "ZQ7-4913-DELTA",
+        "depth": 0.9,
+        "length": 1024
+      },
+      "finish_reason": "stop",
+      "completion_tokens": 12,
+      "tokens_per_second": 1.6247264411366673,
+      "prefill_tps": 161.8,
+      "decode_tps": 11.2,
+      "accuracy_per_second": 0.13539387009472229
+    },
+    {
+      "id": "needle/vault_code@4096/0.1",
+      "kind": "needle",
+      "scoring": "retrieval_hit",
+      "prompt_sha256": "753bc1139f164f8533b91a60ee4e8d0c52ebd7d6792edb1b0361c6b4bd45d2c1",
+      "prompt_tokens": 3961,
+      "seconds": 21.510322496999834,
+      "usage": {
+        "prompt_tokens": 3984,
+        "completion_tokens": 12,
+        "total_tokens": 3996,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 3984,
+        "prompt_ms": 19718.6,
+        "prompt_per_token_ms": 4.949,
+        "prompt_per_second": 202.0,
+        "predicted_n": 12,
+        "predicted_ms": 1758.0,
+        "predicted_per_token_ms": 146.501,
+        "predicted_per_second": 6.8,
+        "draft_n": 7,
+        "draft_n_accepted": 5
+      },
+      "pass": true,
+      "score": 1.0,
+      "detail": {
+        "answer": "ZQ7-4913-DELTA",
+        "needle": "ZQ7-4913-DELTA",
+        "depth": 0.1,
+        "length": 4096
+      },
+      "finish_reason": "stop",
+      "completion_tokens": 12,
+      "tokens_per_second": 0.5578716916807597,
+      "prefill_tps": 202.0,
+      "decode_tps": 6.8,
+      "accuracy_per_second": 0.04648930764006331
+    },
+    {
+      "id": "needle/vault_code@4096/0.5",
+      "kind": "needle",
+      "scoring": "retrieval_hit",
+      "prompt_sha256": "4a9a0c3db66a4473996a8c79244901c478e2865ca80de6c0cdd541fe7cc1ac39",
+      "prompt_tokens": 3961,
+      "seconds": 20.877164387999983,
+      "usage": {
+        "prompt_tokens": 3984,
+        "completion_tokens": 12,
+        "total_tokens": 3996,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 3984,
+        "prompt_ms": 19616.6,
+        "prompt_per_token_ms": 4.924,
+        "prompt_per_second": 203.1,
+        "predicted_n": 12,
+        "predicted_ms": 1249.9,
+        "predicted_per_token_ms": 104.155,
+        "predicted_per_second": 9.6,
+        "draft_n": 9,
+        "draft_n_accepted": 9
+      },
+      "pass": true,
+      "score": 1.0,
+      "detail": {
+        "answer": "ZQ7-4913-DELTA",
+        "needle": "ZQ7-4913-DELTA",
+        "depth": 0.5,
+        "length": 4096
+      },
+      "finish_reason": "stop",
+      "completion_tokens": 12,
+      "tokens_per_second": 0.5747907032287152,
+      "prefill_tps": 203.1,
+      "decode_tps": 9.6,
+      "accuracy_per_second": 0.0478992252690596
+    },
+    {
+      "id": "needle/vault_code@4096/0.9",
+      "kind": "needle",
+      "scoring": "retrieval_hit",
+      "prompt_sha256": "c2bf92a93c4ca436e673591162faefaf54161ee8f7b31621bed9457891a1140e",
+      "prompt_tokens": 3961,
+      "seconds": 19.896893230000387,
+      "usage": {
+        "prompt_tokens": 3984,
+        "completion_tokens": 12,
+        "total_tokens": 3996,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 3984,
+        "prompt_ms": 18640.9,
+        "prompt_per_token_ms": 4.679,
+        "prompt_per_second": 213.7,
+        "predicted_n": 12,
+        "predicted_ms": 1250.4,
+        "predicted_per_token_ms": 104.197,
+        "predicted_per_second": 9.6,
+        "draft_n": 9,
+        "draft_n_accepted": 8
+      },
+      "pass": true,
+      "score": 1.0,
+      "detail": {
+        "answer": "ZQ7-4913-DELTA",
+        "needle": "ZQ7-4913-DELTA",
+        "depth": 0.9,
+        "length": 4096
+      },
+      "finish_reason": "stop",
+      "completion_tokens": 12,
+      "tokens_per_second": 0.6031092322446848,
+      "prefill_tps": 213.7,
+      "decode_tps": 9.6,
+      "accuracy_per_second": 0.050259102687057064
+    },
+    {
+      "id": "perplexity/fixed_text",
+      "kind": "perplexity",
+      "scoring": "perplexity",
+      "prompt_sha256": "6d9afe087bcf1f17fd1ea37aef34072dc7401c187fe9e2c3bbe753c124bf8e58",
+      "prompt_tokens": null,
+      "pass": null,
+      "score": null,
+      "error": "HTTPError: HTTP Error 404: Not Found",
+      "completion_tokens": null,
+      "tokens_per_second": null,
+      "prefill_tps": null,
+      "decode_tps": null,
+      "accuracy_per_second": null
+    }
+  ],
+  "summary": {
+    "cases": 11,
+    "scored": 10,
+    "passed": 9,
+    "accuracy": 0.9,
+    "seconds": 114.8890717409995,
+    "completion_tokens": 238,
+    "tokens_per_second": 2.0715634341318028,
+    "accuracy_per_second": 0.07833643238313541,
+    "perplexity": null,
+    "by_kind": {
+      "coding": {
+        "cases": 1,
+        "scored": 1,
+        "passed": 1,
+        "seconds": 13.46693193200008,
+        "completion_tokens": 98,
+        "accuracy": 1.0,
+        "accuracy_per_second": 0.07425596305449524,
+        "tokens_per_second": 7.277084379340533
+      },
+      "math": {
+        "cases": 1,
+        "scored": 1,
+        "passed": 0,
+        "seconds": 2.740273360000174,
+        "completion_tokens": 3,
+        "accuracy": 0.0,
+        "accuracy_per_second": 0.0,
+        "tokens_per_second": 1.0947812885353196
+      },
+      "tool": {
+        "cases": 1,
+        "scored": 1,
+        "passed": 1,
+        "seconds": 9.493982377000066,
+        "completion_tokens": 39,
+        "accuracy": 1.0,
+        "accuracy_per_second": 0.10532987742030997,
+        "tokens_per_second": 4.107865219392089
+      },
+      "structured": {
+        "cases": 1,
+        "scored": 1,
+        "passed": 1,
+        "seconds": 5.2075033399996755,
+        "completion_tokens": 26,
+        "accuracy": 1.0,
+        "accuracy_per_second": 0.19203060175090783,
+        "tokens_per_second": 4.9927956455236036
+      },
+      "needle": {
+        "cases": 6,
+        "scored": 6,
+        "passed": 6,
+        "seconds": 83.9803807319995,
+        "completion_tokens": 72,
+        "accuracy": 1.0,
+        "accuracy_per_second": 0.07144525837704124,
+        "tokens_per_second": 0.8573431005244948
+      },
+      "perplexity": {
+        "cases": 1,
+        "scored": 0,
+        "passed": 0,
+        "seconds": 0.0,
+        "completion_tokens": 0,
+        "accuracy": null,
+        "accuracy_per_second": null,
+        "tokens_per_second": null
+      }
+    }
+  }
+}
