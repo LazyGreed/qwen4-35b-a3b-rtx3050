@@ -8251,6 +8251,11 @@ struct GpuModel::Impl {
         const char* v = std::getenv("TINTERO_QWEN4_CPU_PROMOTE");
         return v ? std::max(0, std::atoi(v)) : 8;
     }();
+    int cpu_split_pct = []() {
+        const char* v = std::getenv("TINTERO_QWEN4_CPU_SPLIT_PCT");
+        return v ? std::clamp(std::atoi(v), 0, 100) : 0;
+    }();
+    bool cpu_ram_only = env_flag_default_on("TINTERO_QWEN4_CPU_RAM_ONLY");
     float* h_cpu_hidden = nullptr;
     size_t h_cpu_hidden_cap = 0;
     float* h_cpu_moe_out = nullptr;
@@ -12227,9 +12232,50 @@ struct GpuModel::Impl {
         int promote_budget = 1;
         std::vector<int> cpu_miss_slots;
         std::vector<float> cpu_orig_w;
+        uint8_t cpu_assigned[512];
+        bool use_cpu_split = false;
         if (use_cpu_moe) {
             cpu_miss_slots.reserve(count);
             cpu_orig_w.assign(count, 0.0f);
+            if (cpu_split_pct > 0 && is_decode && P.free_rows == 0 && n_experts <= 512) {
+                use_cpu_split = true;
+                std::memset(cpu_assigned, 0, n_experts);
+                const int ol = cache.offload_layer[L.id];
+                struct MissCand { int e; int tok_cnt; int freq; bool in_ram; };
+                MissCand cands[64];
+                int n_cands = 0;
+                for (size_t i = 0; i < count; ++i) {
+                    if (cold_prune && i < sizeof(slot_pruned) && slot_pruned[i]) continue;
+                    const int e = h_route_ids[i];
+                    const int key = L.id * n_experts + e;
+                    if (cache.row_of[key] >= 0) continue;
+                    int found = -1;
+                    for (int c = 0; c < n_cands; ++c) {
+                        if (cands[c].e == e) { found = c; break; }
+                    }
+                    if (found >= 0) {
+                        ++cands[found].tok_cnt;
+                    } else if (n_cands < 64) {
+                        const bool in_ram = (ol >= 0) && host_store.has_in_ram(ol, e);
+                        cands[n_cands++] = {e, 1, int(cache.seen_freq[key]), in_ram};
+                    }
+                }
+                if (n_cands > 0) {
+                    const int cpu_target = (n_cands * cpu_split_pct + 50) / 100;
+                    // Prefer RAM-resident single-token cold experts for CPU (zero NVMe stall, worst PCIe amortization).
+                    std::sort(cands, cands + n_cands, [](const MissCand& a, const MissCand& b) {
+                        if (a.in_ram != b.in_ram) return a.in_ram > b.in_ram;
+                        if (a.tok_cnt != b.tok_cnt) return a.tok_cnt < b.tok_cnt;
+                        return a.freq < b.freq;
+                    });
+                    int picked = 0;
+                    for (int c = 0; c < n_cands && picked < cpu_target; ++c) {
+                        if (cpu_ram_only && !cands[c].in_ram) break;
+                        cpu_assigned[cands[c].e] = 1;
+                        ++picked;
+                    }
+                }
+            }
         }
         for (size_t i = 0; i < count; ++i) {
             if (cold_prune && i < sizeof(slot_pruned) && slot_pruned[i]) continue;
@@ -12246,15 +12292,22 @@ struct GpuModel::Impl {
             if (is_decode && cache.seen_freq[key] < 255) ++cache.seen_freq[key];
             ++cache.misses;
             if (is_decode) ++cache.decode_misses;
-            if (use_cpu_moe && P.free_rows == 0 &&
+            if (use_cpu_split) {
+                if (cpu_assigned[expert]) {
+                    cpu_miss_slots.push_back(static_cast<int>(i));
+                    cpu_orig_w[i] = h_route_w[i];
+                    h_route_w[i] = 0.0f;
+                    weights_modified = true;
+                    continue;
+                }
+            } else if (use_cpu_moe && P.free_rows == 0 &&
                 !(cpu_promote_thresh > 0 && int(cache.seen_freq[key]) >= cpu_promote_thresh && promote_budget > 0)) {
                 cpu_miss_slots.push_back(static_cast<int>(i));
                 cpu_orig_w[i] = h_route_w[i];
                 h_route_w[i] = 0.0f;
                 weights_modified = true;
                 continue;
-            }
-            if (use_cpu_moe && P.free_rows == 0 && cpu_promote_thresh > 0 &&
+            } else if (use_cpu_moe && P.free_rows == 0 && cpu_promote_thresh > 0 &&
                 int(cache.seen_freq[key]) >= cpu_promote_thresh && promote_budget > 0) {
                 --promote_budget;
             }
@@ -12452,7 +12505,14 @@ struct GpuModel::Impl {
                     items.resize(n);
                     for (size_t idx = 0; idx < n; ++idx) items[idx] = {ol, uniq_exp[first + idx]};
                     const int bank = cache.stage_buf_idx;
-                    if (!host_store.all_in_ram && cache.stage_ev[bank]) {
+                    bool all_cpu_in_ram = host_store.all_in_ram;
+                    if (!all_cpu_in_ram) {
+                        all_cpu_in_ram = true;
+                        for (size_t idx = 0; idx < n; ++idx) {
+                            if (!host_store.has_in_ram(ol, uniq_exp[first + idx])) { all_cpu_in_ram = false; break; }
+                        }
+                    }
+                    if (!all_cpu_in_ram && cache.stage_ev[bank]) {
                         check_cuda(cudaEventSynchronize(cache.stage_ev[bank]), "sync cpu moe host stage");
                     }
                     const uint64_t seq = ++dma_fence_seq;

@@ -333,13 +333,13 @@ def run_single_workload(url, pid, name):
     ok = False
     check_detail = {}
     if name == "RUST_1K":
-        r = chat_req(url, [{"role": "user", "content": RUST_1K_PROMPT}], 1024, pid=pid)
+        r = chat_req(url, [{"role": "user", "content": RUST_1K_PROMPT}], 2048, pid=pid)
         has_kw = ("AtomicUsize" in r["text"] and "MaybeUninit" in r["text"])
         rustc_ok, rustc_err = verify_rust_compile(r["text"])
         ok = has_kw and rustc_ok
         check_detail = {"has_kw": has_kw, "rustc_ok": rustc_ok, "rustc_err": rustc_err}
     elif name == "CODE_EDIT_1K":
-        r = chat_req(url, [{"role": "user", "content": CODE_EDIT_1K_PROMPT}], 1024, pid=pid)
+        r = chat_req(url, [{"role": "user", "content": CODE_EDIT_1K_PROMPT}], 2048, pid=pid)
         has_kw = ("AsyncCache" in r["text"] and "asyncio" in r["text"])
         ast_ok, ast_err = verify_python_ast(r["text"])
         ok = has_kw and ast_ok

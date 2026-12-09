@@ -213,7 +213,7 @@ void cpu_moe_q4k_forward(
         const int tid = omp_get_thread_num();
 
         // Phase 1: gate + up + swiglu
-        #pragma omp for schedule(static)
+        #pragma omp for schedule(guided, 16)
         for (int idx = 0; idx < total_gu; ++idx) {
             const int u = idx / ff_dim;
             const int r = idx - u * ff_dim;
@@ -243,7 +243,7 @@ void cpu_moe_q4k_forward(
 
         // Phase 3: down projection
         float* dst_buf = (n_uniq == 1) ? out_host : (tout_ptr + size_t(tid) * M * width);
-        #pragma omp for schedule(static)
+        #pragma omp for schedule(guided, 16)
         for (int idx = 0; idx < total_dn; ++idx) {
             const int u = idx / width;
             const int r = idx - u * width;
