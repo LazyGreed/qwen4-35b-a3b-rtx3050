@@ -8236,6 +8236,7 @@ struct GpuModel::Impl {
     // Elastic CUDA VMM state for on-demand KV growth + dynamic expert pool resize
     bool elastic_enabled = false;
     bool kv_host = env_flag("TINTERO_QWEN4_KV_HOST");
+    int kv_gpu_layers = 0;
     size_t vmm_gran = size_t(2) << 20;
     size_t vram_headroom = size_t(1100) << 20;
     int kv_mapped_ctx = 0;
@@ -8257,6 +8258,9 @@ struct GpuModel::Impl {
     GpuBuf d_cpu_moe_out;
     int cold_min = 0;
     int cold_cap = 0;
+    int cold_mid_cap = 0;
+    int cold_mid_start = 6;
+    int cold_mid_end = 34;
     float cold_mass = 0.0f;
     int cold_first_layer = 2;
     int cold_last_pad = 2;
@@ -8545,8 +8549,14 @@ struct GpuModel::Impl {
         if (const char* v = std::getenv("TINTERO_QWEN4_COLD_CAP")) cold_cap = std::clamp(std::atoi(v), 0, k_used);
         parse_env_float("TINTERO_QWEN4_COLD_MASS", cold_mass);
         cold_mass = std::clamp(cold_mass, 0.0f, 1.0f);
+        if (const char* v = std::getenv("TINTERO_QWEN4_COLD_MID_CAP")) cold_mid_cap = std::clamp(std::atoi(v), 0, k_used);
+        if (const char* v = std::getenv("TINTERO_QWEN4_COLD_MID_START")) cold_mid_start = std::max(0, std::atoi(v));
+        if (const char* v = std::getenv("TINTERO_QWEN4_COLD_MID_END")) cold_mid_end = std::max(0, std::atoi(v));
         if (const char* v = std::getenv("TINTERO_QWEN4_COLD_FIRST_LAYER")) cold_first_layer = std::max(0, std::atoi(v));
         if (const char* v = std::getenv("TINTERO_QWEN4_COLD_LAST_PAD")) cold_last_pad = std::max(0, std::atoi(v));
+        if (kv_host) {
+            if (const char* v = std::getenv("TINTERO_QWEN4_KV_GPU_LAYERS")) kv_gpu_layers = std::clamp(std::atoi(v), 0, n_attn);
+        }
 
         // HeadProxy configuration (decode proxy opt-in; MTP 1-bit draft proxy default ON & 100% lossless).
         const bool want_decode_proxy = env_flag("TINTERO_QWEN4_HEAD_PROXY") && (width % 32 == 0) && width <= 4096;
@@ -8582,7 +8592,9 @@ struct GpuModel::Impl {
         }
         kv_mapped_ctx = kv_floor_ctx;
 
-        const size_t kv_init_bytes = kv_host ? 0 : size_t(n_attn) * kv_total_bytes_per_layer(kv_mapped_ctx);
+        const int n_gpu_kv = kv_host ? kv_gpu_layers : n_attn;
+        const size_t kv_gpu_max_bytes = size_t(n_gpu_kv) * kv_total_bytes_per_layer(max_ctx);
+        const size_t kv_init_bytes = size_t(n_gpu_kv) * kv_total_bytes_per_layer(kv_mapped_ctx);
         const size_t rec_bytes = size_t(n_rec) * size_t(ssm_val_heads) * ssm_dim * ssm_dim * sizeof(float);
         const size_t win_res_bytes = (!(has_mtp || has_dflash) && prefill_window > prefill_chunk)
             ? size_t(prefill_window) * size_t(streams) * size_t(width) * sizeof(float) : 0;
@@ -8611,7 +8623,7 @@ struct GpuModel::Impl {
         // Under elastic VMM only the KV floor is reserved. Resident experts could never give memory back, so they are
         // made resident only when the KV for the whole context still fits beside them; otherwise the expert cache
         // takes them and shrinks as the context grows.
-        w.prepare_gpu(reserve, (elastic_enabled && !kv_host) ? (kv_max_bytes - std::min(kv_max_bytes, kv_init_bytes)) : 0);
+        w.prepare_gpu(reserve, (elastic_enabled && n_gpu_kv > 0) ? (kv_gpu_max_bytes - std::min(kv_gpu_max_bytes, kv_init_bytes)) : 0);
 
         token_embd = w.view("token_embd.weight");
         output_w = w.view(w.has("output.weight") ? "output.weight" : "token_embd.weight");
@@ -8674,9 +8686,9 @@ struct GpuModel::Impl {
         const int n_blocks = n_layers + (has_mtp ? 1 : 0);
         layers.resize(n_blocks);
         const size_t kv_vmm_chunk = std::max(vmm_gran, size_t(2) << 20);
-        auto init_elastic_kv_buf = [&](ElasticBuf& buf, size_t max_b, size_t init_b) {
+        auto init_elastic_kv_buf = [&](ElasticBuf& buf, size_t max_b, size_t init_b, bool use_host) {
             if (max_b == 0) return;
-            if (kv_host) {
+            if (use_host) {
                 buf.alloc_host_mapped(max_b);
             } else if (elastic_enabled && max_b >= vmm_gran) {
                 buf.reserve_vmm(max_b, kv_vmm_chunk, device_id);
@@ -8688,6 +8700,7 @@ struct GpuModel::Impl {
             }
         };
 
+        int attn_idx = 0;
         for (int i = 0; i < n_blocks; ++i) {
             GpuLayer& L = layers[i];
             L.id = i;
@@ -8752,11 +8765,13 @@ struct GpuModel::Impl {
                 const size_t init_kv_b = kv_data_bytes_per_layer(kv_mapped_ctx);
                 const size_t max_sc_b = kv_scale_bytes_per_layer(max_ctx);
                 const size_t init_sc_b = kv_scale_bytes_per_layer(kv_mapped_ctx);
-                init_elastic_kv_buf(L.d_k_cache, max_kv_b, init_kv_b);
-                init_elastic_kv_buf(L.d_v_cache, max_kv_b, init_kv_b);
+                const bool layer_kv_host = kv_host && (attn_idx >= kv_gpu_layers);
+                ++attn_idx;
+                init_elastic_kv_buf(L.d_k_cache, max_kv_b, init_kv_b, layer_kv_host);
+                init_elastic_kv_buf(L.d_v_cache, max_kv_b, init_kv_b, layer_kv_host);
                 if (max_sc_b > 0) {
-                    init_elastic_kv_buf(L.d_k_scales, max_sc_b, init_sc_b);
-                    init_elastic_kv_buf(L.d_v_scales, max_sc_b, init_sc_b);
+                    init_elastic_kv_buf(L.d_k_scales, max_sc_b, init_sc_b, layer_kv_host);
+                    init_elastic_kv_buf(L.d_v_scales, max_sc_b, init_sc_b, layer_kv_host);
                 }
                 L.pool_size = (i < static_cast<int>(compress_ratios.size())) ? static_cast<int>(compress_ratios[i]) : 0;
                 if (L.pool_size > 0) {
@@ -8773,7 +8788,8 @@ struct GpuModel::Impl {
                     const int init_pools = (kv_mapped_ctx + L.pool_size - 1) / L.pool_size;
                     init_elastic_kv_buf(L.d_pooled_keys,
                                         size_t(max_pools) * L.index_dim * sizeof(__half),
-                                        size_t(init_pools) * L.index_dim * sizeof(__half));
+                                        size_t(init_pools) * L.index_dim * sizeof(__half),
+                                        layer_kv_host);
                     L.d_pool_sum.alloc(size_t(L.index_dim) * sizeof(float));
                     max_idx_k = std::max(max_idx_k, L.index_dim);
                     max_idx_q = std::max(max_idx_q, L.index_heads * L.index_dim);
@@ -9070,16 +9086,24 @@ struct GpuModel::Impl {
         max_idx_q_cap = max_idx_q;
         alloc_activation_scratch(M_init);
 
-        if (elastic_enabled || kv_mode != KvMode::F16) {
-            size_t kv_b = 0;
+        if (elastic_enabled || kv_mode != KvMode::F16 || kv_host) {
+            size_t kv_gpu_b = 0, kv_host_b = 0;
+            int gpu_l = 0, host_l = 0;
             for (const GpuLayer& L : layers) {
                 if (!L.is_recurrent) {
-                    kv_b += L.d_k_cache.mapped + L.d_v_cache.mapped + L.d_k_scales.mapped + L.d_v_scales.mapped;
+                    const size_t lb = L.d_k_cache.mapped + L.d_v_cache.mapped + L.d_k_scales.mapped + L.d_v_scales.mapped;
+                    if (L.d_k_cache.host_mapped) { kv_host_b += lb; ++host_l; }
+                    else { kv_gpu_b += lb; ++gpu_l; }
                 }
             }
-            std::fprintf(stderr, "tintero: Qwen4 KV cache: %s (%.2f GiB mapped for %d/%d ctx, elastic=%s)\n",
-                         kv_mode_name(kv_mode), double(kv_b) / double(size_t(1) << 30),
+            std::fprintf(stderr, "tintero: Qwen4 KV cache: %s (gpu=%dL %.2f GiB, host=%dL %.2f GiB, %d/%d ctx, elastic=%s)\n",
+                         kv_mode_name(kv_mode), gpu_l, double(kv_gpu_b) / double(size_t(1) << 30),
+                         host_l, double(kv_host_b) / double(size_t(1) << 30),
                          kv_mapped_ctx, max_ctx, elastic_enabled ? "vmm" : "off");
+        }
+        if (cold_cap > 0 || cold_mid_cap > 0 || cold_min > 0 || cold_mass > 0.0f) {
+            std::fprintf(stderr, "tintero: Qwen4 cold pruning: cap=%d mid_cap=%d [%d..%d) first=%d last_pad=%d min=%d mass=%.2f\n",
+                         cold_cap, cold_mid_cap, cold_mid_start, cold_mid_end, cold_first_layer, cold_last_pad, cold_min, cold_mass);
         }
 
         reset();
@@ -9414,7 +9438,7 @@ struct GpuModel::Impl {
         const size_t sc_b = kv_scale_bytes_per_layer(min_ctx);
         for (GpuLayer& L : layers) {
             if (L.is_recurrent) continue;
-            if (!kv_host) {
+            if (!L.d_k_cache.host_mapped) {
                 L.d_k_cache.resize(kv_b);
                 L.d_v_cache.resize(kv_b);
                 if (sc_b > 0) {
@@ -10975,9 +10999,16 @@ struct GpuModel::Impl {
         }
     }
 
+    int effective_cold_cap(int layer_id) const {
+        if (cold_mid_cap > 0 && layer_id >= cold_mid_start && layer_id < cold_mid_end) {
+            return cold_mid_cap;
+        }
+        return cold_cap;
+    }
+
     bool cold_prune_for_layer(int layer_id, int M) const {
         if (M > kSmallBatch || layer_id >= n_layers) return false;
-        if (cold_min <= 0 && cold_cap <= 0 && cold_mass <= 0.0f) return false;
+        if (cold_min <= 0 && effective_cold_cap(layer_id) <= 0 && cold_mass <= 0.0f) return false;
         if (layer_id < cold_first_layer) return false;
         if (layer_id >= n_layers - cold_last_pad) return false;
         return true;
@@ -12139,7 +12170,8 @@ struct GpuModel::Impl {
                     const float w = misses_m[j].first;
                     const int s = misses_m[j].second;
                     bool drop = false;
-                    if (cold_cap > 0 && kept >= cold_cap) {
+                    const int layer_cold_cap = effective_cold_cap(L.id);
+                    if (layer_cold_cap > 0 && kept >= layer_cold_cap) {
                         drop = true;
                     } else if (cold_min > 0 && kept >= cold_min) {
                         if (cold_mass <= 0.0f || kept_mass >= cold_mass * total_mass) drop = true;
