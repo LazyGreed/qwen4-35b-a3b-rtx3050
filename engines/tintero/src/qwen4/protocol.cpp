@@ -469,6 +469,32 @@ struct Session {
         int adapt_n = std::clamp(3, adapt_min, adapt_max);
         double adapt_ema = 2.0;
         int adapt_full_streak = 0;
+        const bool cost_draft = []() {
+            const char* v = std::getenv("TINTERO_QWEN4_COST_DRAFT");
+            return !(v && *v && std::string_view(v) == "0");
+        }();
+        const bool copy_draft = []() {
+            const char* v = std::getenv("TINTERO_QWEN4_COPY_DRAFT");
+            return !(v && *v && std::string_view(v) == "0");
+        }();
+        // P11: per-depth empirical committed tokens / cycle ms (EWMA) for D in [1..7]
+        double cost_commit[8] = {};
+        double cost_ms[8] = {};
+        int cost_cnt[8] = {};
+        for (int d = 1; d <= 7; ++d) {
+            cost_commit[d] = 1.0 + 0.30 * double(std::min(d, 3));
+            cost_ms[d] = 7.0 + 22.0 * double(d + 1);
+        }
+        int cost_rounds = 0;
+        int copy_cooldown = 0;
+        int cost_max_acc = 0;
+        // P12: rolling token history (prompt + emitted) for zero-cost suffix-copy drafting
+        std::vector<int> copy_ctx;
+        if (copy_draft) {
+            copy_ctx.reserve(req.prompt.size() + static_cast<size_t>(std::min(req.limit, 16384)));
+            copy_ctx.insert(copy_ctx.end(), req.prompt.begin(), req.prompt.end());
+        }
+        int copy_rounds = 0, copy_accepted = 0;
         int acc_hist[8] = {};
         double spec_draft_ms = 0.0, spec_verify_ms = 0.0, spec_keep_ms = 0.0;
         const char* metrics_env = std::getenv("TINTERO_SPEC_METRICS");
@@ -561,6 +587,7 @@ struct Session {
         // Returns false when the token ends the reply.
         auto emit = [&](int id) {
             out.push_back(id);
+            if (copy_draft) copy_ctx.push_back(id);
             if (stream) {
                 if (req.logprobs >= 0 && !pending_lp.empty()) {
                     write_line("LP", rid, "%s", pending_lp.c_str());
@@ -622,13 +649,53 @@ struct Session {
                     for (int k = 0; k < n_draft; ++k) uniforms[k] = udist(draft_rng);
                 }
                 const auto t_d0 = Clock::now();
-                const DraftBatch batch = gpu_model->draft_block(
-                    id, n_draft, sample_draft ? req.sampling.temp : 0.0, sample_draft ? uniforms : nullptr);
-                const auto t_d1 = Clock::now();
-                const int got = static_cast<int>(batch.steps.size());
                 int seq[9];
                 seq[0] = id;
-                for (int k = 0; k < got; ++k) seq[k + 1] = batch.steps[k].token;
+                int got = 0;
+                bool used_copy = false;
+                DraftBatch batch;
+                if (copy_cooldown > 0) --copy_cooldown;
+                if (copy_draft && copy_cooldown == 0 && req.sampling.temp <= 0.0 && copy_ctx.size() >= 8) {
+                    const int max_copy = std::min({7, ctx_room, lim_room});
+                    if (max_copy >= 3) {
+                        const size_t n_ctx = copy_ctx.size();
+                        const size_t scan_lo = (n_ctx > 16384) ? (n_ctx - 16384) : 0;
+                        // Require >=5-token suffix match so novel code never false-fires on short boilerplate
+                        for (int mlen = 6; mlen >= 5 && !used_copy; --mlen) {
+                            if (n_ctx <= static_cast<size_t>(mlen + 2)) continue;
+                            const size_t tail_start = n_ctx - static_cast<size_t>(mlen);
+                            const int last_tok = copy_ctx[n_ctx - 1];
+                            for (size_t pos = n_ctx - 2; pos >= scan_lo + static_cast<size_t>(mlen - 1); --pos) {
+                                if (copy_ctx[pos] != last_tok) {
+                                    if (pos == 0) break;
+                                    continue;
+                                }
+                                bool match = true;
+                                for (int k = 1; k < mlen; ++k) {
+                                    if (copy_ctx[pos - k] != copy_ctx[n_ctx - 1 - k]) { match = false; break; }
+                                }
+                                if (match) {
+                                    const size_t avail = (n_ctx - 1) - pos;
+                                    if (avail >= 3) {
+                                        got = std::min(max_copy, static_cast<int>(avail));
+                                        for (int k = 0; k < got; ++k) seq[k + 1] = copy_ctx[pos + 1 + k];
+                                        used_copy = true;
+                                        ++copy_rounds;
+                                        break;
+                                    }
+                                }
+                                if (pos == 0) break;
+                            }
+                        }
+                    }
+                }
+                if (!used_copy) {
+                    batch = gpu_model->draft_block(
+                        id, n_draft, sample_draft ? req.sampling.temp : 0.0, sample_draft ? uniforms : nullptr);
+                    got = static_cast<int>(batch.steps.size());
+                    for (int k = 0; k < got; ++k) seq[k + 1] = batch.steps[k].token;
+                }
+                const auto t_d1 = Clock::now();
                 const Vec rows = gpu_model->verify(seq, got + 1, compact);
                 const auto t_v1 = Clock::now();
 
@@ -717,20 +784,57 @@ struct Session {
                 spec_draft_ms += draft_ms;
                 spec_verify_ms += verify_ms;
                 spec_keep_ms += std::chrono::duration<double, std::milli>(t_k1 - t_k0).count();
-                if (adaptive_draft && got > 0) {
-                    adapt_ema = 0.65 * adapt_ema + 0.35 * double(acc_this);
-                    if (acc_this == got) {
-                        ++adapt_full_streak;
-                        if (adapt_full_streak >= 2) {
-                            adapt_n = std::min(adapt_max, adapt_n + 1);
-                            adapt_full_streak = 0;
+                if (used_copy) {
+                    copy_accepted += acc_this;
+                    if (acc_this < 2) copy_cooldown = 8;
+                } else if (adaptive_draft && got > 0 && got <= 7) {
+                    if (cost_draft) {
+                        const double cyc_ms = std::max(1.0, draft_ms + verify_ms);
+                        const double comm = 1.0 + double(acc_this);
+                        if (acc_this > cost_max_acc) cost_max_acc = acc_this;
+                        if (cost_cnt[got] == 0) {
+                            cost_commit[got] = comm;
+                            cost_ms[got] = cyc_ms;
+                        } else {
+                            cost_commit[got] = 0.75 * cost_commit[got] + 0.25 * comm;
+                            cost_ms[got] = 0.75 * cost_ms[got] + 0.25 * cyc_ms;
                         }
-                    } else if (got - acc_this >= 2) {
-                        adapt_full_streak = 0;
-                        adapt_n = std::max(adapt_min, std::min(adapt_n - 1, std::max(adapt_min, acc_this + 1)));
+                        ++cost_cnt[got];
+                        ++cost_rounds;
+                        const int hi = std::min(adapt_max, std::max(3, std::min(7, cost_max_acc + 2)));
+                        int best_d = std::clamp(adapt_n, adapt_min, hi);
+                        double best_tps = -1.0;
+                        for (int d = adapt_min; d <= hi; ++d) {
+                            const double tps_d = cost_commit[d] / std::max(1.0, cost_ms[d]);
+                            const double bonus = (cost_cnt[d] == 0 && d <= 3) ? 0.008 : 0.0;
+                            if (tps_d + bonus > best_tps) {
+                                best_tps = tps_d + bonus;
+                                best_d = d;
+                            }
+                        }
+                        if ((cost_rounds % 24) == 0) {
+                            const int probe = ((cost_rounds / 24) % 2 == 0)
+                                ? std::min(hi, best_d + 1)
+                                : std::max(adapt_min, best_d - 1);
+                            adapt_n = probe;
+                        } else {
+                            adapt_n = best_d;
+                        }
                     } else {
-                        adapt_full_streak = 0;
-                        adapt_n = std::clamp(static_cast<int>(std::lround(adapt_ema)) + 1, adapt_min, std::min(adapt_max, std::max(3, adapt_n)));
+                        adapt_ema = 0.65 * adapt_ema + 0.35 * double(acc_this);
+                        if (acc_this == got) {
+                            ++adapt_full_streak;
+                            if (adapt_full_streak >= 2) {
+                                adapt_n = std::min(adapt_max, adapt_n + 1);
+                                adapt_full_streak = 0;
+                            }
+                        } else if (got - acc_this >= 2) {
+                            adapt_full_streak = 0;
+                            adapt_n = std::max(adapt_min, std::min(adapt_n - 1, std::max(adapt_min, acc_this + 1)));
+                        } else {
+                            adapt_full_streak = 0;
+                            adapt_n = std::clamp(static_cast<int>(std::lround(adapt_ema)) + 1, adapt_min, std::min(adapt_max, std::max(3, adapt_n)));
+                        }
                     }
                 }
                 if (spec_metrics_on)
