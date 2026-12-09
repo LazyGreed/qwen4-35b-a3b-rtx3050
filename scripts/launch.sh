@@ -2,10 +2,10 @@
 # Launch tintero OpenAI-compatible HTTP server for Qwen4-35B-A3B-Cyber-GGUF.
 # Frozen contract: 131,072 context, 16,384 max generation.
 # Profiles:
-#   q4km-dflash2 (default) : Q4_K_M + DFlash2 Q4_0 + Q4 KV + elastic VMM
-#   q4km-mtp               : Q4_K_M + native MTP + Q4 KV + elastic VMM
-#   q4km-base              : Q4_K_M (no speculation) + Q4 KV + elastic VMM
-#   iq4xs-dflash2          : IQ4_XS fallback + DFlash2 Q4_0 + Q4 KV + elastic VMM
+#   q4km-dflash2 (default) : Q4_K_M + DFlash2 Q8_0 + Q4 KV (host-mapped) + adaptive DFlash2 (1..7)
+#   q4km-lossless          : Q4_K_M + DFlash2 Q8_0 + COLD_CAP=0 (100% unpruned k=8 baseline)
+#   q4km-base              : Q4_K_M (no speculation) + Q4 KV
+#   iq4xs-dflash2          : IQ4_XS fallback + DFlash2 Q8_0 + Q4 KV
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 ensure_dirs
@@ -21,26 +21,58 @@ case "$PROFILE" in
   q4km-dflash2)
     M=${MODEL:-$MODELS/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf}
     DRAFT_ARGS=( --draft "$DF2_MODEL" )
+    export TINTERO_QWEN4_COLD_CAP=${TINTERO_QWEN4_COLD_CAP:-4}
     ;;
-  q4km-mtp)
+  q4km-lossless)
     M=${MODEL:-$MODELS/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf}
-    DRAFT_ARGS=()
-    export TINTERO_QWEN4_MTP=${TINTERO_QWEN4_MTP:-1}
+    DRAFT_ARGS=( --draft "$DF2_MODEL" )
+    export TINTERO_QWEN4_COLD_CAP=0
     ;;
   q4km-base)
     M=${MODEL:-$MODELS/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf}
     DRAFT_ARGS=()
     export TINTERO_QWEN4_MTP=0
+    export TINTERO_QWEN4_COLD_CAP=${TINTERO_QWEN4_COLD_CAP:-0}
     ;;
   iq4xs-dflash2)
     M=${MODEL:-$MODELS/Cyber-IQ4_XS/Qwen4-35B-A3B-Cyber-IQ4_XS.gguf}
     DRAFT_ARGS=( --draft "$DF2_MODEL" )
+    export TINTERO_QWEN4_COLD_CAP=${TINTERO_QWEN4_COLD_CAP:-4}
     ;;
   *)
-    echo "Unknown profile: $PROFILE (expected q4km-dflash2, q4km-mtp, q4km-base, iq4xs-dflash2)" >&2
+    echo "Unknown profile: $PROFILE (expected q4km-dflash2, q4km-lossless, q4km-base, iq4xs-dflash2)" >&2
     exit 1
     ;;
 esac
+
+if [ ! -x "$TINTERO_BIN" ]; then
+  echo "ERROR: tintero binary not found at $TINTERO_BIN (build with cmake --build $TINTERO_BUILD -j)" >&2
+  exit 1
+fi
+if [ ! -f "$M" ]; then
+  echo "ERROR: model GGUF not found: $M" >&2
+  if [ "$PROFILE" = "iq4xs-dflash2" ]; then
+    echo "Download IQ4_XS fallback from https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF (rev 2632aa1e9d49e6f005868d53ce26115cf102750d)" >&2
+  fi
+  exit 1
+fi
+if [ "${#DRAFT_ARGS[@]}" -gt 0 ] && [ ! -f "$DF2_MODEL" ]; then
+  echo "ERROR: DFlash2 drafter GGUF not found: $DF2_MODEL" >&2
+  exit 1
+fi
+
+# Portable tokenizer resolution: prefer explicit TOK, else model-adjacent tokenizer/, else Q4_K_M tokenizer/
+TOK_CANDIDATE="$(dirname "$M")/tokenizer"
+if [ -n "${TOK:-}" ] && [ -d "$TOK" ]; then
+  TOK_DIR="$TOK"
+elif [ -f "$TOK_CANDIDATE/tokenizer.json" ]; then
+  TOK_DIR="$TOK_CANDIDATE"
+elif [ -f "$MODELS/Cyber-Q4_K_M/tokenizer/tokenizer.json" ]; then
+  TOK_DIR="$MODELS/Cyber-Q4_K_M/tokenizer"
+else
+  echo "ERROR: tokenizer.json not found in $TOK_CANDIDATE or $MODELS/Cyber-Q4_K_M/tokenizer" >&2
+  exit 1
+fi
 
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}
 export TINTERO_QWEN4_KV=${TINTERO_QWEN4_KV:-q4_0}
@@ -48,22 +80,21 @@ export TINTERO_QWEN4_VRAM_RESERVE_MIB=${TINTERO_QWEN4_VRAM_RESERVE_MIB:-256}
 export TINTERO_QWEN4_ELASTIC=${TINTERO_QWEN4_ELASTIC:-1}
 export TINTERO_QWEN4_HIT_OVERLAP=${TINTERO_QWEN4_HIT_OVERLAP:-1}
 export TINTERO_QWEN4_COOP_TIER=${TINTERO_QWEN4_COOP_TIER:-1}
-export TINTERO_QWEN4_HOST_CACHE_MIB=${TINTERO_QWEN4_HOST_CACHE_MIB:-10240}
+export TINTERO_QWEN4_HOST_CACHE_MIB=${TINTERO_QWEN4_HOST_CACHE_MIB:-8192}
 export TINTERO_QWEN4_PLE_HOST_MIB=${TINTERO_QWEN4_PLE_HOST_MIB:-0}
 export TINTERO_QWEN4_HOST_EMBD=${TINTERO_QWEN4_HOST_EMBD:-1}
 export TINTERO_QWEN4_DENSE_OPT=${TINTERO_QWEN4_DENSE_OPT:-1}
 export TINTERO_QWEN4_KV_HOST=${TINTERO_QWEN4_KV_HOST:-1}
-export TINTERO_QWEN4_COLD_CAP=${TINTERO_QWEN4_COLD_CAP:-4}
-export TINTERO_QWEN4_DRAFT_N=${TINTERO_QWEN4_DRAFT_N:-3}
+export TINTERO_QWEN4_ADAPTIVE_DRAFT=${TINTERO_QWEN4_ADAPTIVE_DRAFT:-1}
 export TINTERO_QWEN4_BYPASS_VERIFY=${TINTERO_QWEN4_BYPASS_VERIFY:-0}
 
 CFG=$(mktemp /tmp/tintero_cfg_XXXXXX.json)
-python3 - "$CFG" "$TINTERO_BIN" "$M" "$CTX" "${DRAFT_ARGS[@]}" <<'PY'
+python3 - "$CFG" "$TINTERO_BIN" "$TINTERO_SRC" "$M" "$CTX" "${DRAFT_ARGS[@]}" <<'PY'
 import json, sys
-cfg_path, exe, model, ctx, *draft_args = sys.argv[1:]
+cfg_path, exe, cwd, model, ctx, *draft_args = sys.argv[1:]
 cfg = {
     "exe": exe,
-    "cwd": "/home/k/Projects/Qwen4/engines/tintero",
+    "cwd": cwd,
     "gpu": 0,
     "backend": "cuda",
     "args": ["--model", model, "--ctx", str(ctx), "--serve"] + draft_args,
@@ -74,6 +105,5 @@ PY
 
 cd "$TINTERO_SRC"
 export PYTHONPATH="$TINTERO_SRC/serve:${PYTHONPATH:-}"
-TOK=${TOK:-$MODELS/Cyber-Q4_K_M/tokenizer}
 PYBIN=${PYBIN:-$QWEN4_REPO/.venv/bin/python}
-exec "$PYBIN" -m serve.server --engine tintero --config "$CFG" --tokenizer "$TOK" --host "$HOST" --port "$PORT"
+exec "$PYBIN" -m serve.server --engine tintero --config "$CFG" --tokenizer "$TOK_DIR" --host "$HOST" --port "$PORT"

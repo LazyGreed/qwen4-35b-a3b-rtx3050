@@ -255,40 +255,64 @@ def run_single_workload(url, pid, name):
         ok = any(tc["name"] == "read_file" and "cache.py" in tc["arguments"] for tc in r["tool_calls"])
     elif name == "AGENTIC_REAL":
         msgs = [
-            {"role": "user", "content": "Tests fail in tests/test_lru.py (`AssertionError: evicted active key`). Inspect src/lru.py lines 1-60 first."},
+            {"role": "user", "content": "Tests fail in tests/test_lru.py (`AssertionError: evicted active key`). Call read_file on src/lru.py lines 1-60 once, then directly provide the fixed LRUCache class without further tool calls."},
         ]
         r1 = chat_req(url, msgs, 512, tools=TOOLS_SCHEMA)
+        tcalls = r1["tool_calls"][:1] or [{"name": "read_file", "arguments": '{"path":"src/lru.py","start_line":1,"end_line":60}'}]
         msgs.append({
             "role": "assistant",
             "content": r1["text"] or None,
-            "tool_calls": [{"id": "call_1", "type": "function", "function": tc} for tc in r1["tool_calls"]] or None,
+            "tool_calls": [{"id": "call_1", "type": "function", "function": tcalls[0]}],
         })
         msgs.append({
             "role": "tool", "tool_call_id": "call_1",
-            "content": "def put(self, k, v):\n    if len(self.d) >= self.cap:\n        self.d.pop(next(iter(self.d)))\n    self.d[k] = v\n",
+            "content": (
+                "class LRUCache:\n"
+                "    def __init__(self, cap):\n"
+                "        self.cap = cap\n"
+                "        self.d = {}\n"
+                "    def get(self, k):\n"
+                "        return self.d.get(k)  # BUG: does not mark k as recently used\n"
+                "    def put(self, k, v):\n"
+                "        if k not in self.d and len(self.d) >= self.cap:\n"
+                "            self.d.pop(next(iter(self.d)))\n"
+                "        self.d[k] = v\n"
+            ),
         })
-        r2 = chat_req(url, msgs, 1024, tools=TOOLS_SCHEMA)
+        r2 = chat_req(url, msgs, 1024)
+        dec_dt = max(1e-6, (r1["total_s"] - r1["ttft_s"]) + (r2["total_s"] - r2["ttft_s"]))
+        tot_ct = r1["completion_tokens"] + r2["completion_tokens"]
         r = {
             "prompt_tokens": (r1["prompt_tokens"] or 0) + (r2["prompt_tokens"] or 0),
-            "completion_tokens": r1["completion_tokens"] + r2["completion_tokens"],
+            "completion_tokens": tot_ct,
             "ttft_s": r1["ttft_s"],
+            "turn2_ttft_s": r2["ttft_s"],
             "total_s": round(r1["total_s"] + r2["total_s"], 3),
-            "tps": round((r1["completion_tokens"] + r2["completion_tokens"]) / max(1e-6, r1["total_s"] + r2["total_s"] - r1["ttft_s"]), 2),
+            "tps": round(tot_ct / dec_dt, 2),
+            "e2e_tps": round(tot_ct / max(1e-6, r1["total_s"] + r2["total_s"]), 2),
         }
-        ok = ("OrderedDict" in r2["text"] or "move_to_end" in r2["text"] or "pop" in r2["text"])
+        ok = bool(r1["tool_calls"]) and ("OrderedDict" in r2["text"] or "move_to_end" in r2["text"] or "pop(" in r2["text"])
     else:
         raise ValueError(f"Unknown workload: {name}")
-    t1_io = read_telemetry(pid).get("io_read_bytes") or 0
-    return {
+    tel1 = read_telemetry(pid)
+    t1_io = tel1.get("io_read_bytes") or 0
+    e2e = r.get("e2e_tps", round(r["completion_tokens"] / max(1e-6, r["total_s"]), 2))
+    out = {
         "workload": name,
         "tps": r["tps"],
+        "e2e_tps": e2e,
         "ttft_s": r["ttft_s"],
         "total_s": r["total_s"],
         "prompt_tokens": r["prompt_tokens"],
         "completion_tokens": r["completion_tokens"],
         "ssd_read_mb": round((t1_io - t0_io) / (1024 * 1024), 2),
+        "vram_used_mib": tel1.get("vram_used_mib"),
+        "rss_mib": tel1.get("rss_mib"),
         "ok": ok,
     }
+    if "turn2_ttft_s" in r:
+        out["turn2_ttft_s"] = r["turn2_ttft_s"]
+    return out
 
 
 ALL_WORKLOADS = [
@@ -302,6 +326,7 @@ def main():
     ap.add_argument("--url", default="http://127.0.0.1:8080")
     ap.add_argument("--workloads", nargs="+", default=ALL_WORKLOADS)
     ap.add_argument("--trials", type=int, default=5)
+    ap.add_argument("--warmup-trials", type=int, default=1)
     ap.add_argument("--out", default="benchmarks/cyber_workloads.json")
     args = ap.parse_args()
 
@@ -310,13 +335,19 @@ def main():
 
     summary = {}
     traces = {}
+    cold_traces = {}
     for w in args.workloads:
+        for wt in range(args.warmup_trials):
+            wrec = run_single_workload(args.url, pid, w)
+            wrec["warmup_trial"] = wt
+            cold_traces[w] = wrec
+            print(f"{w}[warmup]: {wrec['tps']} tok/s (e2e {wrec['e2e_tps']}), TTFT={wrec['ttft_s']}s, ssd={wrec['ssd_read_mb']}MB, ok={wrec['ok']}", flush=True)
         runs = []
         for t in range(args.trials):
             rec = run_single_workload(args.url, pid, w)
             rec["trial"] = t
             runs.append(rec)
-            print(f"{w}[{t}]: {rec['tps']} tok/s, TTFT={rec['ttft_s']}s, tok={rec['completion_tokens']}, ok={rec['ok']}", flush=True)
+            print(f"{w}[{t}]: {rec['tps']} tok/s (e2e {rec['e2e_tps']}), TTFT={rec['ttft_s']}s, ssd={rec['ssd_read_mb']}MB, tok={rec['completion_tokens']}, ok={rec['ok']}", flush=True)
         traces[w] = runs
         summary[w] = {
             "tps_median": round(statistics.median([x["tps"] for x in runs]), 2),

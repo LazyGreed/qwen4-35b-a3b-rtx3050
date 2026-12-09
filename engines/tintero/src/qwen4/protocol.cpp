@@ -453,6 +453,20 @@ struct Session {
         const int draft_steps = (drafting && !dflash_drafting) ? std::max(1, gpu_model->draft_steps()) : 0;
         int drafted = 0, accepted = 0;
         int spec_rounds = 0;
+        const bool draft_n_fixed = std::getenv("TINTERO_QWEN4_DRAFT_N") != nullptr;
+        const bool adaptive_draft = !draft_n_fixed && env_flag_default_on("TINTERO_QWEN4_ADAPTIVE_DRAFT");
+        const int adapt_min = []() {
+            const char* v = std::getenv("TINTERO_QWEN4_DRAFT_MIN");
+            return (v && *v) ? std::clamp(std::atoi(v), 1, 7) : 1;
+        }();
+        const int adapt_max = [&]() {
+            const int cap = gpu_model ? gpu_model->draft_max_tokens() : 7;
+            const char* v = std::getenv("TINTERO_QWEN4_DRAFT_MAX");
+            return (v && *v) ? std::clamp(std::atoi(v), adapt_min, cap) : cap;
+        }();
+        int adapt_n = std::clamp(3, adapt_min, adapt_max);
+        double adapt_ema = 2.0;
+        int adapt_full_streak = 0;
         int acc_hist[8] = {};
         double spec_draft_ms = 0.0, spec_verify_ms = 0.0, spec_keep_ms = 0.0;
         const char* metrics_env = std::getenv("TINTERO_SPEC_METRICS");
@@ -539,10 +553,11 @@ struct Session {
                 const size_t read = req.prompt.size() + out.size() - 1;
                 const int ctx_room = static_cast<int>(static_cast<size_t>(context) - read) - 1;
                 const int lim_room = limit - static_cast<int>(out.size()) - 1;
-                const bool draft_n_override = std::getenv("TINTERO_QWEN4_DRAFT_N") != nullptr;
-                const int default_n = (!draft_n_override && req.sampling.temp > 0.0)
-                    ? std::min(gpu_model->draft_max_tokens(), 5)
-                    : gpu_model->draft_max_tokens();
+                const int default_n = adaptive_draft
+                    ? adapt_n
+                    : ((!draft_n_fixed && req.sampling.temp > 0.0)
+                           ? std::min(gpu_model->draft_max_tokens(), 5)
+                           : gpu_model->draft_max_tokens());
                 const int n_draft = std::min({default_n, ctx_room, lim_room});
                 if (n_draft <= 0) {
                     const int one[1] = {id};
@@ -656,6 +671,22 @@ struct Session {
                 spec_draft_ms += draft_ms;
                 spec_verify_ms += verify_ms;
                 spec_keep_ms += std::chrono::duration<double, std::milli>(t_k1 - t_k0).count();
+                if (adaptive_draft && got > 0) {
+                    adapt_ema = 0.65 * adapt_ema + 0.35 * double(acc_this);
+                    if (acc_this == got) {
+                        ++adapt_full_streak;
+                        if (adapt_full_streak >= 2) {
+                            adapt_n = std::min(adapt_max, adapt_n + 1);
+                            adapt_full_streak = 0;
+                        }
+                    } else if (got - acc_this >= 2) {
+                        adapt_full_streak = 0;
+                        adapt_n = std::max(adapt_min, std::min(adapt_n - 1, std::max(adapt_min, acc_this + 1)));
+                    } else {
+                        adapt_full_streak = 0;
+                        adapt_n = std::clamp(static_cast<int>(std::lround(adapt_ema)) + 1, adapt_min, std::min(adapt_max, std::max(3, adapt_n)));
+                    }
+                }
                 if (spec_metrics_on)
                     record_window({got, acc_this, !finished && acc_this < got, draft_ms, verify_ms}, finished);
                 if (finished) break;
