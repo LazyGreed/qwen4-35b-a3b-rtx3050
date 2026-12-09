@@ -46,6 +46,7 @@ Prior `llama.cpp` `Slim2` / `UD-IQ1_M` / `256K` experiments, `p0_p1_p4_verified.
 - **`TINTERO_QWEN4_KV_HOST=1` (`cudaHostAllocMapped` Q4_0 KV):**
   - Default GPU elastic VMM KV hit `out of VRAM growing elastic KV cache` at **65,536** tokens (`VramPool` `min_rows = n_experts + bypass = 460 MiB` floor).
   - With `KV_HOST=1` + `HOST_CACHE_MIB=8192`: **`96K` (`85,767` prompt tokens)** passed at **8.5 tok/s** (`CYBER-96K-ECHO` exact match, `5,559 MiB` VRAM, `0 kB` swap).
+  - With `KV_HOST=1` + `HOST_CACHE_MIB=8192`: **`128K` (`100,396` prompt + `4,263` completion = `104,659` total tokens)** passed at **17.48 tok/s** sustained (`TTFT=413.47s`, `needle_pass=True`: `KEY_112K_16K=CYBER-128K-FOXTROT`, peak `10.4G` RAM / `1.1G` swap; [`benchmarks/cyber_q4km_128k_verified.json`](benchmarks/cyber_q4km_128k_verified.json)).
 - **Preserved Negative Results:**
   - `COLD_MASS=0.85`: **10.87 tok/s** `EDIT`, `MATH` failed (`6.08 tok/s`).
   - `DFlash2 Q4_0` (`223 MiB`, `QUANT_Q4_0` added): **35.59 tok/s** (`COLD_CAP=4`), slower than `DFlash2 Q8_0` (`412 MiB`, **41.88–42.05 tok/s**) due to lower draft acceptance and scalar `Q4_0` GEMV.

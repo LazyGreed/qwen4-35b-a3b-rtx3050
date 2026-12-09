@@ -1,0 +1,9 @@
+{
+  "prompt_tokens": 100396,
+  "completion_tokens": 4263,
+  "ttft_s": 413.472,
+  "total_s": 657.35,
+  "tps": 17.48,
+  "needle_pass": true,
+  "head": "KEY_112K_16K=CYBER-128K-FOXTROT\n\n# Exhaustive Rust B+Tree + WAL + ARIES Recovery Implementation\n\n## Architecture Overview\n\nThis implementation provides:\n1. **B+Tree** \u2014 disk-backed ordered index with "
+}
