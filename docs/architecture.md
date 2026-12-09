@@ -1,140 +1,87 @@
-# Why the laptop is the bottleneck
+# Architecture & Hardware Roofline
 
-*Research report · audited engine baseline [6a513d8](https://github.com/LazyGreed/qwen4-35b-a3b-rtx3050/commit/6a513d89410ea0c40ccac79f3e6f742023f3f336).*
+*Mechanistic research note on serving `Qwen4-35B-A3B-Cyber-Q4_K_M` (`30.63 GiB`) at `131,072` context on an `RTX 3050 6 GB` laptop (`sm_86`, `i5-12450HX`, `19.2 GiB DDR5`).*
 
-A 6 GiB device cannot keep the entire sparse model resident. The engineering objective is to minimize critical-path time per committed output token while preserving a useful model, not merely maximize an attractive TPS number.
+## 1. The Physical Deficit
+
+A `30.63 GiB` checkpoint cannot stay resident in `5.69 GiB` usable VRAM + `19.2 GiB` physical RAM. Even before allocating `131K` KV cache, scratch buffers, DFlash2 (`412 MiB`), and OS pages, there is a hard **`5.74 GiB` capacity deficit**. Every decode step therefore runs across a four-tier memory hierarchy:
 
 ```mermaid
 flowchart LR
-  P["Prompt / token history"] --> T["Target GPU: GDN, QSA, dense layers"]
-  T --> R["MoE router"]
-  R --> C["VRAM expert cache"]
-  H["Host expert weights"] -->|"Cold expert misses over PCIe"| C
-  N["NVMe: lazy Engram + cold KV"] --> H
-  H <-->|"QSA staging"| T
-  C --> T
-  T --> D["DFlash2 or MTP draft"]
-  D -->|"Verify and commit"| T
+  NVMe["NVMe O_DIRECT\n0.43 GB/s QD1 / 0.75 GB/s QD3"] -->|"Disk misses (~12–17%)"| RAM["HostExpertStore (Pinned DDR5)\n8 GiB (~4,854 slots)"]
+  RAM -->|"PCIe 4.0 x8 H2D\n12.74 GB/s (0.139 ms/exp)"| VRAM["Elastic VramPool\n1.39 GiB (843 slots)"]
+  RAM -->|"P13 Exact Split (80%)\nAVX-VNNI 32.1 GB/s"| CPU["i5-12450HX CPU MoE"]
+  VRAM -->|"192 GB/s GDDR6"| GPU["RTX 3050 Compute\nGDN + QSA + Dense + Hit MoE"]
+  CPU -->|"32 KB partial sum"| GPU
+  GPU -->|"Verify + Commit"| Spec["DFlash2 (P9/P11) + Copy-Draft (P12)"]
 ```
 
-A useful cycle-level accounting model is
+Direct microbenchmarks on this machine establish the physical ceilings:
 
-$$\mathrm{TPS} = \frac{\mathbb{E}[\text{committed tokens per cycle}]}{\mathbb{E}[T_{\mathrm{cycle}}]}.$$
+| Tier / Path | Measured Rate | Cost per `1.6875 MiB` Expert |
+|---|---:|---:|
+| GPU GDDR6 (`sm_86`) | `192 GB/s` (spec) | `0.009 ms` |
+| CPU DDR5 (`AVX-VNNI` `Q4_K × Q8_K`) | `32.1 GB/s` | `0.055 ms` |
+| PCIe Gen4 ×8 (`asyncEngineCount=2`) | `12.74 GB/s` H2D / `13.02 GB/s` D2H | `0.139 ms` |
+| Micron NVMe `O_DIRECT` (3 serial `576 KiB` `pread`s) | `0.43 GB/s` | `4.107 ms` |
+| Micron NVMe `O_DIRECT` (3 parallel `pread`s, `QD=3`) | `0.75 GB/s` | `2.352 ms` (`1.75x`) |
 
-The cycle is constrained by GPU computation, critical-path PCIe transfers, synchronization and other overhead. Overlapped work must not be double-counted. Historical counters are diagnostic, not physical link-bandwidth measurements; in particular the archived `eff_bw_gbs` values should not be interpreted as PCIe wire rate.
+**Key takeaway:** One cold NVMe expert read (`4.11 ms` serial) costs as much as **~30 PCIe expert uploads**. On `Approx` (`34.7 misses/tok`, `58.6 MiB/tok`), raw PCIe transfer needs only `~4.8 ms/tok`, while `~4.4` disk reads/tok explain the remaining `~12–13 ms/tok` of the `17.56 ms/tok` measured `upload` wall.
 
-This report preserves the project’s mechanistic experiment history. Numerical observations not directly backed by the [archived receipts](benchmarking.md) are **reported historical results**, not independently replicated findings. The two throughput families (unpruned and approximate) must be kept separate.
+## 2. Speculative Cycle Economics & The 200 TPS Ceiling
 
-## 1. The PCIe Roofline
+Speculative decoding shifts the unit of optimization from single tokens to verification cycles:
 
-Once dense projections, GDN recurrent state, and the hot MoE working set sit in VRAM, **GPU FLOPs alone do not determine end-to-end throughput.** Across decode and speculative verification cycles, `MoE sync_wait` consumes **`21.7–32.5 ms/cyc`** (~65% of total step time) stalling on cold expert weights crossing `PCIe Gen4 x8`.
+`TPS = E[committed tokens / cycle] / E[T_cycle]`
 
-> Any optimization that does not shrink `mb/cyc`, overlap or hide `sync_wait`, or increase committed tokens per PCIe transfer cycle vanishes behind the bus. This is why an `IQ2_S` Tensor Core kernel (`mmq-few.cu`) delivered a `+15–44%` microbenchmark speedup yet produced flat end-to-end throughput and was reverted.
+Live `TINTERO_QWEN4_PROFILE=1` instrumentation on `RUST_1K` (`KV_GPU=4`, `PROTECT_AHEAD=8`) decomposes where every millisecond goes:
 
-### 1.1 Cutting Transfer Latency and Synchronization
+| Track | VRAM Hit | PCIe Upload | Disk Read | Verify `upload` | Non-Upload Compute | Warm DFlash2 (`draft` / `verify` / `acc`) |
+|---|---:|---:|---:|---:|---:|---|
+| **Exact (`CAP=0`, GPU-only)** | `36.1%` | `251.1 MiB/tok` | `12.6 MiB/tok` | `45.44 ms/tok` (76.3%) | `14.15 ms/tok` | `6.52 ms` / `137.3 ms` / `0.853` |
+| **Approx (`P5–P9`, GPU-only)** | `67.1%` | `62.3 MiB/tok` | `4.6 MiB/tok` | `16.00 ms/tok` (55.8%) | `12.65 ms/tok` | `6.86 ms` / `57.4 ms` / `0.910` |
 
-- **Stream-specific MoE sync & hit-only H2D event arming (`7b88bfd`):** Prevents GPU compute from waiting on unrelated transfers when a layer hits the VRAM MoE cache.
-- **Immediate DMA flush (`fcbf7c9`):** A single `cudaStreamQuery(copy_stream)` inside `moe_h2d_mark` kicks the CUDA driver to submit queued H2D DMA descriptors immediately rather than batching them lazily.
-- **Mapped-memory doorbell + bounded SpinWait (`528ca29`):** Replaces coarse CUDA event waits in the MoE compute sync path with a zero-copy mapped-memory doorbell kernel and bounded CPU spin-wait (`LLAMA_MOE_DOORBELL=1`).
-- **Ampere `sm_86` host/graph overhead removal (`47adbf8`, `c15ca56`):**
-  - Target backend sampling (`-bs`) eliminates host round-trips (`+4.95 tok/s` on `rust_2k` alone).
-  - A 4 MiB pinned async H2D ring (`GGML_CUDA_ASYNC_SET_TENSOR=1`) and fast-path multi-key CUDA graph replay (`GGML_CUDA_GRAPH_MULTI_KEY=1`, `GGML_CUDA_GRAPH_CHUNK_SIZE=0`, `GGML_CUDA_GRAPH_FAST_REPLAY=1`) lift `rust_2k` to `68.49` mean / `70.56` peak and `code_edit` to `67.55` mean / `71.69` peak (`69.87 / 72.27` with `GGML_CUDA_MMF_DETERMINISTIC=1`).
-  - Guarding GDN recurrent state writeback with `(rep.keep && n_r > 0)` skips `30–60 MiB/step` of no-op writes.
-  - Quantizing the lazy NVMe n-gram PLE table from `BF16` (`38.15 GiB`) to `IQ4_NL` (`10.73 GiB`, cosine similarity `0.9973–0.9976`, `VmPin=0`) cuts page-cache pressure and adds `+4.40 tok/s` warm `rust_2k`.
+**Why 200 TPS (`5.0 ms/tok`) is unreachable via kernel micro-optimizations alone:** Even if `upload` were reduced to **`0.0 ms/tok`**, `2.91 GiB` of dense weights on `192 GB/s` GDDR6 plus `12.65–14.15 ms/verified-tok` compute and `6.8 ms` draft overhead caps `acc = 0.9` at **`~47–51 tok/s`**. Crossing `100–200 tok/s` requires **both** `acc >= 5–6` tokens/cycle **and** `< 20 MiB/tok` upload.
 
-### 1.2 MoE Cache Eviction and Cross-Layer Co-Activation (`L2-A`)
+## 3. Memory Hierarchy & Elastic VRAM (`P5–P8, P14`)
 
-With `256` experts per layer across `40` layers, only ~25–30% of experts fit in the `2,528–2,816 MiB` VRAM MoE cache. Eviction quality directly sets `mb/cyc`:
+1. **Host Embeddings (`HOST_EMBD=1`):** Moving `token_embd.weight` to host RAM frees `~500 MiB` VRAM, expanding `VramPool` to **`843` slots (`1.39 GiB`)** and lifting short code-edit decode `24.56 -> 42.04 tok/s` (`+71.2%`).
+2. **Hybrid GPU-Hot / Host-Cold KV (`P6`, `KV_GPU_LAYERS=4`):** Pure GPU elastic KV OOMs at `65,536` tokens; pure host-mapped KV (`KV_HOST=1`) scales to `131K` but slows attention. Placing the first `4/10` attention layers on GPU elastic VMM and `6/10` on host-mapped `Q4_0` RAM lifts `92.6K` occupied decode `17.48 -> 23.82 tok/s` (`+36.3%`) and passes exact `114,699`-token 3-needle recall (`21.38 tok/s`, `5,563 MiB` VRAM).
+3. **Cyclic Belady Lookahead (`P7`, `PROTECT_AHEAD=8`):** Two-pass eviction in `pick_vram_victim` protects upcoming layers `(L+1..L+8) mod 40` from decode eviction, lifting `RUST_1K` cold warmup `29.48 -> 33.48 tok/s` (`+13.6%`).
+4. **Opt-In Prefix Caching (`P8`, `PREFIX=1`):** Cuts `TOOL_CALLING` TTFT `43.9x` (`5.80s -> 0.132s`, `50.5x` less SSD) and `VERBATIM_EDIT` TTFT `1,400x` (`5.60s -> 0.004s`), trading `~128 MiB` VRAM; kept opt-in.
+5. **Skip-Sync on RAM-Only Batches (`P14`):** Skips `cudaEventSynchronize(stage_ev)` when all missed experts in a batch already reside in `HostExpertStore` RAM (`upload` `17.90 -> 17.56 ms/tok`).
 
-1. **41-layer weighted ClassLRU + S3-FIFO (`252537d` → `8d2b5f8`):** Allocates VRAM cache slots proportionally to empirical per-layer miss weights (`LLAMA_MOE_CACHE_WEIGHTS`), combines verify-batch hit weighting with S3-FIFO cold demotion, and uses pinned IDs D2H (`-10.5%` MoE PCIe traffic, `90.33%` hit rate at `62.17 MB/cyc`).
-2. **Heat-profile warm-start (`19b4570`):** `LLAMA_MOE_PROFILE_LOAD` pre-populates the VRAM cache on boot from `profiles/slim2_40x256_heat.prof` (`1,745,696` recorded selections), removing the cold-cache ramp.
-3. **Cross-layer future-cone eviction protection (`L2-A`, `f228a58`):** Even though global QSA attention has infinite causal range ($v_{\text{LR}} = \infty$), residual streams across adjacent MoE layers (`l → l+1`) are smooth enough that router activations at layer `l` carry strong predictive mutual information about layer `l+1`. `LLAMA_LIGHTCONE_MOE=1` maintains an online fixed-width `(l-1, e_prev) → top-8 (e_next, EMA score)` table (`~656 KiB` host RAM, `0` VRAM, `0.96` decay) and scales the victim age score of predicted next-layer experts by `0.25×` (`LLAMA_LIGHTCONE_MOE_PIN_SCALE`).
+## 4. Exact vs. Approximate Compute Tracks (`P5, P13`)
 
-Protecting an already-resident expert does not itself issue a PCIe fetch; eviction policy is intended to preserve the routed computation. However, `L2-A` is workload-dependent. The archived comparison gives:
+### Exact Track (`q4km-lossless`, `COLD_CAP=0`) — P13 Parallel CPU+GPU Split
 
-| Workload (`Slim2 + MTP`, `mc2560`) | `L2-A` OFF | `L2-A` ON | Delta |
-| :--- | :---: | :---: | :---: |
-| `rust_2k` @ 0K | `60.220 tok/s` | **`62.088 tok/s`** | **`+3.10%`** |
-| `reasoning` @ 0K | `54.198 tok/s` | **`55.290 tok/s`** | **`+2.01%`** |
-| `tool_calling` @ 0K | `56.490 tok/s` | **`58.459 tok/s`** | **`+3.49%`** |
-| `rust_2k` @ 32K spilled | `43.983 tok/s` | **`47.860 tok/s`** | **`+8.81%`** |
-| `code_edit` @ 0K | `59.694 tok/s` | `58.271 tok/s` | `-2.38%` |
+With `k=8` unpruned, `~155` experts miss VRAM per token. Running 100% on GPU saturates PCIe (`260.7 MiB/tok`, `10.40 tok/s`) while leaving the 12-thread AVX-VNNI CPU idle. Sending all misses to CPU starves PCIe (`11.27 tok/s`).
 
-In controlled A/B runs (`rust_2k`), `L2-A` cut PCIe traffic from `114.80 → 107.44 MB/cyc` (`-6.4%`) and raised hit rate from `82.19% → 83.28%` at `+0 MiB` VRAM.
+**P13 (`TINTERO_QWEN4_CPU_SPLIT_PCT=80`)** splits decode misses concurrently:
+- **CPU AVX-VNNI (`moe_cpu_avx.cpp`, `schedule(guided, 16)` for Alder Lake P+E cores):** Evaluates up to `80%` of unique misses, strictly preferring **RAM-resident, single-token cold experts** (zero NVMe stall, worst PCIe amortization, zero VRAM eviction).
+- **GPU PCIe (`copy_stream`):** Asynchronously DMA-uploads multi-token shared, hot, and disk-cold experts in parallel with GPU hit-expert compute and CPU AVX-VNNI.
 
-## 2. Representational Alignment in Speculative Decoding
+Result on `8G RAM` (`0 MiB` swap): **`10.40 -> 17.77 tok/s` (`+70.9%` lossless)**, VRAM hit `24.9% -> 37.4%`, PCIe upload **`260.7 -> 51.0 MiB/tok` (`5.1x` less)**. On Approx (`1–2` misses/layer), OpenMP wakeup outweighs 1-expert DMA, so `q4km-dflash2` keeps `CPU_MOE=0`.
 
-Speculative decoding amortizes the fixed `~27–33 ms` PCIe MoE transfer across multiple committed tokens per verification step, making **mean accepted draft length (`dl`)** a direct multiplier on bus efficiency.
+### Approximate Track (`q4km-dflash2`) — Layer-Wise Cold Budgets (`P5`)
 
-### 2.1 The 3-Line Post-PLE Hidden-State Fix (`80938ab`)
+Cache-dependent cold pruning alters the MoE sum `y = sum_i w_i E_i(h)` by dropping cold misses beyond a per-layer cap and L2-RMS renormalizing the surviving weights. Uniform `COLD_CAP=3` broke tool calling (`8/10`, `tool/weather_paris FAIL`). Protecting outer layers `[2..6)` and `[34..38)` at `COLD_CAP=4` while capping middle layers `[6..34)` at `COLD_MID_CAP=3` restores `9/10` quality (`tool/weather_paris PASS`, `6/6` needles, continuation PPL `1.518` vs `1.441` Exact) at `2.5–3.3x` speedup.
 
-In `engines/llama.cpp/src/models/qwen4exp.cpp`, the target model originally tapped `hc_stream_mean(ctx0, res_hc)` **before** Per-Layer Embeddings (PLE) and Hyper-Connection attention mixing to feed the DFlash2 drafter. Because DFlash2 was trained on post-PLE states, pre-PLE features systematically misaligned its conditioning.
+## 5. Speculative Economics (`P4, P9, P11, P12`)
 
-Moving those 3 lines to tap `attn_mix.cur` **after** PLE nearly doubled DFlash2 mean accepted length (**`2.21 → 4.14`**) and lifted sustained `rust_2k` throughput by **`+36.7%`** (`51.49 → 70.37 tok/s`).
+- **Why longer drafts lose on 6 GB VRAM:** In `DRAFT_N` ablation, `DRAFT_N=3` beat stock `DRAFT_N=7` by **`+74.9%`** on Rust (`31.77` vs `18.16 tok/s`) because rejected speculative tokens still trigger MoE expert fetches that thrash the 843-slot VRAM cache (`55.4%` vs `72.4%` hit, `35.2` vs `17.7 GiB` PCIe).
+- **`sm_86` DFlash2 Fusion (`P9`):** Fused `add_rmsnorm_rows_kernel` + shared-activation `Q8_1` quantization cuts `30` kernel launches/draft step.
+- **Cost-Aware Draft Depth (`P11`, `COST_DRAFT=1`):** Online EWMA controller selects `D* = argmax_D (committed / cycle_ms)` instead of optimizing acceptance rate alone.
+- **Zero-Cost Suffix-Copy Drafter (`P12`, `COPY_DRAFT=1`):** Matches `5–6`-token suffixes from recent context in `0.00 ms` with an 8-round cooldown on `<2` accepts (100% lossless via `verify+keep`), lifting `VERBATIM_EDIT` to a `43.67 tok/s` 5-trial median (`47.13 tok/s` peak).
 
-### 2.2 Dynamic Context Draft Vocabulary (`b3c29b5`) & EcoSpec
+## 6. Falsified Hypotheses
 
-Static draft-vocabulary truncation (`32K`) shrank the draft LM-head read footprint but dropped rare identifiers, EOS, and `</think>` tokens. Replacing it with a **`32K + 1,024` dynamic context vocabulary** (`LLAMA_DFLASH2_VOCAB=32768`, `LLAMA_DFLASH2_DYN_ROWS=1024`) harvests up to `1,024` live tokens from the active prompt and generation stream, lifting `rust_2k` by `+4.0%` and `code_edit` by `+2.0%` while freeing `16 MiB` VRAM (`70.37` mean / `71.43` peak tok/s at `5,357 MiB` VRAM).
-
-Online cost-aware speculation (`LLAMA_ECOSPEC=1`) picks $k^* = \arg\max_k \mathbb{E}[\text{committed}(k)] / (T_0 + k \cdot c_{\text{tok}})$ per step, paired with a `0.01 ms` suffix-match copy fast path (`LLAMA_HYBRID_COPY=1`) for repetitive code edits (`85.18 tok/s` peak).
-
-### 2.3 Native MTP vs. DFlash2
-
-Native MTP (`shared-Q4_0` / `shared-Q2_K`, `n-max 2`) shares target I/O and reaches `63.64` / `63.83 tok/s` (`59.89` warm 5-trial median) with `77–84%` acceptance. Capping MTP's context window via `LLAMA_MTP_N_CTX=8192` (`47adbf8`) reclaims **`330 MiB` VRAM**, allowing `mtp-l2a` to bump `--moe-cache-mib` to `2,816 MiB` (`59.96 / 58.48 tok/s` with `401 MiB` VRAM headroom).
-
-## 3. Three-Tier Memory Hierarchy & Deep-Spill Fidelity
-
-Static `256K` KV allocation starves the GPU MoE cache and OOMs on `6 GB`. Instead, QSA KV cache is tiered across three levels:
-
-| Tier | Medium | Role & Budget |
-| :--- | :--- | :--- |
-| **Tier 0** | GPU VRAM | `LLAMA_KV_RESIDENT=16384` keeps the active `16K` QSA KV working set resident alongside GPU `k_stage`/`v_stage` buffers, freeing VRAM for `2,816 MiB` of MoE cache. |
-| **Tier 1** | Host DDR5 | Reclaimable `mmap` + `32 MiB` pinned staging ring. Under `DEV_MODE=1` (cgroup v2 cap), `RssAnon` peaks at `1,429.83 MiB <= 2,048 MiB`. The archived soak nevertheless records swap growth from 199.24 to 1343.62 MiB and minimum system available RAM of 1001.93 MiB; anonymous RSS is not total memory use. |
-| **Tier 2** | NVMe SSD (`btrfs nodatacow`) | `LLAMA_KV_SPILL_DIR` spills cold QSA pages (`720–1,440 MiB`) via `MAP_SHARED` (auto-`unlink()` on exit), while the `20.5B` Engram table streams lazily via `mmap`. |
-
-### 32K soak and 192K overflow masking
-
-- **32K continuous soak (`f228a58`):** Across `32,768` continuous tokens (`663.07 s`, `DEV_MODE=1`), crossing the `16K` spill threshold showed no observed median throughput cliff: pre-16K median **`49.45 tok/s`** → post-16K spilled median **`49.79 tok/s`** (`49.495 tok/s` overall, `0 MiB` post-spill VRAM drift, `0` thermal throttle at `83.6 °C`).
-- **192K deep-spill needle recall (`a233df2`):** At `198K+` occupied tokens, unstaged QSA VRAM pool overflow entries initially leaked unmasked garbage logits into attention, failing needle recall in the archived sweep (`benchmarks/occupied_context_sweep.json`, `198,565` occ, `34.22 tok/s`, `needle_pass=false`). Masking `tail_idxs`, `pool_idxs`, and Tier-0 overflow entries to `-INFINITY` in `engines/llama.cpp/src/llama-kv-tiered.cpp` was reported to recover `192K` (`201,873` occupied tokens) needle recall (`CENTURION-OCC-192K-VORTEX63` **PASS** at `30.23 tok/s` decode / `214.81 tok/s` prefill, `5,561 MiB` VRAM). No matching post-fix machine-readable receipt is present at the audited head. **Limitation:** the reported needle recall recovery after masking unstaged overflow entries to `-INFINITY` does **not** establish full-attention logit or perplexity parity against an unspilled QSA baseline at `>16K` occupied context.
-- **Memory-safety audit (`80938ab`):** Fixed a static `cudaMalloc` UAF/leak in `gated_delta_net.cu`, constructor-throw FD/`mmap` leaks in `llama-kv-tiered.cpp`, a CUDA graph replay `moe_h2d_wait_armed` race, and `move_head(0)` LRU age-masking.
-
-## 4. Cache-aware tail pruning changes the problem
-
-At each MoE layer, unpruned inference loads every routed expert on cache miss. The new `LLAMA_MOE_TAIL_PRUNE=K` mode in [6a513d8](https://github.com/LazyGreed/qwen4-35b-a3b-rtx3050/commit/6a513d89410ea0c40ccac79f3e6f742023f3f336) retains the top K routed experts plus cached tail hits, and redirects cold tail misses to zero slots. It therefore saves transfers by changing the computation, not by reproducing it more efficiently.
-
-For a mixture output $y = \sum_i w_i E_i(h)$, the omitted contribution is $\Delta y = \sum_{i \in D} w_i E_i(h)$ for the dropped cold-tail set $D$, before any other routing or normalization changes. Small router weights alone do not certify a small final logit error. A 10-case smoke pass cannot establish equivalence.
-
-Reported Slim2 stock versus prune-3: edit 86.36 → 102.77 TPS, traffic 136.39 → 26.67 MB/cycle, PPL 1.751 → 1.813. At the aggressive UD-IQ1_M k=4/prune-2 point: 162.26 TPS edit, 12.53 MB/cycle, math/tool failures. These measurements are historical notes, not raw receipts; see the [full frontier](benchmarking.md#experimental-tail-pruning).
-
-The new hypothesis: as traffic shrinks, graph splits/host synchronization become more important. Profile and ablate GPU-side hit checks and graph fusion before attributing a speed ceiling to either one. Do not use pruning as the unqualified default.
-
-## 5. Negative results (what failed and why)
-
-Negative results constrain the design space as strongly as wins. These are historical experiment notes from the project; not every entry has a matching committed raw receipt. Preserve the negative outcomes, but treat causal explanations as hypotheses unless supported by a controlled ablation.
-
-| Experiment | Measured Outcome | Root Cause |
-| :--- | :--- | :--- |
-| **`L1` Dynamic Spec Depth** (`n_max ∈ {1..4}`) | Regressed at `n_max=4` (`57.45 / 57.83` vs `58.42 / 61.53`); mixed at `n_max=3` (`60.50 / 60.01`) | Clamping `n_max` to `1` cut committed tokens per cycle faster than the `~13 MB/cyc` PCIe reduction paid back; fixed `n_max=2` MTP already sits near the amortization optimum. |
-| **`L2-B/C` Proactive MoE H2D Prefetch** | `63.39 / 61.04` (`K=2, MC=2.0`) and `59.39 / 61.80` (`MC=12.0`); `mb/cyc` jumped `107.4 → 129.9` | `21.6%–27.1%` prediction precision wasted ~73–78% of speculative PCIe bandwidth. Removed from `llama-moe-cache.cpp`. |
-| **`L3` 1-Layer-Ahead Async KV Prefetch** | `+8.4%` at 35K (`49.69`) but **`-6.5%` at 65K** (`46.82 → 43.80`), `+22–24 MiB` VRAM | 65K decode had `34,120` raw KV misses (`~1.1 ms/stage` H2D) vs `133,568` `posix_madvise` neighbor blocks (~4× wasted readahead) and disrupted contiguous-run coalescing. |
-| **`IQ2_S` `mmq-few.cu` Tensor Core Kernel** | `+15–44%` kernel microbenchmark, **flat end-to-end** | Compute gains are completely hidden behind `21.7–32.5 ms` PCIe `sync_wait`. |
-| **Static / Adaptive MoE Reweighting** | Did not beat calibrated 41-float `LLAMA_MOE_CACHE_WEIGHTS` | Static empirical miss weights already capture steady-state layer skew. |
-| **P-Core Thread Affinity & CPU Token-Sort** | No decode speedup on `i5-12450HX` | Host scheduling and CPU MoE sorting are off the critical path when `cpu-share=0`. |
-| **MoE Scratch Slots** | No net TPS gain + extra complexity | Extra slot indirection did not reduce PCIe `mb/cyc`. |
-| **FlashHead Sparse LM Head** (`4.95 MiB`) | Shaved `~0.60 ms` sync (`+1.44 tok/s` `code_edit`), regressed dense `rust_2k` | Ceiling too small to justify dense-coding accuracy loss. |
-| **`-ctk/-ctv iq4_nl`** | Saved `110 MiB` VRAM, slashed decode `50.09 → 27.58 tok/s` | Dequantization overhead destroys attention throughput; keep `q4_0`. |
-| **Kinetic CUDA Port** | Missing Qwen4 HC, QSA, and multi-stream MTP on CUDA | `engines/llama.cpp` remains unblocked; `engines/kinetic/` removed. |
-
-## 6. Open directions
-
-- **Layer-wise sensitivity-aware quantization (`L4`, deferred):** Profiling `Slim2` (`9,612 MiB` MoE, `86.40 MiB/cyc`) showed an inverted bit-allocation relative to PCIe streaming: early layers (`L00–L05`, `90.2%–98.1%` cached, highest perturbation amplification) are quantized down to `IQ1_S`/`IQ1_M`, while late miss-heavy layers (`L20`, `L32–L33`, `L35–L39`, `L39` alone burning `5.95 MiB/cyc` at `74.48%` hit) are bloated with `IQ3_S` (`274–330 MiB/lyr`). Rebalancing bits toward hot early layers and compressing cold late experts projects a `-22.5%` to `-39.8%` PCIe traffic reduction once full `Q8_0`/`BF16` source weights and a matching `.imatrix` are available for quality-gated requantization.
-- **Ampere `sm_86` kernel fusion:** Fusing 4-stream rank-256 hyper-connections, GDN updates, and `IQ2_S` dequantization only if future cache/quant reductions shift the bottleneck off PCIe `sync_wait`.
-
-## 7. Falsifiable next experiments
-
-| Hypothesis | Control and acceptance criterion |
-|---|---|
-| Cache-aware pruning is useful | Same checkpoint, prompt, seed, residency and draft configuration; compare exact output/logits, task correctness and PPL, then Pareto frontier across k/prune settings. |
-| Graph splits dominate the low-traffic regime | Capture per-cycle H2D bytes and CUDA timeline; matched no-prune/prune runs with and without graph optimization. No quality regression for the graph-only change. |
-| Deep spill is correct | Post-fix receipt with multiple needle positions, full-reference logit checks where feasible, 512/2K decode and capacity/headroom constraints. |
-| L4 improves the trade-off | Matched checkpoint provenance, calibration and sensitivity experiments, held-out quality gate before full-system benchmark. |
+| Hypothesis | Result on Silicon | Disposition |
+|---|---|---|
+| Smaller RAM/VRAM caps reduce pressure (`Exp #3`) | `4G` `22.02` < `6G` `27.14` < `8G` `31.26`; `VRAM_RES=1024M` `23.97` | **Killed** ([`exp3_ram_vram_sweep.json`](../benchmarks/exp3_ram_vram_sweep.json)) |
+| `HOST_CACHE_MIB=10240` safe default | `+45.9%` cold 1-workload, but `945 MiB` `VmSwap` on 5-trial suite (`SUSTAINED_2K` `11.96 -> 6.32`) | **Reverted to `8192 MiB`** |
+| `BYPASS_VERIFY=1` avoids verify cache pollution | `31.6 tok/s` (`68.5%` hit) vs `32.1 tok/s` (`72.4%` hit) when `0` | **Disabled by default** |
+| `DFlash2 Q4_0` frees VRAM for more speed | `35.59 tok/s` vs `Q8_0` `42.05 tok/s` (lower acceptance + scalar GEMV) | **Kept `Q8_0`** |
+| Uniform `COLD_CAP=3` or `COLD_MASS=0.85` | Failed `tool/weather_paris` (`8/10`) / math (`6.08 tok/s`) | **Rejected** (`P5` outer-layer protection used) |
+| `moe_cpu_avx` row-tiled Phase 3 (`P14`) | `1.40x` faster inside L3, but `38.89 -> 43.75 ms/tok` in 40-layer DRAM streaming | **Reverted to P13** ([`p14_avx_superkernel.json`](../benchmarks/p14_avx_superkernel.json)) |
+| `COPY_DRAFT` `mlen >= 3` | False-fired on Rust syntax (`let mut `, `-> Result<`), dropping `RUST_1K` to `30.41` | **Tightened to `mlen in {5, 6}` + cooldown** |

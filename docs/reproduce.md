@@ -1,31 +1,38 @@
-# Reproducing the RTX 3050 6 GB `Qwen4-35B-A3B-Cyber` Setup
+# Reproduction Guide
 
-Target machine: `NVIDIA GeForce RTX 3050 Laptop 6 GB` (`sm_86`, `5,826 MiB` usable VRAM), `Intel Core i5-12450HX` (`AVX2` + `AVX-VNNI`, `12` threads), `19.2 GiB DDR5`, dual `NVMe` (`nvme0n1` + `nvme1n1`), CUDA 13.5.
+Target hardware: `RTX 3050 Laptop 6 GB` (`sm_86`, `5,826 MiB` usable VRAM), `Intel Core i5-12450HX` (`AVX-VNNI`, `12` threads), `19.2 GiB DDR5`, NVMe, CUDA `13.5`.
 
-## 1. Build the Stripped `tintero` Engine (`sm_86` + `AVX-VNNI`)
+## 1. Build & Download
 
 ```bash
-./scripts/build.sh
+./scripts/build.sh                  # Compiles engines/tintero/build/tintero (sm_86 + AVX-VNNI)
+./scripts/download.sh Q4_K_M        # Primary 30.63 GiB GGUF + DFlash2 Q8_0 (rev 2632aa1e...)
+# ./scripts/download.sh IQ4_XS      # Optional 29.70 GiB fallback
 ```
 
-This configures and compiles `engines/tintero/build/tintero` with `-DCMAKE_CUDA_ARCHITECTURES=86-real` and `-mavx2 -mfma -mf16c -mavxvnni` for `ik2_cpu_deep.cpp`.
+## 2. Launch Profiles (`131,072` Context, `16,384` Max Gen)
 
-## 2. Download Pinned Model Weights
+| Profile | Command | Description |
+|---|---|---|
+| **Approx Default** | `./scripts/launch.sh q4km-dflash2` | `Q4_K_M` + DFlash2 `Q8_0`, `COLD_CAP=4`, `COLD_MID_CAP=3 [6..34)`, `KV_GPU_LAYERS=4`, `PROTECT_AHEAD=8`, `COST_DRAFT=1`, `COPY_DRAFT=1`, `HOST_CACHE_MIB=8192` |
+| **Exact Lossless** | `./scripts/launch.sh q4km-lossless` | Unpruned `k=8` (`COLD_CAP=0`) + **P13** (`CPU_MOE=1`, `CPU_SPLIT_PCT=80`), `HOST_CACHE_MIB=8192` |
+| **No Speculation** | `./scripts/launch.sh q4km-base` | Unpruned `k=8`, `M=1`, no drafter |
+| **IQ4_XS Fallback** | `./scripts/launch.sh iq4xs-dflash2` | `IQ4_XS` with Approx default settings |
 
+Optional prefix caching (faster multi-turn/repeated prompts, `~128 MiB` VRAM):
 ```bash
-./scripts/download.sh Q4_K_M   # 30.63 GiB, rev 2632aa1e9d49e6f005868d53ce26115cf102750d
+TINTERO_QWEN4_PREFIX=1 ./scripts/launch.sh q4km-dflash2
 ```
 
-Fallback (only if `Q4_K_M` memory or sustained TPS is unacceptable):
+## 3. Benchmarks & Quality Gates
 
 ```bash
-./scripts/download.sh IQ4_XS   # 29.70 GiB, rev 2632aa1e9d49e6f005868d53ce26115cf102750d
-```
+# Strict 7-workload suite (rustc, Python AST, DAG 14+8, split prefill/decode SSD I/O)
+.venv/bin/python scripts/bench_workloads.py --url http://127.0.0.1:8080 --trials 5 --warmup-trials 1
 
-## 3. Launch & Benchmark (Frozen 131,072 Context / 16,384 Max Gen)
+# Tokenizer-exact 114,688-token 3-needle diverse-filler 128K test
+.venv/bin/python scripts/bench_128k_exact.py --url http://127.0.0.1:8080 --prompt-tokens 114688 --max-tokens 256
 
-```bash
-./scripts/launch.sh q4km-dflash2
-python3 scripts/bench_cyber_occ.py --url http://127.0.0.1:8080
-python3 scripts/quality_check.py --url http://127.0.0.1:8080 --no-thinking
+# 10-case quality + native logprobs perplexity gate
+.venv/bin/python scripts/quality_check.py --url http://127.0.0.1:8080 --no-thinking
 ```
