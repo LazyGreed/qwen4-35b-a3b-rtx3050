@@ -8264,6 +8264,7 @@ struct GpuModel::Impl {
     float cold_mass = 0.0f;
     int cold_first_layer = 2;
     int cold_last_pad = 2;
+    int protect_ahead = 8;
     long cold_pruned_experts = 0;
     long cold_total_experts = 0;
 
@@ -8554,6 +8555,7 @@ struct GpuModel::Impl {
         if (const char* v = std::getenv("TINTERO_QWEN4_COLD_MID_END")) cold_mid_end = std::max(0, std::atoi(v));
         if (const char* v = std::getenv("TINTERO_QWEN4_COLD_FIRST_LAYER")) cold_first_layer = std::max(0, std::atoi(v));
         if (const char* v = std::getenv("TINTERO_QWEN4_COLD_LAST_PAD")) cold_last_pad = std::max(0, std::atoi(v));
+        if (const char* v = std::getenv("TINTERO_QWEN4_PROTECT_AHEAD")) protect_ahead = std::clamp(std::atoi(v), 0, std::max(0, n_layers - 1));
         if (kv_host) {
             if (const char* v = std::getenv("TINTERO_QWEN4_KV_GPU_LAYERS")) kv_gpu_layers = std::clamp(std::atoi(v), 0, n_attn);
         }
@@ -9104,6 +9106,9 @@ struct GpuModel::Impl {
         if (cold_cap > 0 || cold_mid_cap > 0 || cold_min > 0 || cold_mass > 0.0f) {
             std::fprintf(stderr, "tintero: Qwen4 cold pruning: cap=%d mid_cap=%d [%d..%d) first=%d last_pad=%d min=%d mass=%.2f\n",
                          cold_cap, cold_mid_cap, cold_mid_start, cold_mid_end, cold_first_layer, cold_last_pad, cold_min, cold_mass);
+        }
+        if (protect_ahead > 0) {
+            std::fprintf(stderr, "tintero: Qwen4 VRAM cross-layer protection: protect_ahead=%d layers\n", protect_ahead);
         }
 
         reset();
@@ -12061,15 +12066,26 @@ struct GpuModel::Impl {
                 }
             }
             static constexpr uint16_t kThresholds[8] = {0, 16, 32, 64, 128, 256, 384, 512};
-            for (int b = 0; b < 8; ++b) {
-                if (cache.coop_tier && P.score_buckets[b] == 0) continue;
-                const uint16_t thresh = kThresholds[b];
-                for (int step = 0; step < nrows; ++step) {
-                    const int r = P.hand;
-                    P.hand = base + ((r - base + 1) % nrows);
-                    if (P.owner[r] < 0) return r;
-                    if (P.stamp[r] == cur_call) continue;
-                    if (P.score[r] <= thresh) return r;
+            const int n_passes = (protect_ahead > 0 && n_layers > 1) ? 2 : 1;
+            for (int pass = 0; pass < n_passes; ++pass) {
+                const bool enforce_protect = (pass == 0 && protect_ahead > 0 && n_layers > 1);
+                for (int b = 0; b < 8; ++b) {
+                    if (cache.coop_tier && P.score_buckets[b] == 0) continue;
+                    const uint16_t thresh = kThresholds[b];
+                    for (int step = 0; step < nrows; ++step) {
+                        const int r = P.hand;
+                        P.hand = base + ((r - base + 1) % nrows);
+                        if (P.owner[r] < 0) return r;
+                        if (P.stamp[r] == cur_call) continue;
+                        if (P.score[r] <= thresh) {
+                            if (enforce_protect) {
+                                const int ol = P.owner[r] / n_experts;
+                                const int dist = (ol - cur_layer + n_layers) % n_layers;
+                                if (dist >= 1 && dist <= protect_ahead) continue;
+                            }
+                            return r;
+                        }
+                    }
                 }
             }
         }
