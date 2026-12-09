@@ -90,7 +90,7 @@ All nine priorities from the memory-hierarchy & adaptive-speculation roadmap are
 
 ## P11 + P12, Strict Section-6 Benchmark Audit & Exact `114.7K` Multi-Needle (`c433e52`)
 
-- **P11 (`TINTERO_QWEN4_COST_DRAFT=1`) & P12 (`TINTERO_QWEN4_COPY_DRAFT=1`):** Online EWMA cost-aware draft depth controller ($D^* = \arg\max_D \text{committed}/\text{cycle\_ms}$) + `0.00 ms` `5–6`-token suffix-copy drafter with 8-round cooldown on `<2` accepts (100% lossless via `verify+keep` in `engines/tintero/src/qwen4/protocol.cpp`).
+- **P11 (`TINTERO_QWEN4_COST_DRAFT=1`) & P12 (`TINTERO_QWEN4_COPY_DRAFT=1`):** Online EWMA cost-aware draft depth controller (`D* = argmax_D (committed / cycle_ms)`) + `0.00 ms` `5–6`-token suffix-copy drafter with 8-round cooldown on `<2` accepts (100% lossless via `verify+keep` in `engines/tintero/src/qwen4/protocol.cpp`).
 - **Strict Section-6 Validators (`scripts/bench_workloads.py`):** Real `rustc --edition 2021 --test` compilation on `RUST_1K`, Python `ast.parse` on code workloads, strict DAG `(a) 14 (0->1->3->4->5)` + `(b) 8` verification on `REASONING_4K`, hard failure on missing `usage.completion_tokens`, and split `prefill_ssd_mb` vs `decode_ssd_mb`.
 - **Exact `128K` Contract Multi-Needle (`scripts/bench_128k_exact.py`, [`benchmarks/cyber_q4km_128k_exact_p11_p12.json`](benchmarks/cyber_q4km_128k_exact_p11_p12.json)):**
   - `server_prompt_tokens = 114,699` (`114,688 + 16,384 = 131,072` contract) using completely non-repetitive 10-domain technical filler + 3 distinct vault keys at `10% / 50% / 90%` depth.
@@ -103,7 +103,7 @@ All nine priorities from the memory-hierarchy & adaptive-speculation roadmap are
   - **`AGENTIC_REAL`:** **`28.86 tok/s`** (`e2e 20.62`, `5/5` tool+AST PASS) / `11.18 tok/s` Exact (`5/5` PASS).
   - **`TOOL_CALLING`:** **`28.09 tok/s`** (`5/5` PASS) / `8.03 tok/s` Exact (`5/5` PASS).
   - **`SUSTAINED_2K`:** **`31.52 tok/s`** (`5/5` PASS) / `6.32 tok/s` Exact (`5/5` PASS, swap-throttled at `947 MiB`).
-  - **`RUST_1K` (`36.28` / `12.79`) & `CODE_EDIT_1K` (`29.90` / `12.15`):** `0/5` under strict compile/AST because `max_tokens=1024` truncated outputs before the closing ` ``` ` fence (proving `1024` tokens is too short for full compiling Rust+tests / Python+pytest suites).
+  - **`RUST_1K` (`36.28` / `12.79`) & `CODE_EDIT_1K` (`29.90` / `12.15`):** `0/5` under strict compile/AST because `max_tokens=1024` truncated outputs before the closing code fence (`max_tokens` subsequently bumped to `2048` in `scripts/bench_workloads.py`).
 
 ## P13 — Concurrent Split CPU-RAM + GPU-PCIe MoE Miss Dispatch (100% Lossless)
 
@@ -111,8 +111,15 @@ All nine priorities from the memory-hierarchy & adaptive-speculation roadmap are
   - `TINTERO_QWEN4_CPU_SPLIT_PCT` (`0..100`, default `80` in `q4km-lossless`, `0` in `q4km-dflash2`): concurrently splits decode misses between **GPU PCIe H2D DMA** (multi-token shared / hot / disk-cold experts) and **12-thread AVX-VNNI CPU** (single-token RAM-resident cold experts, skipping `stage_ev` GPU sync when all CPU experts are in RAM), overlapping DDR5 (`32 GB/s`) with PCIe DMA + GPU VRAM-hit compute simultaneously.
   - Switched `moe_cpu_avx.cpp` OpenMP loops from `schedule(static)` to `schedule(guided, 16)` to eliminate Alder Lake P+E core barrier stalls.
 - **Measured Sweep (`HOST_CACHE_MIB=8192`, `RUST` 192-tok greedy, [`benchmarks/p13_cpu_gpu_split_sweep.json`](benchmarks/p13_cpu_gpu_split_sweep.json)):**
-  - **Exact (`COLD_CAP=0`):** `GPU_0` `10.40 tok/s` (`24.9%` VRAM hit, `260.7 MiB/tok` PCIe) -> `SPLIT_35` `12.16` -> `SPLIT_50` `14.76` -> `SPLIT_65` `15.16` -> **`SPLIT_80` `17.77 tok/s` (`+70.9%` lossless, `37.4%` VRAM hit, `50.97 MiB/tok` = `5.1x` less PCIe, TTFT `0.84s -> 0.60s`)**.
   - **Approx (`COLD_CAP=4, MID=3`):** `GPU_0` `30.76 tok/s` vs `SPLIT_50` `28.26 tok/s` (kept `CPU_MOE=0` on `q4km-dflash2` since pruned layers have only 1–2 misses/layer where OpenMP wakeup outweighs 1-expert DMA).
+
+| `CPU_SPLIT_PCT` (Exact `CAP=0`, `8G RAM`) | Warm Decode | VRAM Hit | PCIe Upload | TTFT |
+|---|---:|---:|---:|---:|
+| `0` (GPU only) | 10.40 tok/s | 24.9% | 260.7 MiB/tok | 0.84s |
+| `35` | 12.16 tok/s | 30.4% | 165.9 MiB/tok | 0.87s |
+| `50` | 14.76 tok/s | 35.9% | 114.1 MiB/tok | 0.85s |
+| `65` | 15.16 tok/s | 28.0% | 81.9 MiB/tok | 0.83s |
+| **`80` (default in `q4km-lossless`)** | **17.77 tok/s (+70.9%)** | **37.4%** | **51.0 MiB/tok (5.1x less)** | **0.60s** |
 
 ## P14 — Skip-Sync on RAM-Only GPU Batches & CPU AVX-VNNI Kernel Ceiling (Preserved Negative)
 
