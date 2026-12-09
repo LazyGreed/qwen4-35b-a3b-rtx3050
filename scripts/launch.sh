@@ -16,10 +16,16 @@ HOST=${HOST:-127.0.0.1}
 CTX=${CTX:-131072}
 TINTERO_BIN="$TINTERO_BUILD/tintero"
 DF2_MODEL=${DFLASH2_MODEL:-$MODELS/DFlash2/dflash2-Qwen4-35B-A3B-Q8_0.gguf}
+PM9A1_Q4KM="/home/k/.cache/qwen4/models/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf"
+if [ -f "$PM9A1_Q4KM" ]; then
+  DEFAULT_Q4KM="$PM9A1_Q4KM"
+else
+  DEFAULT_Q4KM="$MODELS/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf"
+fi
 
 case "$PROFILE" in
   q4km-dflash2)
-    M=${MODEL:-$MODELS/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf}
+    M=${MODEL:-$DEFAULT_Q4KM}
     DRAFT_ARGS=( --draft "$DF2_MODEL" )
     export TINTERO_QWEN4_COLD_CAP=${TINTERO_QWEN4_COLD_CAP:-4}
     export TINTERO_QWEN4_COLD_MID_CAP=${TINTERO_QWEN4_COLD_MID_CAP:-3}
@@ -28,7 +34,7 @@ case "$PROFILE" in
     export TINTERO_QWEN4_KV_GPU_LAYERS=${TINTERO_QWEN4_KV_GPU_LAYERS:-4}
     ;;
   q4km-lossless)
-    M=${MODEL:-$MODELS/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf}
+    M=${MODEL:-$DEFAULT_Q4KM}
     DRAFT_ARGS=( --draft "$DF2_MODEL" )
     export TINTERO_QWEN4_COLD_CAP=0
     export TINTERO_QWEN4_COLD_MID_CAP=0
@@ -37,7 +43,7 @@ case "$PROFILE" in
     export TINTERO_QWEN4_CPU_SPLIT_PCT=${TINTERO_QWEN4_CPU_SPLIT_PCT:-80}
     ;;
   q4km-base)
-    M=${MODEL:-$MODELS/Cyber-Q4_K_M/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf}
+    M=${MODEL:-$DEFAULT_Q4KM}
     DRAFT_ARGS=()
     export TINTERO_QWEN4_MTP=0
     export TINTERO_QWEN4_COLD_CAP=${TINTERO_QWEN4_COLD_CAP:-0}
