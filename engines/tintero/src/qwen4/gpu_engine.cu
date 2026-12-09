@@ -5543,7 +5543,7 @@ __global__ void update_row_of_inline_kernel(int* __restrict__ d_row_of, InlineRo
 }
 
 struct BypassClears {
-    int keys[16];
+    int keys[32];
     int count = 0;
 };
 
@@ -11183,7 +11183,8 @@ struct GpuModel::Impl {
             bool cpu_used = false;
             tick(kMoe, M);
             const bool has_misses = cache_routed_experts(
-                L, M, cold_prune, (M == 1) ? &used_bypass_bank : nullptr, (M == 1) ? &bypass_clears : nullptr,
+                L, M, cold_prune, (M == 1 || (M <= kSmallBatch && cache.bypass_verify)) ? &used_bypass_bank : nullptr,
+                (M == 1 || (M <= kSmallBatch && cache.bypass_verify)) ? &bypass_clears : nullptr,
                 use_cpu_moe, &cpu_used);
             tick(kExpertUpload, M);
 
@@ -11237,8 +11238,9 @@ struct GpuModel::Impl {
         BypassClears bypass_clears;
         if (use_cache) {
             tick(kMoe, M);
-            cache_routed_experts(L, M, cold_prune, (M == 1 && !graph_mode) ? &used_bypass_bank : nullptr,
-                                 (M == 1 && !graph_mode) ? &bypass_clears : nullptr);
+            const bool allow_bp = (M == 1 || (M <= kSmallBatch && cache.bypass_verify)) && !graph_mode;
+            cache_routed_experts(L, M, cold_prune, allow_bp ? &used_bypass_bank : nullptr,
+                                 allow_bp ? &bypass_clears : nullptr);
             tick(kExpertUpload, M);
         }
 
@@ -11423,6 +11425,7 @@ struct GpuModel::Impl {
         }();
         size_t cap_bytes = std::numeric_limits<size_t>::max();   // TINTERO_QWEN4_EXPERT_CACHE_MIB
         bool no_bypass = env_flag("TINTERO_QWEN4_NO_BYPASS");
+        bool bypass_verify = env_flag_default_on("TINTERO_QWEN4_BYPASS_VERIFY");
         bool coop_tier = env_flag_default_on("TINTERO_QWEN4_COOP_TIER");
         int bypass_min_freq = []() {
             const char* v = std::getenv("TINTERO_QWEN4_BYPASS_MIN_FREQ");
@@ -11818,7 +11821,20 @@ struct GpuModel::Impl {
             } else {
                 P.pool.alloc_static(init_pool_bytes);
             }
-            P.bypass_per_bank = (!cache.no_bypass && k_used <= 16 && P.rows >= n_experts + 2 * k_used) ? k_used : 0;
+            int want_bypass = cache.bypass_verify ? std::max(k_used, 16) : k_used;
+            if (const char* v = std::getenv("TINTERO_QWEN4_BYPASS_SLOTS")) {
+                want_bypass = std::clamp(std::atoi(v), 0, 32);
+            }
+            want_bypass = std::min(want_bypass, 32);
+            if (cache.no_bypass || want_bypass <= 0) {
+                P.bypass_per_bank = 0;
+            } else if (P.rows >= n_experts + 2 * want_bypass) {
+                P.bypass_per_bank = want_bypass;
+            } else if (k_used <= 16 && P.rows >= n_experts + 2 * k_used) {
+                P.bypass_per_bank = k_used;
+            } else {
+                P.bypass_per_bank = 0;
+            }
             P.bypass_rows = 2 * P.bypass_per_bank;
             P.free_rows = P.rows - P.bypass_rows;
             P.hand = P.bypass_rows;
@@ -12172,6 +12188,13 @@ struct GpuModel::Impl {
             const int expert = h_route_ids[i];
             const int key = L.id * n_experts + expert;
             if (cache.row_of[key] >= 0) continue;   // hit (Pass 1) or duplicate miss in this batch
+            if (bypass_clears_out && bypass_clears_out->count > 0) {
+                bool dup_bp = false;
+                for (int bi = 0; bi < bypass_clears_out->count; ++bi) {
+                    if (bypass_clears_out->keys[bi] == key) { dup_bp = true; break; }
+                }
+                if (dup_bp) continue;
+            }
             if (is_decode && cache.seen_freq[key] < 255) ++cache.seen_freq[key];
             ++cache.misses;
             if (is_decode) ++cache.decode_misses;
@@ -12187,7 +12210,7 @@ struct GpuModel::Impl {
                 int(cache.seen_freq[key]) >= cpu_promote_thresh && promote_budget > 0) {
                 --promote_budget;
             }
-            const bool use_bypass = (M == 1) && (used_bypass_bank_out != nullptr) && (bypass_clears_out != nullptr) &&
+            const bool use_bypass = (M == 1 || (is_decode && cache.bypass_verify)) && (used_bypass_bank_out != nullptr) && (bypass_clears_out != nullptr) &&
                                     (P.bypass_per_bank > 0) && (P.free_rows == 0) &&
                                     (int(cache.seen_freq[key]) < cache.bypass_min_freq) &&
                                     (bypass_used < P.bypass_per_bank);

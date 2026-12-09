@@ -1,0 +1,72 @@
+[
+  {
+    "name": "draft7_cap4_kvhost",
+    "edit_ct": 256,
+    "edit_tps": 25.97,
+    "rust_ct": 512,
+    "rust_tps": 18.16
+  },
+  {
+    "name": "draft5_cap4_kvhost",
+    "edit_ct": 256,
+    "edit_tps": 25.92,
+    "rust_ct": 512,
+    "rust_tps": 20.78
+  },
+  {
+    "name": "draft4_cap4_kvhost",
+    "edit_ct": 256,
+    "edit_tps": 25.36,
+    "rust_ct": 512,
+    "rust_tps": 26.69
+  },
+  {
+    "name": "draft3_cap4_kvhost",
+    "edit_ct": 256,
+    "edit_tps": 25.82,
+    "rust_ct": 512,
+    "rust_tps": 31.77
+  },
+  {
+    "name": "draft5_cap3_kvhost",
+    "edit_ct": 256,
+    "edit_tps": 33.2,
+    "rust_ct": 512,
+    "rust_tps": 24.76
+  },
+  {
+    "name": "draft7_cap4_kvgpu",
+    "edit_ct": 256,
+    "edit_tps": 21.01,
+    "rust_ct": 512,
+    "rust_tps": 21.71
+  },
+  {
+    "name": "draft2_cap4_kvhost",
+    "edit_ct": 256,
+    "edit_tps": 24.1,
+    "rust_ct": 512,
+    "rust_tps": 24.12
+  },
+  {
+    "name": "draft1_cap4_kvhost",
+    "edit_ct": 256,
+    "edit_tps": 23.84,
+    "rust_ct": 512,
+    "rust_tps": 26.66
+  },
+  {
+    "name": "draft3_cap3_kvhost",
+    "edit_ct": 256,
+    "edit_tps": 33.44,
+    "rust_ct": 512,
+    "rust_tps": 27.79
+  },
+  {
+    "name": "draft2_cap3_kvhost",
+    "edit_ct": 256,
+    "edit_tps": 28.77,
+    "rust_ct": 512,
+    "rust_tps": 32.76
+  }
+]

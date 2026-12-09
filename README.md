@@ -47,7 +47,14 @@ Prior `llama.cpp` `Slim2` / `UD-IQ1_M` / `256K` experiments, `p0_p1_p4_verified.
   - Default GPU elastic VMM KV hit `out of VRAM growing elastic KV cache` at **65,536** tokens (`VramPool` `min_rows = n_experts + bypass = 460 MiB` floor).
   - With `KV_HOST=1` + `HOST_CACHE_MIB=8192`: **`96K` (`85,767` prompt tokens)** passed at **8.5 tok/s** (`CYBER-96K-ECHO` exact match, `5,559 MiB` VRAM, `0 kB` swap).
   - With `KV_HOST=1` + `HOST_CACHE_MIB=8192`: **`128K` (`100,396` prompt + `4,263` completion = `104,659` total tokens)** passed at **17.48 tok/s** sustained (`TTFT=413.47s`, `needle_pass=True`: `KEY_112K_16K=CYBER-128K-FOXTROT`, peak `10.4G` RAM / `1.1G` swap; [`benchmarks/cyber_q4km_128k_verified.json`](benchmarks/cyber_q4km_128k_verified.json)).
+- **`DRAFT_N` × `COLD_CAP` Pareto Ablation (`KV_HOST=1`, `HOST_EMBD=1`, warm `HOST_CACHE_MIB=10240`, `temp=0`, [`benchmarks/cyber_q4km_draft_n_ablation.json`](benchmarks/cyber_q4km_draft_n_ablation.json)):**
+  - `DRAFT_N=7, COLD_CAP=4` (stock DFlash2): `25.97 tok/s` `EDIT` (256 tok), `18.16 tok/s` `RUST` (512 tok).
+  - **`DRAFT_N=3, COLD_CAP=4` (quality-gated winner, now default in `scripts/launch.sh`):** `25.82 tok/s` `EDIT`, **`31.77 tok/s` `RUST` (+74.9%)** — capping draft length to 3 prevents rejected speculative tokens from thrashing the 853-slot VRAM expert cache (`72.4%` vs `55.4%` decode hit, `17.74 GiB` vs `35.21 GiB` PCIe upload).
+  - `DRAFT_N=4, COLD_CAP=4`: `25.36 tok/s` `EDIT`, `26.69 tok/s` `RUST`. `DRAFT_N=2, COLD_CAP=4`: `24.10` / `24.12 tok/s`.
+  - `DRAFT_N=3, COLD_CAP=3`: `33.44 tok/s` `EDIT`, `27.79 tok/s` `RUST` (rejected by quality gate below).
 - **Preserved Negative Results:**
   - `COLD_MASS=0.85`: **10.87 tok/s** `EDIT`, `MATH` failed (`6.08 tok/s`).
   - `DFlash2 Q4_0` (`223 MiB`, `QUANT_Q4_0` added): **35.59 tok/s** (`COLD_CAP=4`), slower than `DFlash2 Q8_0` (`412 MiB`, **41.88–42.05 tok/s**) due to lower draft acceptance and scalar `Q4_0` GEMV.
   - `CPU_MOE=1` (AVX-VNNI `Q4_K x Q8_K`, **32.1 GB/s** standalone): **12.32 tok/s** lossless `k=8` w/ `DFlash2` (+69% vs `7.3` stock), **33.98 tok/s** w/ `COLD_CAP=4` (slower than async GPU overlap **42.05 tok/s** when `COLD_CAP=4`).
+  - `COLD_CAP=3` + `DRAFT_N=3`: failed `tool/weather_paris` in `quality_check.py` (**8/10** `--no-thinking`; [`benchmarks/quality_cap3_draft3.json`](benchmarks/quality_cap3_draft3.json)) — rejected in favor of `COLD_CAP=4`.
+  - `BYPASS_VERIFY=1` (`M > 1` verify bypass in `gpu_engine.cu`): **31.6 tok/s** (`68.5%` decode hit, `7,842` bypass) and **30.4 tok/s** (`MIN_FREQ=2`, `66.7%` hit) vs **32.1 tok/s** (`72.4%` hit) with `BYPASS_VERIFY=0` — bypassing cold misses prevented newly relevant experts from warming the VRAM cache.
