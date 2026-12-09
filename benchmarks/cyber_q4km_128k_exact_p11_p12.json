@@ -1,0 +1,37 @@
+{
+  "timestamp": "2026-12-09T08:04:33Z",
+  "target_prompt_tokens": 114688,
+  "raw_prompt_tokens": 114676,
+  "server_prompt_tokens": 114699,
+  "completion_tokens": 64,
+  "max_tokens": 256,
+  "ttft_s": 675.986,
+  "total_s": 678.981,
+  "tps": 21.38,
+  "e2e_tps": 0.09,
+  "prefill_ssd_mb": 472019.98,
+  "decode_ssd_mb": 803.34,
+  "ssd_read_mb": 472823.32,
+  "needles": {
+    "VAULT_KEY_ALPHA": true,
+    "VAULT_KEY_BETA": true,
+    "VAULT_KEY_GAMMA": true
+  },
+  "needles_passed": 3,
+  "needles_total": 3,
+  "all_needles_pass": true,
+  "response_text": "```json\n{\n  \"alpha\": \"KESTREL-9417-ORBIT\",\n  \"beta\": \"COBALT-3825-PRISM\",\n  \"gamma\": \"VERIDIAN-6194-QUARTZ\"\n}\n```",
+  "telemetry": {
+    "nvidia_smi": "5563, 263, 67.88, 50.71",
+    "vram_used_mib": 5563,
+    "rss_mib": 957.6,
+    "swap_mib": 945.3,
+    "proc": {
+      "VmPin": "0 kB",
+      "VmRSS": "980544 kB",
+      "RssAnon": "53388 kB",
+      "VmSwap": "968020 kB"
+    },
+    "io_read_bytes": 714695712768
+  }
+}
