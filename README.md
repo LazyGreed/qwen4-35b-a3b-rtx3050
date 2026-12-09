@@ -113,3 +113,8 @@ All nine priorities from the memory-hierarchy & adaptive-speculation roadmap are
 - **Measured Sweep (`HOST_CACHE_MIB=8192`, `RUST` 192-tok greedy, [`benchmarks/p13_cpu_gpu_split_sweep.json`](benchmarks/p13_cpu_gpu_split_sweep.json)):**
   - **Exact (`COLD_CAP=0`):** `GPU_0` `10.40 tok/s` (`24.9%` VRAM hit, `260.7 MiB/tok` PCIe) -> `SPLIT_35` `12.16` -> `SPLIT_50` `14.76` -> `SPLIT_65` `15.16` -> **`SPLIT_80` `17.77 tok/s` (`+70.9%` lossless, `37.4%` VRAM hit, `50.97 MiB/tok` = `5.1x` less PCIe, TTFT `0.84s -> 0.60s`)**.
   - **Approx (`COLD_CAP=4, MID=3`):** `GPU_0` `30.76 tok/s` vs `SPLIT_50` `28.26 tok/s` (kept `CPU_MOE=0` on `q4km-dflash2` since pruned layers have only 1–2 misses/layer where OpenMP wakeup outweighs 1-expert DMA).
+
+## P14 — Skip-Sync on RAM-Only GPU Batches & CPU AVX-VNNI Kernel Ceiling (Preserved Negative)
+
+- **Kept (`engines/tintero/src/qwen4/gpu_engine.cu`):** Skip `cudaEventSynchronize(cache.stage_ev[bank])` when all GPU miss-batch experts are already resident in `HostExpertStore` RAM (`APPROX_GPU_0` cold `22.92 -> 23.38 tok/s`, warm `30.76 -> 30.89 tok/s`, verify `upload` `17.90 -> 17.56 ms/tok`; [`benchmarks/p14_avx_superkernel.json`](benchmarks/p14_avx_superkernel.json)).
+- **Preserved Negative (`moe_cpu_avx.cpp` reverted to P13):** Branchless Q4_K scale unpack + 1-reduce/block + fused `gate+up` + row-tiled Phase 3 ran **`1.40x` faster** (`3.290 -> 2.352 ms/layer`, `max_rel = 2.31e-7`) inside L3 cache, but full 40-layer inference (`1.08 GB` footprint >> `12 MB` L3) is strictly DDR5-bandwidth bound and row-tiling degraded DRAM streaming (`upload` `38.89 -> 43.75 ms/tok`, `17.77 -> 15.65 tok/s`). Kept P13's contiguous streaming kernel.

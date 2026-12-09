@@ -12422,7 +12422,14 @@ struct GpuModel::Impl {
                         items.resize(n);
                         for (size_t i = 0; i < n; ++i) items[i] = {ol, cache.missed[first + i].expert};
                         const int bank = cache.stage_buf_idx;
-                        if (!host_store.all_in_ram && cache.stage_ev[bank]) {
+                        bool all_gpu_in_ram = host_store.all_in_ram;
+                        if (!all_gpu_in_ram) {
+                            all_gpu_in_ram = true;
+                            for (size_t i = 0; i < n; ++i) {
+                                if (!host_store.has_in_ram(ol, items[i].e)) { all_gpu_in_ram = false; break; }
+                            }
+                        }
+                        if (!all_gpu_in_ram && cache.stage_ev[bank]) {
                             check_cuda(cudaEventSynchronize(cache.stage_ev[bank]), "sync host stage bank");
                         }
                         const uint64_t seq = ++dma_fence_seq;
