@@ -1,0 +1,31 @@
+{
+  "config": {
+    "cold_cap": 4,
+    "cold_mid_cap": 3,
+    "cold_mid_range": [
+      6,
+      34
+    ],
+    "kv_gpu_layers": 4,
+    "protect_ahead": 8,
+    "adaptive_draft": true,
+    "host_cache_mib": 8192
+  },
+  "prompt_tokens": 88479,
+  "completion_tokens": 4096,
+  "total_tokens": 92575,
+  "ttft_s": 393.36,
+  "tps": 21.73,
+  "needle_pass": true,
+  "ssd_read_mb": 303375.09,
+  "telemetry": {
+    "nvidia_smi": "5607, 219, 73.75, 58.74",
+    "proc": {
+      "VmPin": "0 kB",
+      "VmRSS": "2504612 kB",
+      "RssAnon": "61684 kB",
+      "VmSwap": "966232 kB"
+    },
+    "io_read_bytes": 651862872064
+  }
+}
