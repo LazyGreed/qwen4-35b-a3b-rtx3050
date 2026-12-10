@@ -21,15 +21,15 @@ Exact (`COLD_CAP=0`, unpruned `k=8`) and Approximate (`COLD_CAP=4`, middle layer
 
 ### Strict 5-Trial Medians on Samsung PM9A1 (`HOST_CACHE_MIB=8192`, `warmup=1, trials=5`)
 
-| Workload | Exact P15 PM9A1 (`CAP=0`) | Exact P18 PM9A1 (`P16+P17+P18`) | Approx PM9A1 (`P5–P15`, `CAP=4/3`) | Exact Gain vs P15 |
+| Workload | Exact P15 PM9A1 (`CAP=0`) | Exact P18 PM9A1 (`P16+P17+P18`) | Approx P18 PM9A1 (`CAP=4/3`) | Exact Gain vs P15 |
 |---|---:|---:|---:|---:|
-| `REASONING_4K` | 16.67 tok/s (`5/5`) | **19.44 tok/s** (`5/5`, peak `20.02`) | 32.00 tok/s (`4/5`) | **+16.6%** |
-| `VERBATIM_EDIT` | 12.78 tok/s (`5/5`) | **16.04 tok/s** (`5/5`) | **40.52 tok/s** (`5/5`) | **+25.5%** |
-| `RUST_1K` | 14.05 tok/s (`0/5`*) | **16.70 tok/s** (`0/5`*) | 34.00 tok/s (`0/5`*) | **+18.9%** |
-| `TOOL_CALLING` | 15.26 tok/s (`5/5`) | **16.43 tok/s** (`5/5`) | 29.65 tok/s (`5/5`) | **+7.7%** |
-| `SUSTAINED_2K` | 13.88 tok/s (`5/5`) | **15.87 tok/s** (`5/5`) | 29.73 tok/s (`5/5`) | **+14.3%** |
-| `CODE_EDIT_1K` | 12.06 tok/s (`0/5`*) | **13.91 tok/s** (`0/5`*) | 28.29 tok/s (`0/5`*) | **+15.3%** |
-| `AGENTIC_REAL` | 10.95 tok/s (`5/5`) | **12.87 tok/s** (`5/5`) | 28.74 tok/s (`5/5`) | **+17.5%** |
+| `REASONING_4K` | 16.67 tok/s (`5/5`) | **19.44 tok/s** (`5/5`, peak `20.02`) | **33.35 tok/s** (`5/5`, peak `34.14`) | **+16.6%** |
+| `VERBATIM_EDIT` | 12.78 tok/s (`5/5`) | **16.04 tok/s** (`5/5`) | **41.71 tok/s** (`5/5`) | **+25.5%** |
+| `RUST_1K` | 14.05 tok/s (`0/5`*) | **16.70 tok/s** (`0/5`*) | 32.68 tok/s (`0/5`*) | **+18.9%** |
+| `TOOL_CALLING` | 15.26 tok/s (`5/5`) | **16.43 tok/s** (`5/5`) | 28.34 tok/s (`5/5`) | **+7.7%** |
+| `SUSTAINED_2K` | 13.88 tok/s (`5/5`) | **15.87 tok/s** (`5/5`) | 28.92 tok/s (`5/5`) | **+14.3%** |
+| `CODE_EDIT_1K` | 12.06 tok/s (`0/5`*) | **13.91 tok/s** (`0/5`*) | **29.99 tok/s** (`0/5`*) | **+15.3%** |
+| `AGENTIC_REAL` | 10.95 tok/s (`5/5`) | **12.87 tok/s** (`5/5`) | 27.34 tok/s (`5/5`) | **+17.5%** |
 
 *\*`RUST_1K` / `CODE_EDIT_1K` spend ~2,000 tokens in `<think>...</think>` at `max_tokens=2048` before emitting the code block.*
 
