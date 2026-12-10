@@ -812,8 +812,19 @@ struct Session {
                                 best_d = d;
                             }
                         }
-                        if ((cost_rounds % 24) == 0) {
-                            const int probe = ((cost_rounds / 24) % 2 == 0)
+                        // P20: fast-promote K on full-accept streaks so high-acceptance workloads
+                        // (e.g. VERBATIM_EDIT / REASONING_4K) reach K=5..7 in a few rounds instead
+                        // of getting trapped at K=3 waiting for 24-round probes.
+                        if (acc_this == got && got < adapt_max) {
+                            ++adapt_full_streak;
+                        } else {
+                            adapt_full_streak = 0;
+                        }
+                        if (adapt_full_streak >= 2 && got < adapt_max) {
+                            adapt_n = std::min(adapt_max, got + 2);
+                            adapt_full_streak = 0;
+                        } else if ((cost_rounds % 12) == 0) {
+                            const int probe = ((cost_rounds / 12) % 2 == 0)
                                 ? std::min(hi, best_d + 1)
                                 : std::max(adapt_min, best_d - 1);
                             adapt_n = probe;
