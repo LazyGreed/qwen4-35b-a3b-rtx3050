@@ -342,11 +342,11 @@ struct ColdMoeWorkerPool {
                         }
                     }
                     if (g == seen) {
-                        sleeping_cnt.fetch_add(1, std::memory_order_acq_rel);
+                        sleeping_cnt.fetch_add(1, std::memory_order_seq_cst);
                         std::unique_lock<std::mutex> lk(sleep_mtx);
                         sleep_cv.wait(lk, [&]() {
-                            return job_gen.load(std::memory_order_acquire) != seen ||
-                                   shutdown_flag.load(std::memory_order_relaxed);
+                            return job_gen.load(std::memory_order_seq_cst) != seen ||
+                                   shutdown_flag.load(std::memory_order_acquire);
                         });
                         g = job_gen.load(std::memory_order_acquire);
                         sleeping_cnt.fetch_sub(1, std::memory_order_release);
@@ -571,8 +571,8 @@ struct ColdMoeWorkerPool {
             return;
         }
         tid0_ran = false;
-        job_gen.fetch_add(1, std::memory_order_release);
-        if (sleeping_cnt.load(std::memory_order_acquire) > 0) {
+        job_gen.fetch_add(1, std::memory_order_seq_cst);
+        if (sleeping_cnt.load(std::memory_order_seq_cst) > 0) {
             std::lock_guard<std::mutex> lk(sleep_mtx);
             sleep_cv.notify_all();
         }

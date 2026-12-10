@@ -30,6 +30,10 @@
 #else
 #include <cerrno>
 #include <fcntl.h>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -495,6 +499,20 @@ public:
     IoPool(const IoPool&) = delete;
     IoPool& operator=(const IoPool&) = delete;
 
+    static void pin_io_thread() {
+#if defined(__linux__)
+        const int hw = int(std::thread::hardware_concurrency());
+        if (hw < 12) return; // i5-12450HX: ColdMoeWorkerPool spins on {2,4,6,8,9,10,11}; keep IO on {0,1,3,5,7}
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        static constexpr int kIoCores[] = {0, 1, 3, 5, 7};
+        for (int c : kIoCores) {
+            if (c < hw) CPU_SET(c, &set);
+        }
+        pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+#endif
+    }
+
     void start(int n_threads) {
         stop();
         if (n_threads <= 1) return;
@@ -502,6 +520,7 @@ public:
         workers_.reserve(n_threads);
         for (int i = 0; i < n_threads; ++i) {
             workers_.emplace_back([this]() {
+                pin_io_thread();
                 for (;;) {
                     std::function<void()> task;
                     {
@@ -541,28 +560,40 @@ public:
     int size() const { return (int)workers_.size(); }
 
     template <typename Fn>
+    void submit_batch(int n, Fn&& fn) {
+        if (n <= 0) return;
+        err_ = nullptr;
+        pending_.store(n, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (int i = 0; i < n; ++i) q_.emplace_back([fn, i]() mutable { fn(i); });
+        }
+        cv_.notify_all();
+    }
+
+    void wait_batch_nothrow() noexcept {
+        std::unique_lock<std::mutex> lk(mu_);
+        done_cv_.wait(lk, [this]() { return pending_.load(std::memory_order_acquire) == 0; });
+    }
+
+    void wait_batch() {
+        wait_batch_nothrow();
+        if (err_) {
+            auto e = err_;
+            err_ = nullptr;
+            std::rethrow_exception(e);
+        }
+    }
+
+    template <typename Fn>
     void parallel_for(int n, Fn&& fn) {
         if (n <= 0) return;
         if (n == 1 || workers_.empty()) {
             for (int i = 0; i < n; ++i) fn(i);
             return;
         }
-        err_ = nullptr;
-        pending_.store(n, std::memory_order_release);
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            for (int i = 0; i < n; ++i) q_.emplace_back([&fn, i]() { fn(i); });
-        }
-        cv_.notify_all();
-        {
-            std::unique_lock<std::mutex> lk(mu_);
-            done_cv_.wait(lk, [this]() { return pending_.load(std::memory_order_acquire) == 0; });
-        }
-        if (err_) {
-            auto e = err_;
-            err_ = nullptr;
-            std::rethrow_exception(e);
-        }
+        submit_batch(n, [&fn](int i) { fn(i); });
+        wait_batch();
     }
 
 private:
@@ -1169,6 +1200,15 @@ struct HostExpertStore {
         int e = 0;
     };
 
+    static bool stream_h2d_enabled() {
+        static const bool enabled = []() {
+            const char* v = std::getenv("TINTERO_QWEN4_STREAM_H2D");
+            if (!v || !*v) return true;
+            return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 && std::strcmp(v, "off") != 0;
+        }();
+        return enabled;
+    }
+
     template <typename ReadyFn>
     bool fetch_batch(const BatchItem* items, int n, uint64_t fence_seq, ReadyFn&& on_ready,
                      bool allow_evict = true, int stage_offset = 0, uint8_t init_freq = 1,
@@ -1184,6 +1224,8 @@ struct HostExpertStore {
             bool dup;        // duplicate of an earlier job in the same batch (already read)
             uint8_t* dst;
             size_t bytes;
+            int dup_head = -1;
+            int dup_next = -1;
         };
         std::vector<DiskJob> disk_jobs;
         disk_jobs.reserve(n);
@@ -1203,7 +1245,7 @@ struct HostExpertStore {
                 P.fence[s] = fence_seq;
                 on_ready(i, P.data + (size_t)s * P.slot_bytes, disk[idx].slot_bytes());
             } else {
-                disk_jobs.push_back({i, l, e, p, -1, false, nullptr, disk[idx].slot_bytes()});
+                disk_jobs.push_back({i, l, e, p, -1, false, nullptr, disk[idx].slot_bytes(), -1, -1});
             }
         }
         if (disk_jobs.empty()) return false;
@@ -1227,7 +1269,8 @@ struct HostExpertStore {
             }
         };
         try {
-            for (auto& J : disk_jobs) {
+            for (int j = 0; j < (int)disk_jobs.size(); ++j) {
+                auto& J = disk_jobs[j];
                 Pool& P = pools[J.pool_idx];
                 const int idx = J.l * E + J.e;
                 // Deduplicate if the same expert appears twice in one batch.
@@ -1235,6 +1278,13 @@ struct HostExpertStore {
                     J.slot = loc[idx];
                     J.dup = true;
                     J.dst = P.data + (size_t)J.slot * P.slot_bytes;
+                    for (int p = 0; p < j; ++p) {
+                        if (!disk_jobs[p].dup && disk_jobs[p].l == J.l && disk_jobs[p].e == J.e) {
+                            J.dup_next = disk_jobs[p].dup_head;
+                            disk_jobs[p].dup_head = j;
+                            break;
+                        }
+                    }
                     continue;
                 }
                 const int s = alloc_ram_slot(P, cur_tick, allow_evict, vram_score, false);
@@ -1255,50 +1305,157 @@ struct HostExpertStore {
                 }
             }
 
-            // Pass 3 (P15): Flatten unique disk-cold experts into per-tensor DirectFile reads
-            // (gate/up/down in parallel across io_pool) so even 1-2 disk misses saturate NVMe QD>=3.
+            // Pass 3 (P15 / P22-A): Flatten unique disk-cold experts into per-tensor DirectFile reads
+            // and stream completed experts immediately into on_ready() on the calling (CUDA) thread.
             struct TensorRead {
                 int file_idx;
                 uint64_t off;
                 size_t bytes;
                 uint8_t* dst;
+                int job_idx;
             };
             std::vector<TensorRead> treads;
             treads.reserve(disk_jobs.size() * 3);
+            std::vector<int> uniq_jobs;
+            uniq_jobs.reserve(disk_jobs.size());
             for (int j = 0; j < (int)disk_jobs.size(); ++j) {
-                if (disk_jobs[j].dup) continue;
+                if (!disk_jobs[j].dup) uniq_jobs.push_back(j);
+            }
+            const bool stream_h2d = stream_h2d_enabled();
+            if (stream_h2d) {
+                // Group reads by expert (ordered by gate offset) so early experts finish and start H2D immediately.
+                std::sort(uniq_jobs.begin(), uniq_jobs.end(), [&](int a, int b) {
+                    const auto& da = disk[(size_t)disk_jobs[a].l * E + disk_jobs[a].e];
+                    const auto& db = disk[(size_t)disk_jobs[b].l * E + disk_jobs[b].e];
+                    if (da.file_idx[0] != db.file_idx[0]) return da.file_idx[0] < db.file_idx[0];
+                    return da.off[0] < db.off[0];
+                });
+            }
+
+            std::unique_ptr<std::atomic<int>[]> rem_reads;
+            if (stream_h2d) {
+                rem_reads.reset(new std::atomic<int>[disk_jobs.size()]);
+                for (size_t j = 0; j < disk_jobs.size(); ++j) rem_reads[j].store(0, std::memory_order_relaxed);
+            }
+
+            for (int j : uniq_jobs) {
                 const auto& J = disk_jobs[j];
                 const auto& d = disk[(size_t)J.l * E + J.e];
+                int cnt = 0;
                 if (d.file_idx[0] == d.file_idx[1] && d.off[1] == d.off[0] + d.bytes[0]) {
                     const size_t gu = d.bytes[0] + d.bytes[1];
-                    treads.push_back({d.file_idx[0], d.off[0], gu, J.dst});
-                    treads.push_back({d.file_idx[2], d.off[2], d.bytes[2], J.dst + gu});
+                    treads.push_back({d.file_idx[0], d.off[0], gu, J.dst, j});
+                    treads.push_back({d.file_idx[2], d.off[2], d.bytes[2], J.dst + gu, j});
+                    cnt = 2;
                 } else {
                     size_t off = 0;
                     for (int r = 0; r < 3; ++r) {
-                        treads.push_back({d.file_idx[r], d.off[r], d.bytes[r], J.dst + off});
+                        treads.push_back({d.file_idx[r], d.off[r], d.bytes[r], J.dst + off, j});
                         off += d.bytes[r];
                     }
+                    cnt = 3;
                 }
+                if (stream_h2d) rem_reads[j].store(cnt, std::memory_order_relaxed);
             }
-            std::sort(treads.begin(), treads.end(), [](const TensorRead& a, const TensorRead& b) {
-                if (a.file_idx != b.file_idx) return a.file_idx < b.file_idx;
-                return a.off < b.off;
-            });
-            io_pool.parallel_for((int)treads.size(), [&](int k) {
-                const auto& tr = treads[k];
-                files[tr.file_idx].pread_exact(tr.off, tr.bytes, tr.dst);
-            });
 
-            // Pass 4: Dispatch H2D copies for all disk-loaded experts and update tier counters.
-            for (const auto& J : disk_jobs) {
-                if (!J.dup) {
-                    ++disk_hits;
-                    disk_bytes += J.bytes;
-                } else {
-                    ++ram_hits;
-                }
+            auto dispatch_job = [&](int pj) {
+                const auto& J = disk_jobs[pj];
+                ++disk_hits;
+                disk_bytes += J.bytes;
                 on_ready(J.item_idx, J.dst, J.bytes);
+                for (int dj = J.dup_head; dj >= 0; dj = disk_jobs[dj].dup_next) {
+                    const auto& D = disk_jobs[dj];
+                    ++ram_hits;
+                    on_ready(D.item_idx, D.dst, D.bytes);
+                }
+            };
+
+            if (!stream_h2d) {
+                std::sort(treads.begin(), treads.end(), [](const TensorRead& a, const TensorRead& b) {
+                    if (a.file_idx != b.file_idx) return a.file_idx < b.file_idx;
+                    return a.off < b.off;
+                });
+                io_pool.parallel_for((int)treads.size(), [&](int k) {
+                    const auto& tr = treads[k];
+                    files[tr.file_idx].pread_exact(tr.off, tr.bytes, tr.dst);
+                });
+                for (const auto& J : disk_jobs) {
+                    if (!J.dup) {
+                        ++disk_hits;
+                        disk_bytes += J.bytes;
+                    } else {
+                        ++ram_hits;
+                    }
+                    on_ready(J.item_idx, J.dst, J.bytes);
+                }
+            } else if (io_pool.size() == 0 || treads.size() <= 1) {
+                for (const auto& tr : treads) {
+                    files[tr.file_idx].pread_exact(tr.off, tr.bytes, tr.dst);
+                    if (rem_reads[tr.job_idx].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        dispatch_job(tr.job_idx);
+                    }
+                }
+            } else {
+                struct StreamState {
+                    std::mutex mu;
+                    std::condition_variable cv;
+                    std::vector<int> ready_q;
+                    int remaining_jobs = 0;
+                    bool failed = false;
+                } st;
+                st.ready_q.reserve(uniq_jobs.size());
+                st.remaining_jobs = (int)uniq_jobs.size();
+
+                struct BatchGuard {
+                    IoPool& pool;
+                    bool armed = true;
+                    ~BatchGuard() { if (armed) pool.wait_batch_nothrow(); }
+                } guard{io_pool, true};
+
+                io_pool.submit_batch((int)treads.size(), [&](int k) {
+                    try {
+                        const auto& tr = treads[k];
+                        files[tr.file_idx].pread_exact(tr.off, tr.bytes, tr.dst);
+                        if (rem_reads[tr.job_idx].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                            {
+                                std::lock_guard<std::mutex> lk(st.mu);
+                                st.ready_q.push_back(tr.job_idx);
+                                --st.remaining_jobs;
+                            }
+                            st.cv.notify_one();
+                        }
+                    } catch (...) {
+                        {
+                            std::lock_guard<std::mutex> lk(st.mu);
+                            st.failed = true;
+                        }
+                        st.cv.notify_one();
+                        throw;
+                    }
+                });
+
+                std::vector<int> batch;
+                batch.reserve(uniq_jobs.size());
+                for (;;) {
+                    batch.clear();
+                    bool failed_now = false;
+                    bool stop = false;
+                    {
+                        std::unique_lock<std::mutex> lk(st.mu);
+                        st.cv.wait(lk, [&]() {
+                            return !st.ready_q.empty() || st.remaining_jobs == 0 || st.failed;
+                        });
+                        batch.swap(st.ready_q);
+                        failed_now = st.failed;
+                        stop = (st.remaining_jobs == 0 || failed_now);
+                    }
+                    if (!failed_now) {
+                        for (int pj : batch) dispatch_job(pj);
+                    }
+                    if (stop) break;
+                }
+                guard.armed = false;
+                io_pool.wait_batch();
             }
         } catch (...) {
             rollback_ram();

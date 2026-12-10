@@ -11321,7 +11321,7 @@ struct GpuModel::Impl {
             int used_bypass_bank = -1;
             BypassClears bypass_clears;
             bool cpu_used = false;
-            PendingCpuMoe pending_cpu;
+            PendingCpuMoe pending_cpu(&host_store);
             tick(kMoe, M);
             const bool has_misses = cache_routed_experts(
                 L, M, cold_prune, (M == 1 || (M <= kSmallBatch && cache.bypass_verify)) ? &used_bypass_bank : nullptr,
@@ -12205,6 +12205,7 @@ struct GpuModel::Impl {
     }
 
     struct PendingCpuMoe {
+        ik2::tier::HostExpertStore* store = nullptr;
         int layer_id = -1;
         int M = 0;
         bool is_decode = false;
@@ -12212,6 +12213,47 @@ struct GpuModel::Impl {
         std::vector<int> miss_slots;
         std::vector<float> orig_w;
         std::vector<ik2::tier::HostExpertStore::PinHandle> pins;
+
+        PendingCpuMoe() = default;
+        explicit PendingCpuMoe(ik2::tier::HostExpertStore* s) : store(s) {}
+        PendingCpuMoe(const PendingCpuMoe&) = delete;
+        PendingCpuMoe& operator=(const PendingCpuMoe&) = delete;
+        PendingCpuMoe(PendingCpuMoe&& o) noexcept
+            : store(std::exchange(o.store, nullptr)),
+              layer_id(o.layer_id),
+              M(o.M),
+              is_decode(o.is_decode),
+              async_dispatched(std::exchange(o.async_dispatched, false)),
+              miss_slots(std::move(o.miss_slots)),
+              orig_w(std::move(o.orig_w)),
+              pins(std::move(o.pins)) {}
+        PendingCpuMoe& operator=(PendingCpuMoe&& o) noexcept {
+            if (this != &o) {
+                cleanup();
+                store = std::exchange(o.store, nullptr);
+                layer_id = o.layer_id;
+                M = o.M;
+                is_decode = o.is_decode;
+                async_dispatched = std::exchange(o.async_dispatched, false);
+                miss_slots = std::move(o.miss_slots);
+                orig_w = std::move(o.orig_w);
+                pins = std::move(o.pins);
+            }
+            return *this;
+        }
+        void cleanup() noexcept {
+            if (async_dispatched) {
+                cpu_moe_q4k_wait();
+                async_dispatched = false;
+            }
+            if (store && !pins.empty()) {
+                for (const auto& ph : pins) {
+                    store->unpin_ram_slot(ph);
+                }
+                pins.clear();
+            }
+        }
+        ~PendingCpuMoe() { cleanup(); }
     };
 
     void unpin_pending_cpu(PendingCpuMoe& p) {
@@ -12463,7 +12505,7 @@ struct GpuModel::Impl {
         if (use_cpu_moe) {
             cpu_miss_slots.reserve(count);
             cpu_orig_w.assign(count, 0.0f);
-            if (cpu_split_pct > 0 && is_decode && P.free_rows == 0 && n_experts <= 512) {
+            if ((cpu_split_pct > 0 || cpu_disk_split_pct > 0) && is_decode && P.free_rows == 0 && n_experts <= 512) {
                 use_cpu_split = true;
                 std::memset(cpu_assigned, 0, n_experts);
                 const int ol = cache.offload_layer[L.id];
@@ -12592,13 +12634,13 @@ struct GpuModel::Impl {
         }
 
         if (use_cpu_moe && !cpu_miss_slots.empty() && pending_cpu_out) {
+            pending_cpu_out->cleanup();
+            pending_cpu_out->store = &host_store;
             pending_cpu_out->layer_id = L.id;
             pending_cpu_out->M = M;
             pending_cpu_out->is_decode = is_decode;
-            pending_cpu_out->async_dispatched = false;
             pending_cpu_out->miss_slots = std::move(cpu_miss_slots);
             pending_cpu_out->orig_w = std::move(cpu_orig_w);
-            pending_cpu_out->pins.clear();
             if (cpu_used_out) *cpu_used_out = true;
 
             const int ol = cache.offload_layer[L.id];
@@ -12855,12 +12897,8 @@ struct GpuModel::Impl {
             check_cuda(cudaStreamWaitEvent(stream, upload_done_ev, 0), "wait upload_done");
             return !cache.missed.empty();
         } catch (...) {
-            if (pending_cpu_out && pending_cpu_out->async_dispatched) {
-                cpu_moe_q4k_wait();
-                pending_cpu_out->async_dispatched = false;
-            }
             if (pending_cpu_out) {
-                unpin_pending_cpu(*pending_cpu_out);
+                pending_cpu_out->cleanup();
             }
             cudaStreamSynchronize(copy_stream);
             for (const auto& res : cache.reserved_demotes) {
