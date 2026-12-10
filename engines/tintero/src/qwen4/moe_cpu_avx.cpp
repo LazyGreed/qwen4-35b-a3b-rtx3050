@@ -285,7 +285,13 @@ struct ColdMoeWorkerPool {
     std::mutex sleep_mtx;
     std::condition_variable sleep_cv;
 
-    // Current dispatch state (written by caller before incrementing job_gen)
+    // Current dispatch state (owned by pool; written before job_gen increment)
+    UniqueExp uniq_buf[64];
+    std::vector<BlockQ8K> qx_buf;
+    std::vector<float> mid_f_buf;
+    std::vector<BlockQ8K> qmid_buf;
+    std::vector<float> thread_out_buf;
+
     const UniqueExp* uniq = nullptr;
     int n_uniq = 0;
     int M = 0;
@@ -301,6 +307,10 @@ struct ColdMoeWorkerPool {
     BlockQ8K* qmid = nullptr;
     float* thread_out = nullptr;
     size_t out_stride = 0;
+    float* out_host = nullptr;
+    bool accumulate = false;
+    bool active_async = false;
+    bool tid0_ran = false;
 
     static void pin_to_core(int cpu_id) {
         cpu_set_t set;
@@ -351,6 +361,7 @@ struct ColdMoeWorkerPool {
     }
 
     ~ColdMoeWorkerPool() {
+        if (active_async) wait();
         shutdown_flag.store(true, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(sleep_mtx);
@@ -543,7 +554,7 @@ struct ColdMoeWorkerPool {
         }
     }
 
-    void dispatch(int req_threads) {
+    void dispatch_async(int req_threads) {
         ensure_started(req_threads);
         next_gu.store(0, std::memory_order_relaxed);
         next_dn.store(0, std::memory_order_relaxed);
@@ -553,17 +564,54 @@ struct ColdMoeWorkerPool {
             gu_rem[u].store(kGuTilesPerExp, std::memory_order_relaxed);
             dn_ready_exp[u].store(-1, std::memory_order_relaxed);
         }
+        active_async = true;
+        if (n_threads <= 1) {
+            tid0_ran = true;
+            run_worker(0);
+            return;
+        }
+        tid0_ran = false;
         job_gen.fetch_add(1, std::memory_order_release);
         if (sleeping_cnt.load(std::memory_order_acquire) > 0) {
             std::lock_guard<std::mutex> lk(sleep_mtx);
             sleep_cv.notify_all();
         }
+    }
 
-        run_worker(0);
+    void wait() {
+        if (!active_async) return;
         const int need = n_threads - 1;
+        if (!tid0_ran && next_dn.load(std::memory_order_relaxed) < n_uniq * kDnTilesPerExp) {
+            tid0_ran = true;
+            run_worker(0);
+        }
         while (done_cnt.load(std::memory_order_acquire) < need) {
             _mm_pause();
         }
+        if (!accumulate) {
+            std::memset(out_host, 0, out_stride * sizeof(float));
+        }
+        const int tid_begin = tid0_ran ? 0 : 1;
+        for (int tid = tid_begin; tid < n_threads; ++tid) {
+            const float* src = thread_out + size_t(tid) * out_stride;
+            size_t i = 0;
+            for (; i + 7 < out_stride; i += 8) {
+                __m256 a = _mm256_loadu_ps(out_host + i);
+                __m256 b = _mm256_loadu_ps(src + i);
+                _mm256_storeu_ps(out_host + i, _mm256_add_ps(a, b));
+            }
+            for (; i < out_stride; ++i) out_host[i] += src[i];
+        }
+        active_async = false;
+    }
+
+    void dispatch(int req_threads) {
+        dispatch_async(req_threads);
+        if (!tid0_ran) {
+            tid0_ran = true;
+            run_worker(0);
+        }
+        wait();
     }
 };
 
@@ -572,23 +620,25 @@ static ColdMoeWorkerPool& get_pool() {
     return pool;
 }
 
-} // namespace
-
-void cpu_moe_q4k_forward(
+static bool prepare_pool_job(
+    ColdMoeWorkerPool& pool,
     int M, int width, int ff_dim, int k_used,
     const float* x_host,
     const int* exp_ids,
     const float* exp_w,
     const uint8_t* const* expert_ptrs,
     float* out_host,
-    bool accumulate)
+    bool accumulate,
+    int& req_threads_out)
 {
-    if (!accumulate) {
-        std::memset(out_host, 0, size_t(M) * width * sizeof(float));
+    if (pool.active_async) pool.wait();
+    if (M <= 0 || k_used <= 0) {
+        if (!accumulate && M > 0 && width > 0) {
+            std::memset(out_host, 0, size_t(M) * width * sizeof(float));
+        }
+        return false;
     }
-    if (M <= 0 || k_used <= 0) return;
 
-    UniqueExp uniq[64];
     int n_uniq = 0;
     for (int m = 0; m < M; ++m) {
         for (int s = 0; s < k_used; ++s) {
@@ -599,23 +649,28 @@ void cpu_moe_q4k_forward(
             const int eid = exp_ids[slot];
             int found = -1;
             for (int u = 0; u < n_uniq; ++u) {
-                if (uniq[u].id == eid) { found = u; break; }
+                if (pool.uniq_buf[u].id == eid) { found = u; break; }
             }
             if (found < 0) {
                 if (n_uniq >= 64) continue;
                 found = n_uniq++;
-                uniq[found].id = eid;
-                uniq[found].ptr = ptr;
-                uniq[found].n_tok = 0;
+                pool.uniq_buf[found].id = eid;
+                pool.uniq_buf[found].ptr = ptr;
+                pool.uniq_buf[found].n_tok = 0;
             }
-            if (uniq[found].n_tok < 8) {
-                const int idx = uniq[found].n_tok++;
-                uniq[found].tok_idx[idx] = m;
-                uniq[found].tok_w[idx] = w;
+            if (pool.uniq_buf[found].n_tok < 8) {
+                const int idx = pool.uniq_buf[found].n_tok++;
+                pool.uniq_buf[found].tok_idx[idx] = m;
+                pool.uniq_buf[found].tok_w[idx] = w;
             }
         }
     }
-    if (n_uniq == 0) return;
+    if (n_uniq == 0) {
+        if (!accumulate) {
+            std::memset(out_host, 0, size_t(M) * width * sizeof(float));
+        }
+        return false;
+    }
 
     const int nb_w = width >> 8;
     const int nb_ff = ff_dim >> 8;
@@ -623,23 +678,15 @@ void cpu_moe_q4k_forward(
     const size_t down_row_bytes = size_t(nb_ff) * 144;
     const size_t gate_bytes = size_t(ff_dim) * gate_row_bytes;
 
-    struct Scratch {
-        std::vector<BlockQ8K> qx;
-        std::vector<float> mid_f;
-        std::vector<BlockQ8K> qmid;
-        std::vector<float> thread_out;
-    };
-    static thread_local Scratch sc;
-
-    if (sc.qx.size() < size_t(M) * nb_w) sc.qx.resize(size_t(M) * nb_w);
+    if (pool.qx_buf.size() < size_t(M) * nb_w) pool.qx_buf.resize(size_t(M) * nb_w);
     for (int m = 0; m < M; ++m) {
-        quantize_q8k(x_host + size_t(m) * width, sc.qx.data() + size_t(m) * nb_w, width);
+        quantize_q8k(x_host + size_t(m) * width, pool.qx_buf.data() + size_t(m) * nb_w, width);
     }
 
     const size_t mid_need = size_t(n_uniq) * M * ff_dim;
     const size_t qmid_need = size_t(n_uniq) * M * nb_ff;
-    if (sc.mid_f.size() < mid_need) sc.mid_f.resize(mid_need);
-    if (sc.qmid.size() < qmid_need) sc.qmid.resize(qmid_need);
+    if (pool.mid_f_buf.size() < mid_need) pool.mid_f_buf.resize(mid_need);
+    if (pool.qmid_buf.size() < qmid_need) pool.qmid_buf.resize(qmid_need);
 
     static const int req_threads = []() {
         if (const char* env = std::getenv("TINTERO_QWEN4_CPU_THREADS")) {
@@ -647,14 +694,14 @@ void cpu_moe_q4k_forward(
         }
         return 8; // 4P + 4E physical cores on i5-12450HX
     }();
+    req_threads_out = req_threads;
 
     const size_t out_stride = size_t(M) * width;
-    if (sc.thread_out.size() < size_t(req_threads) * out_stride) {
-        sc.thread_out.resize(size_t(req_threads) * out_stride);
+    if (pool.thread_out_buf.size() < size_t(req_threads) * out_stride) {
+        pool.thread_out_buf.resize(size_t(req_threads) * out_stride);
     }
 
-    ColdMoeWorkerPool& pool = get_pool();
-    pool.uniq = uniq;
+    pool.uniq = pool.uniq_buf;
     pool.n_uniq = n_uniq;
     pool.M = M;
     pool.width = width;
@@ -664,26 +711,59 @@ void cpu_moe_q4k_forward(
     pool.gate_row_bytes = gate_row_bytes;
     pool.down_row_bytes = down_row_bytes;
     pool.gate_bytes = gate_bytes;
-    pool.qx = sc.qx.data();
-    pool.mid_f = sc.mid_f.data();
-    pool.qmid = sc.qmid.data();
-    pool.thread_out = sc.thread_out.data();
+    pool.qx = pool.qx_buf.data();
+    pool.mid_f = pool.mid_f_buf.data();
+    pool.qmid = pool.qmid_buf.data();
+    pool.thread_out = pool.thread_out_buf.data();
     pool.out_stride = out_stride;
+    pool.out_host = out_host;
+    pool.accumulate = accumulate;
+    return true;
+}
 
-    pool.dispatch(req_threads);
+} // namespace
 
-    // AVX2 reduce thread_out -> out_host
-    const int nt_used = pool.n_threads;
-    for (int tid = 0; tid < nt_used; ++tid) {
-        const float* src = sc.thread_out.data() + size_t(tid) * out_stride;
-        size_t i = 0;
-        for (; i + 7 < out_stride; i += 8) {
-            __m256 a = _mm256_loadu_ps(out_host + i);
-            __m256 b = _mm256_loadu_ps(src + i);
-            _mm256_storeu_ps(out_host + i, _mm256_add_ps(a, b));
-        }
-        for (; i < out_stride; ++i) out_host[i] += src[i];
+bool cpu_moe_q4k_forward_async(
+    int M, int width, int ff_dim, int k_used,
+    const float* x_host,
+    const int* exp_ids,
+    const float* exp_w,
+    const uint8_t* const* expert_ptrs,
+    float* out_host,
+    bool accumulate)
+{
+    ColdMoeWorkerPool& pool = get_pool();
+    int req_threads = 8;
+    if (!prepare_pool_job(pool, M, width, ff_dim, k_used,
+                          x_host, exp_ids, exp_w, expert_ptrs,
+                          out_host, accumulate, req_threads)) {
+        return false;
     }
+    pool.dispatch_async(req_threads);
+    return true;
+}
+
+void cpu_moe_q4k_wait() {
+    get_pool().wait();
+}
+
+void cpu_moe_q4k_forward(
+    int M, int width, int ff_dim, int k_used,
+    const float* x_host,
+    const int* exp_ids,
+    const float* exp_w,
+    const uint8_t* const* expert_ptrs,
+    float* out_host,
+    bool accumulate)
+{
+    ColdMoeWorkerPool& pool = get_pool();
+    int req_threads = 8;
+    if (!prepare_pool_job(pool, M, width, ff_dim, k_used,
+                          x_host, exp_ids, exp_w, expert_ptrs,
+                          out_host, accumulate, req_threads)) {
+        return;
+    }
+    pool.dispatch(req_threads);
 }
 
 } // namespace qwen4

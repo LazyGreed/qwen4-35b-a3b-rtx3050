@@ -610,6 +610,7 @@ struct HostExpertStore {
         std::vector<uint8_t> freq;    // clock / LFU score [0..7]
         std::vector<uint64_t> stamp;  // last access tick (protects current-batch slots)
         std::vector<uint64_t> fence;  // DMA fence sequence (must wait before overwriting)
+        std::vector<uint16_t> pin;    // active async CPU-reader pin refcount (blocks eviction)
     };
 
     int n_layers = 0;
@@ -683,6 +684,33 @@ struct HostExpertStore {
         P.stamp[s] = ++tick;
         if (allow_evict && P.freq[s] < 7) ++P.freq[s];
         return P.data + (size_t)s * P.slot_bytes;
+    }
+
+    // P21-C: Pin-protected RAM lookup for async CPU MoE overlapped with fetch_batch/reserve_demote.
+    struct PinHandle {
+        int pool_idx = -1;
+        int slot = -1;
+    };
+    const uint8_t* get_ram_ptr_touch_pin(int l, int e, bool allow_evict, PinHandle* pin_out) {
+        if (!active) return nullptr;
+        const int idx = l * E + e;
+        const int s = loc[idx];
+        if (s < 0) return nullptr;
+        const int p = layer_pool[l];
+        Pool& P = pools[p];
+        ++ram_hits;
+        P.stamp[s] = ++tick;
+        if (allow_evict && P.freq[s] < 7) ++P.freq[s];
+        if (pin_out) {
+            ++P.pin[s];
+            *pin_out = {p, s};
+        }
+        return P.data + (size_t)s * P.slot_bytes;
+    }
+    void unpin_ram_slot(const PinHandle& h) {
+        if (h.pool_idx < 0 || h.slot < 0) return;
+        Pool& P = pools[h.pool_idx];
+        if (P.pin[h.slot] > 0) --P.pin[h.slot];
     }
 
     // Configure per-size-class RAM pools to fit within `ram_budget`, open DirectFile handles,
@@ -774,6 +802,7 @@ struct HostExpertStore {
             P.freq.assign(P.n_slots, 0);
             P.stamp.assign(P.n_slots, 0);
             P.fence.assign(P.n_slots, 0);
+            P.pin.assign(P.n_slots, 0);
             P.free_slots = P.n_slots;
             P.vram_reclaim_hand = 0;
         }
@@ -878,6 +907,7 @@ struct HostExpertStore {
                         P.owner[s] = -1;
                         P.freq[s] = 0;
                         P.stamp[s] = 0;
+                        P.pin[s] = 0;
                     }
                 }
                 P.clock_hand = 0;
@@ -1025,7 +1055,7 @@ struct HostExpertStore {
                     if (P.free_slots > 0) --P.free_slots;
                     return s;
                 }
-                if (own < 0 || P.stamp[s] == cur_tick) continue;
+                if (own < 0 || P.pin[s] > 0 || P.stamp[s] == cur_tick) continue;
                 const int vs = vram_score(own / E, own % E);
                 if (vs > best_vs) {
                     best_vs = vs;
@@ -1054,7 +1084,7 @@ struct HostExpertStore {
                     if (P.free_slots > 0) --P.free_slots;
                     return s;
                 }
-                if (P.owner[s] < 0 || P.stamp[s] == cur_tick) continue;
+                if (P.owner[s] < 0 || P.pin[s] > 0 || P.stamp[s] == cur_tick) continue;
                 if (P.freq[s] == 0) {
                     if (P.fence[s] != 0 && wait_fence_fn) {
                         wait_fence_fn(P.fence[s]);

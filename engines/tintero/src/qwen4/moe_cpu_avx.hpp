@@ -25,4 +25,17 @@ void cpu_moe_q4k_forward(
     float* out_host,
     bool accumulate = false);
 
+// P21-C: Non-blocking dispatch on worker threads (keeps caller/core 0 free for NVMe O_DIRECT).
+bool cpu_moe_q4k_forward_async(
+    int M, int width, int ff_dim, int k_used,
+    const float* x_host,
+    const int* exp_ids,
+    const float* exp_w,
+    const uint8_t* const* expert_ptrs,
+    float* out_host,
+    bool accumulate = false);
+
+// Waits for in-flight async MoE work (helping steal tail tiles if still running) and reduces to out_host.
+void cpu_moe_q4k_wait();
+
 } // namespace qwen4

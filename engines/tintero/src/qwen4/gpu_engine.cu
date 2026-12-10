@@ -5403,15 +5403,33 @@ __global__ void moe_bucket_tokens_kernel(const int* __restrict__ exp_ids, const 
                                          float* __restrict__ bucket_w,
                                          int* __restrict__ bucket_pos,
                                          int* __restrict__ active_experts = nullptr,
-                                         int* __restrict__ n_active_out = nullptr) {
+                                         int* __restrict__ n_active_out = nullptr,
+                                         const int* __restrict__ hit_rows = nullptr,
+                                         const int* __restrict__ layer_row_of = nullptr,
+                                         int want_hit = -1,
+                                         int* __restrict__ bucket_slot = nullptr) {
     __shared__ int counts[256];
     __shared__ int cursor[256];
     const int tid = threadIdx.x;
     if (tid < n_experts) counts[tid] = 0;
     __syncthreads();
 
+    auto slot_active = [&](int i) -> bool {
+        if (want_hit > 0) {
+            return hit_rows[i] >= 0;
+        }
+        if (want_hit == 0) {
+            if (hit_rows[i] >= 0) return false;
+            if (exp_w && exp_w[i] == 0.0f) return false;
+            if (layer_row_of && layer_row_of[exp_ids[i]] < 0) return false;
+            return true;
+        }
+        return true;
+    };
+
     const int total = M * k_used;
     for (int i = tid; i < total; i += blockDim.x) {
+        if (!slot_active(i)) continue;
         atomicAdd(&counts[exp_ids[i]], 1);
     }
     __syncthreads();
@@ -5434,11 +5452,13 @@ __global__ void moe_bucket_tokens_kernel(const int* __restrict__ exp_ids, const 
     __syncthreads();
 
     for (int i = tid; i < total; i += blockDim.x) {
+        if (!slot_active(i)) continue;
         const int e = exp_ids[i];
         const int dst = atomicAdd(&cursor[e], 1);
         bucket_tok[dst] = i / k_used;
-        bucket_w[dst] = exp_w[i];
+        if (bucket_w && exp_w) bucket_w[dst] = exp_w[i];
         if (bucket_pos) bucket_pos[i] = dst;
+        if (bucket_slot) bucket_slot[dst] = i;
     }
 }
 
@@ -6021,6 +6041,7 @@ __device__ __forceinline__ void moe_q4k_down_slot_step(const uint8_t* __restrict
                                                        const int8_t* __restrict__ mid_q,
                                                        const __half2* __restrict__ mid_ds,
                                                        float* __restrict__ slot_out,
+                                                       const int* __restrict__ bucket_slot,
                                                        int t, int row, int ff_dim, int width, int lane) {
     int dummy[NT] = {};
     float v[NT];
@@ -6028,7 +6049,8 @@ __device__ __forceinline__ void moe_q4k_down_slot_step(const uint8_t* __restrict
     if (lane == 0) {
         #pragma unroll
         for (int k = 0; k < NT; ++k) {
-            slot_out[size_t(t + k) * width + row] = v[k];
+            const int out_idx = bucket_slot ? bucket_slot[t + k] : (t + k);
+            slot_out[size_t(out_idx) * width + row] = v[k];
         }
     }
 }
@@ -6043,7 +6065,8 @@ __global__ void moe_grouped_down_slot_q4k_q8_kernel(const uint8_t* __restrict__ 
                                                     int ff_dim, int width,
                                                     const int* __restrict__ slot_of,
                                                     const int* __restrict__ active_experts,
-                                                    const int* __restrict__ n_active) {
+                                                    const int* __restrict__ n_active,
+                                                    const int* __restrict__ bucket_slot = nullptr) {
     if (blockIdx.y >= *n_active) return;
     const int exp = active_experts[blockIdx.y];
     const int start = exp_offsets[exp];
@@ -6058,21 +6081,21 @@ __global__ void moe_grouped_down_slot_q4k_q8_kernel(const uint8_t* __restrict__ 
         const int rem = end - t;
         if constexpr (MAX_NT >= 4) {
             if (rem >= 4) {
-                moe_q4k_down_slot_step<4>(w_row, moe_mid_q, moe_mid_ds, slot_out, t, row, ff_dim, width, lane);
+                moe_q4k_down_slot_step<4>(w_row, moe_mid_q, moe_mid_ds, slot_out, bucket_slot, t, row, ff_dim, width, lane);
                 t += 4;
                 continue;
             }
             if (rem == 3) {
-                moe_q4k_down_slot_step<3>(w_row, moe_mid_q, moe_mid_ds, slot_out, t, row, ff_dim, width, lane);
+                moe_q4k_down_slot_step<3>(w_row, moe_mid_q, moe_mid_ds, slot_out, bucket_slot, t, row, ff_dim, width, lane);
                 t += 3;
                 continue;
             }
         }
         if (rem >= 2) {
-            moe_q4k_down_slot_step<2>(w_row, moe_mid_q, moe_mid_ds, slot_out, t, row, ff_dim, width, lane);
+            moe_q4k_down_slot_step<2>(w_row, moe_mid_q, moe_mid_ds, slot_out, bucket_slot, t, row, ff_dim, width, lane);
             t += 2;
         } else {
-            moe_q4k_down_slot_step<1>(w_row, moe_mid_q, moe_mid_ds, slot_out, t, row, ff_dim, width, lane);
+            moe_q4k_down_slot_step<1>(w_row, moe_mid_q, moe_mid_ds, slot_out, bucket_slot, t, row, ff_dim, width, lane);
             t += 1;
         }
     }
@@ -8247,6 +8270,12 @@ struct GpuModel::Impl {
 
     // Split hit/miss MoE overlap & opt-in cold-expert pruning knobs
     bool split_hit_overlap = env_flag_default_on("TINTERO_QWEN4_HIT_OVERLAP");
+    int overlap_grouped_min_m = []() {
+        const char* v = std::getenv("TINTERO_QWEN4_OVERLAP_GROUPED");
+        if (!v || !*v) return 2;
+        const int n = std::atoi(v);
+        return (n <= 0) ? 0 : std::max(2, n);
+    }();
     bool cpu_moe_enabled = env_flag("TINTERO_QWEN4_CPU_MOE");
     int cpu_promote_thresh = []() {
         const char* v = std::getenv("TINTERO_QWEN4_CPU_PROMOTE");
@@ -8257,6 +8286,11 @@ struct GpuModel::Impl {
         return v ? std::clamp(std::atoi(v), 0, 100) : 0;
     }();
     bool cpu_ram_only = env_flag_default_on("TINTERO_QWEN4_CPU_RAM_ONLY");
+    bool cpu_async_overlap = env_flag_default_on("TINTERO_QWEN4_CPU_ASYNC_OVERLAP");
+    int cpu_disk_split_pct = []() {
+        const char* v = std::getenv("TINTERO_QWEN4_CPU_DISK_SPLIT_PCT");
+        return v ? std::clamp(std::atoi(v), 0, 100) : -1;
+    }();
     float* h_cpu_hidden = nullptr;
     size_t h_cpu_hidden_cap = 0;
     float* h_cpu_moe_out = nullptr;
@@ -11196,31 +11230,93 @@ struct GpuModel::Impl {
             // overlap with PCIe miss uploads on `copy_stream`. Hits are never pruned, so passing
             // exp_w=nullptr avoids any concurrent read while copy_stream updates d_exp_w.
             const int slots = k_used * M;
-            if (L.moe_fused) {
-                dispatch_quant(L.gate_up_exps.type, [&](auto tag) {
-                    moe_fused_gate_up_swiglu_filtered_kernel<decltype(tag)::value, true>
-                        <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
-                            L.gate_up_exps.data, L.gate_up_exps.row_bytes, L.gate_up_exps.expert_bytes,
-                            d_hidden.as<float>(), d_exp_ids.as<int>(), nullptr,
-                            d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used);
-                });
+            const TensorView& gate_tv = L.moe_fused ? L.gate_up_exps : L.gate_exps;
+            const TensorView& up_tv = L.moe_fused ? L.gate_up_exps : L.up_exps;
+            const bool use_overlap_grouped =
+                (overlap_grouped_min_m > 0) && (M >= overlap_grouped_min_m) &&
+                !batch_decode && tensor_cores && (cc_major >= 8) && !env_flag("TINTERO_QWEN4_MOE_FP16") &&
+                gate_tv.type == QUANT_Q4_K && up_tv.type == QUANT_Q4_K &&
+                L.down_exps.type == QUANT_Q4_K &&
+                (width % 256 == 0) && (ff_dim % 256 == 0) && (n_experts <= 256);
+
+            auto launch_overlap_grouped = [&](int want_hit, const float* w_filter, const int* row_filter) {
+                const int max_active = std::min(n_experts, slots);
+                const size_t pairs = size_t(slots);
+                const uint8_t* up_data = L.moe_fused ? (gate_tv.data + size_t(ff_dim) * gate_tv.row_bytes) : up_tv.data;
+
+                moe_bucket_tokens_kernel<<<1, 256, 0, stream>>>(
+                    d_exp_ids.as<int>(), w_filter, M, k_used, n_experts,
+                    d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), nullptr, nullptr,
+                    d_active_experts.as<int>(), d_n_active.as<int>(),
+                    d_hit_rows.as<int>(), row_filter, want_hit, d_bucket_pos.as<int>());
+
+                if (M == 2) {
+                    moe_grouped_gate_up_q4k_q8_kernel<2><<<dim3((ff_dim + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
+                        gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                        up_data, up_tv.row_bytes, up_tv.expert_bytes,
+                        d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid.as<float>(),
+                        width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
+                } else {
+                    moe_grouped_gate_up_q4k_q8_kernel<4><<<dim3((ff_dim + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
+                        gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                        up_data, up_tv.row_bytes, up_tv.expert_bytes,
+                        d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid.as<float>(),
+                        width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
+                }
+
+                const int m_blks = static_cast<int>(pairs) * (ff_dim >> 5);
+                d_moe_mid_q8.alloc(pairs * ff_dim * sizeof(int8_t));
+                d_moe_mid_ds.alloc(size_t(m_blks) * sizeof(__half2));
+                quantize_to_q8_1_kernel<float><<<(m_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
+                    d_moe_mid.as<float>(), d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(), m_blks);
+
+                if (M == 2) {
+                    moe_grouped_down_slot_q4k_q8_kernel<2><<<dim3((width + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
+                        L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
+                        d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                        d_exp_offsets.as<int>(), d_moe_down_parts.as<float>(), ff_dim, width, L.slot_of(),
+                        d_active_experts.as<int>(), d_n_active.as<int>(), d_bucket_pos.as<int>());
+                } else {
+                    moe_grouped_down_slot_q4k_q8_kernel<4><<<dim3((width + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
+                        L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
+                        d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                        d_exp_offsets.as<int>(), d_moe_down_parts.as<float>(), ff_dim, width, L.slot_of(),
+                        d_active_experts.as<int>(), d_n_active.as<int>(), d_bucket_pos.as<int>());
+                }
+            };
+
+            if (use_overlap_grouped) {
+                ensure_hidden_q8(M);
+                launch_overlap_grouped(/*want_hit=*/1, /*w_filter=*/nullptr, /*row_filter=*/nullptr);
             } else {
-                dispatch_quant(L.gate_exps.type, [&](auto tag) {
-                    moe_sep_gate_up_swiglu_filtered_kernel<decltype(tag)::value, true>
-                        <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
-                            L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
-                            L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
-                            d_hidden.as<float>(), d_exp_ids.as<int>(), nullptr,
-                            d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used, share_gate_up_input);
+                if (L.moe_fused) {
+                    dispatch_quant(L.gate_up_exps.type, [&](auto tag) {
+                        moe_fused_gate_up_swiglu_filtered_kernel<decltype(tag)::value, true>
+                            <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
+                                L.gate_up_exps.data, L.gate_up_exps.row_bytes, L.gate_up_exps.expert_bytes,
+                                d_hidden.as<float>(), d_exp_ids.as<int>(), nullptr,
+                                d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used);
+                    });
+                } else {
+                    dispatch_quant(L.gate_exps.type, [&](auto tag) {
+                        moe_sep_gate_up_swiglu_filtered_kernel<decltype(tag)::value, true>
+                            <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
+                                L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
+                                L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
+                                d_hidden.as<float>(), d_exp_ids.as<int>(), nullptr,
+                                d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used, share_gate_up_input);
+                    });
+                }
+                dispatch_quant(L.down_exps.type, [&](auto tag) {
+                    moe_down_parts_filtered_kernel<decltype(tag)::value, true>
+                        <<<dim3((width + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
+                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
+                            d_moe_mid.as<float>(), d_exp_ids.as<int>(), nullptr,
+                            d_hit_rows.as<int>(), L.slot_of(), d_moe_down_parts.as<float>(), ff_dim, width);
                 });
             }
-            dispatch_quant(L.down_exps.type, [&](auto tag) {
-                moe_down_parts_filtered_kernel<decltype(tag)::value, true>
-                    <<<dim3((width + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
-                        L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
-                        d_moe_mid.as<float>(), d_exp_ids.as<int>(), nullptr,
-                        d_hit_rows.as<int>(), L.slot_of(), d_moe_down_parts.as<float>(), ff_dim, width);
-            });
 
             int used_bypass_bank = -1;
             BypassClears bypass_clears;
@@ -11234,32 +11330,36 @@ struct GpuModel::Impl {
             tick(kExpertUpload, M);
 
             if (has_misses) {
-                const float* w_filter = cold_prune ? d_exp_w.as<float>() : nullptr;
-                if (L.moe_fused) {
-                    dispatch_quant(L.gate_up_exps.type, [&](auto tag) {
-                        moe_fused_gate_up_swiglu_filtered_kernel<decltype(tag)::value, false>
-                            <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
-                                L.gate_up_exps.data, L.gate_up_exps.row_bytes, L.gate_up_exps.expert_bytes,
-                                d_hidden.as<float>(), d_exp_ids.as<int>(), w_filter,
-                                d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used);
-                    });
+                const float* w_filter = (cold_prune || cpu_used) ? d_exp_w.as<float>() : nullptr;
+                if (use_overlap_grouped) {
+                    launch_overlap_grouped(/*want_hit=*/0, w_filter, L.slot_of());
                 } else {
-                    dispatch_quant(L.gate_exps.type, [&](auto tag) {
-                        moe_sep_gate_up_swiglu_filtered_kernel<decltype(tag)::value, false>
-                            <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
-                                L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
-                                L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
-                                d_hidden.as<float>(), d_exp_ids.as<int>(), w_filter,
-                                d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used, share_gate_up_input);
+                    if (L.moe_fused) {
+                        dispatch_quant(L.gate_up_exps.type, [&](auto tag) {
+                            moe_fused_gate_up_swiglu_filtered_kernel<decltype(tag)::value, false>
+                                <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
+                                    L.gate_up_exps.data, L.gate_up_exps.row_bytes, L.gate_up_exps.expert_bytes,
+                                    d_hidden.as<float>(), d_exp_ids.as<int>(), w_filter,
+                                    d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used);
+                        });
+                    } else {
+                        dispatch_quant(L.gate_exps.type, [&](auto tag) {
+                            moe_sep_gate_up_swiglu_filtered_kernel<decltype(tag)::value, false>
+                                <<<dim3((ff_dim + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
+                                    L.gate_exps.data, L.gate_exps.row_bytes, L.gate_exps.expert_bytes,
+                                    L.up_exps.data, L.up_exps.row_bytes, L.up_exps.expert_bytes,
+                                    d_hidden.as<float>(), d_exp_ids.as<int>(), w_filter,
+                                    d_hit_rows.as<int>(), L.slot_of(), d_moe_mid.as<float>(), width, ff_dim, k_used, share_gate_up_input);
+                        });
+                    }
+                    dispatch_quant(L.down_exps.type, [&](auto tag) {
+                        moe_down_parts_filtered_kernel<decltype(tag)::value, false>
+                            <<<dim3((width + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
+                                L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
+                                d_moe_mid.as<float>(), d_exp_ids.as<int>(), w_filter,
+                                d_hit_rows.as<int>(), L.slot_of(), d_moe_down_parts.as<float>(), ff_dim, width);
                     });
                 }
-                dispatch_quant(L.down_exps.type, [&](auto tag) {
-                    moe_down_parts_filtered_kernel<decltype(tag)::value, false>
-                        <<<dim3((width + 3) / 4, slots), dim3(32, 4), 0, stream>>>(
-                            L.down_exps.data, L.down_exps.row_bytes, L.down_exps.expert_bytes,
-                            d_moe_mid.as<float>(), d_exp_ids.as<int>(), w_filter,
-                            d_hit_rows.as<int>(), L.slot_of(), d_moe_down_parts.as<float>(), ff_dim, width);
-                });
                 if (bypass_clears.count > 0) {
                     clear_bypass_row_of_kernel<<<1, 32, 0, stream>>>(d_row_of.as<int>(), bypass_clears);
                 }
@@ -12108,12 +12208,32 @@ struct GpuModel::Impl {
         int layer_id = -1;
         int M = 0;
         bool is_decode = false;
+        bool async_dispatched = false;
         std::vector<int> miss_slots;
         std::vector<float> orig_w;
+        std::vector<ik2::tier::HostExpertStore::PinHandle> pins;
     };
 
-    void run_pending_cpu_moe(const PendingCpuMoe& p) {
+    void unpin_pending_cpu(PendingCpuMoe& p) {
+        for (const auto& ph : p.pins) {
+            host_store.unpin_ram_slot(ph);
+        }
+        p.pins.clear();
+    }
+
+    void run_pending_cpu_moe(PendingCpuMoe& p) {
         if (p.miss_slots.empty()) return;
+        if (p.async_dispatched) {
+            cpu_moe_q4k_wait();
+            unpin_pending_cpu(p);
+            p.async_dispatched = false;
+            check_cuda(cudaMemcpyAsync(d_cpu_moe_out.ptr, h_cpu_moe_out,
+                                       size_t(p.M) * width * sizeof(float),
+                                       cudaMemcpyHostToDevice, copy_stream), "upload cpu moe out");
+            check_cuda(cudaEventRecord(cpu_out_done_ev, copy_stream), "record cpu_out_done");
+            check_cuda(cudaStreamWaitEvent(stream, cpu_out_done_ev, 0), "wait cpu_out_done");
+            return;
+        }
         const int ol = cache.offload_layer[p.layer_id];
         const size_t count = size_t(p.M) * k_used;
         // P18 Fast path: zero-alloc direct RAM lookup + zero-copy mapped output (no fetch_batch, no H2D, no event sync!)
@@ -12367,7 +12487,12 @@ struct GpuModel::Impl {
                     }
                 }
                 if (n_cands > 0) {
-                    const int cpu_target = (n_cands * cpu_split_pct + 50) / 100;
+                    int n_ram = 0;
+                    for (int c = 0; c < n_cands; ++c) n_ram += cands[c].in_ram ? 1 : 0;
+                    const int n_disk = n_cands - n_ram;
+                    const int eff_split_pct =
+                        (n_disk > 0 && cpu_disk_split_pct >= 0) ? cpu_disk_split_pct : cpu_split_pct;
+                    const int cpu_target = (n_cands * eff_split_pct + 50) / 100;
                     // Prefer RAM-resident single-token cold experts for CPU (zero NVMe stall, worst PCIe amortization).
                     std::sort(cands, cands + n_cands, [](const MissCand& a, const MissCand& b) {
                         if (a.in_ram != b.in_ram) return a.in_ram > b.in_ram;
@@ -12464,6 +12589,41 @@ struct GpuModel::Impl {
 
         if (cache.missed.empty() && cpu_miss_slots.empty() && !weights_modified) {
             return false;
+        }
+
+        if (use_cpu_moe && !cpu_miss_slots.empty() && pending_cpu_out) {
+            pending_cpu_out->layer_id = L.id;
+            pending_cpu_out->M = M;
+            pending_cpu_out->is_decode = is_decode;
+            pending_cpu_out->async_dispatched = false;
+            pending_cpu_out->miss_slots = std::move(cpu_miss_slots);
+            pending_cpu_out->orig_w = std::move(cpu_orig_w);
+            pending_cpu_out->pins.clear();
+            if (cpu_used_out) *cpu_used_out = true;
+
+            const int ol = cache.offload_layer[L.id];
+            if (cpu_async_overlap && count <= 64 && ol >= 0 && host_store.active) {
+                const uint8_t* slot_ptrs[64] = {};
+                bool all_ram = true;
+                pending_cpu_out->pins.reserve(pending_cpu_out->miss_slots.size());
+                for (int sl : pending_cpu_out->miss_slots) {
+                    ik2::tier::HostExpertStore::PinHandle ph;
+                    const uint8_t* ptr = host_store.get_ram_ptr_touch_pin(ol, h_route_ids[sl], is_decode, &ph);
+                    if (!ptr) { all_ram = false; break; }
+                    slot_ptrs[sl] = ptr;
+                    pending_cpu_out->pins.push_back(ph);
+                }
+                if (all_ram) {
+                    pending_cpu_out->async_dispatched = cpu_moe_q4k_forward_async(
+                        M, width, ff_dim, k_used, h_cpu_hidden, h_route_ids,
+                        pending_cpu_out->orig_w.data(), slot_ptrs, h_cpu_moe_out, false);
+                    if (!pending_cpu_out->async_dispatched) {
+                        unpin_pending_cpu(*pending_cpu_out);
+                    }
+                } else {
+                    unpin_pending_cpu(*pending_cpu_out);
+                }
+            }
         }
 
         // Ensure previous layer's MoE compute kernels have finished reading any evicted VRAM slot
@@ -12600,14 +12760,7 @@ struct GpuModel::Impl {
                 }
             }
 
-            if (use_cpu_moe && !cpu_miss_slots.empty() && pending_cpu_out) {
-                pending_cpu_out->layer_id = L.id;
-                pending_cpu_out->M = M;
-                pending_cpu_out->is_decode = is_decode;
-                pending_cpu_out->miss_slots = std::move(cpu_miss_slots);
-                pending_cpu_out->orig_w = std::move(cpu_orig_w);
-                if (cpu_used_out) *cpu_used_out = true;
-            } else if (use_cpu_moe && !cpu_miss_slots.empty()) {
+            if (use_cpu_moe && !cpu_miss_slots.empty() && !pending_cpu_out) {
                 const int ol = cache.offload_layer[L.id];
                 static constexpr size_t kCpuHostBank = 32;
                 std::vector<int> uniq_exp;
@@ -12702,6 +12855,13 @@ struct GpuModel::Impl {
             check_cuda(cudaStreamWaitEvent(stream, upload_done_ev, 0), "wait upload_done");
             return !cache.missed.empty();
         } catch (...) {
+            if (pending_cpu_out && pending_cpu_out->async_dispatched) {
+                cpu_moe_q4k_wait();
+                pending_cpu_out->async_dispatched = false;
+            }
+            if (pending_cpu_out) {
+                unpin_pending_cpu(*pending_cpu_out);
+            }
             cudaStreamSynchronize(copy_stream);
             for (const auto& res : cache.reserved_demotes) {
                 host_store.abort_demote(res);
