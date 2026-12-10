@@ -113,13 +113,15 @@ export TINTERO_QWEN4_COPY_DRAFT=${TINTERO_QWEN4_COPY_DRAFT:-1}
 
 CFG=$(mktemp /tmp/tintero_cfg_XXXXXX.json)
 python3 - "$CFG" "$TINTERO_BIN" "$TINTERO_SRC" "$M" "$CTX" "${DRAFT_ARGS[@]}" <<'PY'
-import json, sys
+import json, os, sys
+from pathlib import Path
 cfg_path, exe, cwd, model, ctx, *draft_args = sys.argv[1:]
 cfg = {
     "exe": exe,
     "cwd": cwd,
     "gpu": 0,
     "backend": "cuda",
+    "model_name": os.environ.get("MODEL_NAME") or Path(model).stem,
     "args": ["--model", model, "--ctx", str(ctx), "--serve"] + draft_args,
 }
 with open(cfg_path, "w") as f:

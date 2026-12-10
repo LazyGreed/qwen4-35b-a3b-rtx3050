@@ -6336,8 +6336,13 @@ def main(argv=None) -> int:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."],
             tok_s=float(os.environ.get("MAYA_MOCK_TOK_S") or 0) or None), None, {}
+    default_model_name = "mock"
+    if a.engine == "tintero":
+        _args = cfg.get("args") or []
+        _m = next((_args[i + 1] for i in range(len(_args) - 1) if _args[i] == "--model" and _args[i + 1]), "")
+        default_model_name = Path(_m).stem if _m else "tintero"
     svc = Service(engine, tok, template,
-                  model_name=cfg.get("model_name", "inkling-2-mini" if a.engine == "tintero" else "mock"), vision=vision,
+                  model_name=cfg.get("model_name") or default_model_name, vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
     if getattr(engine, "multi", 0) > 1:                 # n conversations at once: n places in the FIFO
