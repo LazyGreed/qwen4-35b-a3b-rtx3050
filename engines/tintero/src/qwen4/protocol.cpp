@@ -812,19 +812,26 @@ struct Session {
                                 best_d = d;
                             }
                         }
-                        // P20: fast-promote K on full-accept streaks so high-acceptance workloads
-                        // (e.g. VERBATIM_EDIT / REASONING_4K) reach K=5..7 in a few rounds instead
-                        // of getting trapped at K=3 waiting for 24-round probes.
+                        // P20c: gated fast-promote + 24-round probe cadence.
+                        // On a 2-round full-accept streak, jump K -> min(adapt_max, got + 2)
+                        // only if next_d is untried (<2 samples) or its measured tok/ms is
+                        // competitive (>= 0.92 * best_tps), preventing repeated jumps into a
+                        // known-slower higher K on noisy mid-accept workloads (SUSTAINED_2K Approx).
                         if (acc_this == got && got < adapt_max) {
                             ++adapt_full_streak;
                         } else {
                             adapt_full_streak = 0;
                         }
-                        if (adapt_full_streak >= 2 && got < adapt_max) {
-                            adapt_n = std::min(adapt_max, got + 2);
+                        const int next_d = std::min(adapt_max, got + 2);
+                        const double next_tps = (cost_cnt[next_d] > 0)
+                            ? (cost_commit[next_d] / std::max(1.0, cost_ms[next_d]))
+                            : 0.0;
+                        const bool next_viable = (cost_cnt[next_d] < 2) || (next_tps >= 0.92 * best_tps);
+                        if (adapt_full_streak >= 2 && got < adapt_max && next_viable) {
+                            adapt_n = next_d;
                             adapt_full_streak = 0;
-                        } else if ((cost_rounds % 12) == 0) {
-                            const int probe = ((cost_rounds / 12) % 2 == 0)
+                        } else if ((cost_rounds % 24) == 0) {
+                            const int probe = ((cost_rounds / 24) % 2 == 0)
                                 ? std::min(hi, best_d + 1)
                                 : std::max(adapt_min, best_d - 1);
                             adapt_n = probe;
