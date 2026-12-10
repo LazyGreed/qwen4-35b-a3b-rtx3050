@@ -1,87 +1,58 @@
 # Architecture & Hardware Roofline
 
-*Mechanistic research note on serving `Qwen4-35B-A3B-Cyber-Q4_K_M` (`30.63 GiB`) at `131,072` context on an `RTX 3050 6 GB` laptop (`sm_86`, `i5-12450HX`, `19.2 GiB DDR5`).*
+This note models the exact physical bottlenecks of serving `Qwen4-35B-A3B-Cyber` (`Q4_K_M`, `30.63 GiB`) on a `5,826 MiB` VRAM laptop GPU and documents each verified kernel/runtime win (`P4–P18`) alongside falsified hypotheses (`P18` zero-copy, `P19` `M=63`).
 
 ## 1. The Physical Deficit
 
-A `30.63 GiB` checkpoint cannot stay resident in `5.69 GiB` usable VRAM + `19.2 GiB` physical RAM. Even before allocating `131K` KV cache, scratch buffers, DFlash2 (`412 MiB`), and OS pages, there is a hard **`5.74 GiB` capacity deficit**. Every decode step therefore runs across a four-tier memory hierarchy:
+`Qwen4-35B-A3B` has `40` layers (`30` linear recurrent DeltaNet + `10` full GQA attention) and `256` MoE experts per layer (`10,240` total; `top-8` routed + `1` shared). Each expert is `~2.82 MiB` (`Q4_K` gate/up + `Q6_K` down), totaling `28.8 GiB` of MoE weights plus `~2.91 GiB` of resident dense weights, buffers, and DFlash2 `Q8_0` drafter.
 
-```mermaid
-flowchart LR
-  NVMe["NVMe O_DIRECT\n0.43 GB/s QD1 / 0.75 GB/s QD3"] -->|"Disk misses (~12–17%)"| RAM["HostExpertStore (Pinned DDR5)\n8 GiB (~4,854 slots)"]
-  RAM -->|"PCIe 4.0 x8 H2D\n12.74 GB/s (0.139 ms/exp)"| VRAM["Elastic VramPool\n1.39 GiB (843 slots)"]
-  RAM -->|"P13 Exact Split (80%)\nAVX-VNNI 32.1 GB/s"| CPU["i5-12450HX CPU MoE"]
-  VRAM -->|"192 GB/s GDDR6"| GPU["RTX 3050 Compute\nGDN + QSA + Dense + Hit MoE"]
-  CPU -->|"32 KB partial sum"| GPU
-  GPU -->|"Verify + Commit"| Spec["DFlash2 (P9/P11) + Copy-Draft (P12)"]
+```
+30.63 GiB Q4_K_M on Samsung PM9A1 TLC (4.55 GB/s QD6 O_DIRECT; 5.0x vs Micron QLC)
+  └── 8,192 MiB Pinned Host RAM Expert Cache (2,904 experts = 28.4%, AVX-VNNI @ 32.1 GB/s)
+        └── 5,826 MiB RTX 3050 VRAM (2.91 GiB dense + 2,380 MiB Elastic Cache = 843 experts = 8.2% = 21/layer)
+              └── PCIe 4.0 x8 (12.74 GB/s H2D, asyncEngineCount=2)
 ```
 
-Direct microbenchmarks on this machine establish the physical ceilings:
+At `1` uncached token (`M=1`, `k=8`), loading `40 × 8 = 320` experts requires `902 MiB` of weight traffic:
 
-| Tier / Path | Measured Rate | Cost per `1.6875 MiB` Expert |
-|---|---:|---:|
-| GPU GDDR6 (`sm_86`) | `192 GB/s` (spec) | `0.009 ms` |
-| CPU DDR5 (`AVX-VNNI` `Q4_K × Q8_K`) | `32.1 GB/s` | `0.055 ms` |
-| PCIe Gen4 ×8 (`asyncEngineCount=2`) | `12.74 GB/s` H2D / `13.02 GB/s` D2H | `0.139 ms` |
-| Micron NVMe `O_DIRECT` (3 serial `576 KiB` `pread`s) | `0.43 GB/s` | `4.107 ms` |
-| Micron NVMe `O_DIRECT` (3 parallel `pread`s, `QD=3`) | `0.75 GB/s` | `2.352 ms` (`1.75x`) |
+$$\text{Roofline}_{M=1} = \frac{12.74\text{ GB/s}}{0.902\text{ GB/tok}} \approx 14.1\text{ tok/s (RAM-warm)} \qquad \text{or} \qquad \frac{4.55\text{ GB/s}}{0.902\text{ GB/tok}} \approx 5.0\text{ tok/s (PM9A1 cold)}$$
 
-**Key takeaway:** One cold NVMe expert read (`4.11 ms` serial) costs as much as **~30 PCIe expert uploads**. On `Approx` (`34.7 misses/tok`, `58.6 MiB/tok`), raw PCIe transfer needs only `~4.8 ms/tok`, while `~4.4` disk reads/tok explain the remaining `~12–13 ms/tok` of the `17.56 ms/tok` measured `upload` wall.
+## 2. Speculative Cycle Economics & The 6 GB Silicon Ceiling
 
-## 2. Speculative Cycle Economics & The 200 TPS Ceiling
+Drafting `K` tokens with DFlash2 `Q8_0` (or suffix-copy) and verifying `M = K + 1` tokens in one forward pass amortizes every expert load across all `M` tokens. For a cycle accepting $\bar{a}$ tokens:
 
-Speculative decoding shifts the unit of optimization from single tokens to verification cycles:
+$$t_{\text{cycle}}(K) = t_{\text{draft}}(K) + t_{\text{dense}}(M) + \frac{B_{\text{PCIe}}(M)}{12.74\text{ GB/s}} + \frac{B_{\text{SSD}}(M)}{4.55\text{ GB/s}}, \qquad \text{TPS} = \frac{\bar{a}}{t_{\text{cycle}}(K)}$$
 
-`TPS = E[committed tokens / cycle] / E[T_cycle]`
+**Why `200 tok/s` is physically unreachable on 6 GB (`Q4_K_M`):**
+At `M=8` (`max_copy=7`, peak `VERBATIM_EDIT` regime), telemetry measures `~57 MiB/tok` PCIe (`4.5 ms/tok` @ `12.74 GB/s`) + `3.8 MB/tok` SSD (`0.8 ms/tok` @ `4.55 GB/s`) + `2.91 GiB / 192 GB/s / 7 = 2.2 ms/tok` dense = **`~7.5 ms/tok` (`~133 tok/s`) absolute zero-overhead hardware floor** before CUDA compute, kernel launch latency, DFlash2 overhead, or partial accepts. Widening `M > 8` (`P19`: `M=16..63`) touches `40–60` unique experts/layer, exceeding the **`21` VRAM slots/layer** limit and thrashing both VRAM and SSD caches.
 
-Live `TINTERO_QWEN4_PROFILE=1` instrumentation on `RUST_1K` (`KV_GPU=4`, `PROTECT_AHEAD=8`) decomposes where every millisecond goes:
+## 3. Memory Hierarchy & Elastic VRAM (`P5–P8, P14, P15`)
 
-| Track | VRAM Hit | PCIe Upload | Disk Read | Verify `upload` | Non-Upload Compute | Warm DFlash2 (`draft` / `verify` / `acc`) |
-|---|---:|---:|---:|---:|---:|---|
-| **Exact (`CAP=0`, GPU-only)** | `36.1%` | `251.1 MiB/tok` | `12.6 MiB/tok` | `45.44 ms/tok` (76.3%) | `14.15 ms/tok` | `6.52 ms` / `137.3 ms` / `0.853` |
-| **Approx (`P5–P9`, GPU-only)** | `67.1%` | `62.3 MiB/tok` | `4.6 MiB/tok` | `16.00 ms/tok` (55.8%) | `12.65 ms/tok` | `6.86 ms` / `57.4 ms` / `0.910` |
+- **Elastic VRAM Cache + `KV_GPU_LAYERS=4` (`P6`):** Keeps 4 of 10 full-attention KV layers resident in VRAM (`+36.3%` at `92.6K` context), host-mapping the other 6 (`KV_HOST=1`) for `0` OOM up to `131,072` context.
+- **Cooperative Tiering (`P7`) + `HOST_CACHE_MIB=8192`:** Pins `2,904` experts in host RAM without `VmSwap` thrashing (unlike `10240 MiB` which pushed `947 MiB` into `zram0`).
+- **Offset-Sorted Parallel `O_DIRECT` + Samsung PM9A1 (`P15`):** Flattened `HostExpertStore::fetch_batch` Pass 3 into offset-sorted per-tensor `O_DIRECT` reads across `io_pool`. Moving the `30.63 GiB` GGUF from Micron QLC (`0.68–0.90 GB/s`) to Samsung PM9A1 TLC (`1.78 / 3.41 / 4.55 GB/s` at `QD=1/3/6`, `4.0x–6.7x` faster) nearly doubled cold Exact throughput (`10.69 -> 19.50 tok/s`).
+- **Layer-Aware `P14` Prefetch:** Non-blocking prefetch thread warms next-layer RAM misses while GPU computes current layer (`~4–6%` cold-miss reduction).
 
-**Why 200 TPS (`5.0 ms/tok`) is unreachable via kernel micro-optimizations alone:** Even if `upload` were reduced to **`0.0 ms/tok`**, `2.91 GiB` of dense weights on `192 GB/s` GDDR6 plus `12.65–14.15 ms/verified-tok` compute and `6.8 ms` draft overhead caps `acc = 0.9` at **`~47–51 tok/s`**. Crossing `100–200 tok/s` requires **both** `acc >= 5–6` tokens/cycle **and** `< 20 MiB/tok` upload.
+## 4. Exact vs. Approximate Compute Tracks (`P5, P13, P16, P17, P18`)
 
-## 3. Memory Hierarchy & Elastic VRAM (`P5–P8, P14`)
-
-1. **Host Embeddings (`HOST_EMBD=1`):** Moving `token_embd.weight` to host RAM frees `~500 MiB` VRAM, expanding `VramPool` to **`843` slots (`1.39 GiB`)** and lifting short code-edit decode `24.56 -> 42.04 tok/s` (`+71.2%`).
-2. **Hybrid GPU-Hot / Host-Cold KV (`P6`, `KV_GPU_LAYERS=4`):** Pure GPU elastic KV OOMs at `65,536` tokens; pure host-mapped KV (`KV_HOST=1`) scales to `131K` but slows attention. Placing the first `4/10` attention layers on GPU elastic VMM and `6/10` on host-mapped `Q4_0` RAM lifts `92.6K` occupied decode `17.48 -> 23.82 tok/s` (`+36.3%`) and passes exact `114,699`-token 3-needle recall (`21.38 tok/s`, `5,563 MiB` VRAM).
-3. **Cyclic Belady Lookahead (`P7`, `PROTECT_AHEAD=8`):** Two-pass eviction in `pick_vram_victim` protects upcoming layers `(L+1..L+8) mod 40` from decode eviction, lifting `RUST_1K` cold warmup `29.48 -> 33.48 tok/s` (`+13.6%`).
-4. **Opt-In Prefix Caching (`P8`, `PREFIX=1`):** Cuts `TOOL_CALLING` TTFT `43.9x` (`5.80s -> 0.132s`, `50.5x` less SSD) and `VERBATIM_EDIT` TTFT `1,400x` (`5.60s -> 0.004s`), trading `~128 MiB` VRAM; kept opt-in.
-5. **Skip-Sync on RAM-Only Batches (`P14`):** Skips `cudaEventSynchronize(stage_ev)` when all missed experts in a batch already reside in `HostExpertStore` RAM (`upload` `17.90 -> 17.56 ms/tok`).
-
-## 4. Exact vs. Approximate Compute Tracks (`P5, P13`)
-
-### Exact Track (`q4km-lossless`, `COLD_CAP=0`) — P13 Parallel CPU+GPU Split
-
-With `k=8` unpruned, `~155` experts miss VRAM per token. Running 100% on GPU saturates PCIe (`260.7 MiB/tok`, `10.40 tok/s`) while leaving the 12-thread AVX-VNNI CPU idle. Sending all misses to CPU starves PCIe (`11.27 tok/s`).
-
-**P13 (`TINTERO_QWEN4_CPU_SPLIT_PCT=80`)** splits decode misses concurrently:
-- **CPU AVX-VNNI (`moe_cpu_avx.cpp`, `schedule(guided, 16)` for Alder Lake P+E cores):** Evaluates up to `80%` of unique misses, strictly preferring **RAM-resident, single-token cold experts** (zero NVMe stall, worst PCIe amortization, zero VRAM eviction).
-- **GPU PCIe (`copy_stream`):** Asynchronously DMA-uploads multi-token shared, hot, and disk-cold experts in parallel with GPU hit-expert compute and CPU AVX-VNNI.
-
-Result on `8G RAM` (`0 MiB` swap): **`10.40 -> 17.77 tok/s` (`+70.9%` lossless)**, VRAM hit `24.9% -> 37.4%`, PCIe upload **`260.7 -> 51.0 MiB/tok` (`5.1x` less)**. On Approx (`1–2` misses/layer), OpenMP wakeup outweighs 1-expert DMA, so `q4km-dflash2` keeps `CPU_MOE=0`.
+### Exact Track (`q4km-lossless`, `COLD_CAP=0`) — Hybrid CPU-RAM || GPU-Miss Engine
+1. **P13 CPU+GPU Split (`CPU_SPLIT_PCT=70`):** Routes RAM-resident cold misses to CPU `AVX-VNNI` (`32.1 GB/s`) instead of saturating PCIe 4.0 ×8 (`12.74 GB/s`), lifting single-prompt Exact `10.40 -> 17.77 tok/s`.
+2. **P16 Async CPU-RAM || GPU-Miss Overlap:** Decoupled `PendingCpuMoe` + `cpu_out_done_ev` in `gpu_engine.cu` so GPU `if (has_misses)` kernels launch *before* `cpu_moe_q4k_forward()`, running CPU RAM experts concurrently with GPU VRAM/DMA misses (`20.61 -> 23.02 tok/s`).
+3. **P17 `ColdMoeWorkerPool` + Zero-Barrier `AVX-VNNI`:** Adapted Wave 100–104 patterns (`0x1d1e/qwen4-35b-a3b-rtx5070ti`) into `moe_cpu_avx.cpp`: persistent `4P+4E`-pinned (`8` physical cores) spin-wait pool (`0` OpenMP barriers), zero-barrier pipelined Phase 1 -> Phase 2 atomic tile stealing with inline L1/L2 last-tile `quantize_q8k`, and 4-row `M==1` + `MT=1..4` zero-spill `Q4_K` `AVX-VNNI` microkernels (`max_rel <= 2.9e-6`). Lifted single-prompt Exact to **`25.82 tok/s`** (`2.48x` vs P13 GPU baseline) and strict 5-trial Exact `REASONING_4K` to **`19.44 tok/s`** (`20.02` peak).
+4. **P18 Zero-Alloc RAM Fast Path:** Replaced heap allocation in `HostExpertStore` with stack `slot_ptrs[64]` via `get_ram_ptr_touch()`.
 
 ### Approximate Track (`q4km-dflash2`) — Layer-Wise Cold Budgets (`P5`)
-
-Cache-dependent cold pruning alters the MoE sum `y = sum_i w_i E_i(h)` by dropping cold misses beyond a per-layer cap and L2-RMS renormalizing the surviving weights. Uniform `COLD_CAP=3` broke tool calling (`8/10`, `tool/weather_paris FAIL`). Protecting outer layers `[2..6)` and `[34..38)` at `COLD_CAP=4` while capping middle layers `[6..34)` at `COLD_MID_CAP=3` restores `9/10` quality (`tool/weather_paris PASS`, `6/6` needles, continuation PPL `1.518` vs `1.441` Exact) at `2.5–3.3x` speedup.
+Caps cold misses per layer at `COLD_CAP=4` (middle layers `[6..34)` at `COLD_MID_CAP=3`) with L2-RMS weight renormalization. Cuts PCIe/SSD traffic `~3x` while holding **`9/10`** on the quality gate (`PPL 1.518` vs `1.441` Exact). `CPU_MOE=0` remains default for warm Approx (`36.94 tok/s` warm vs `34.89` with `SPLIT_35`, though `SPLIT_35` hits `39.38 tok/s` cold).
 
 ## 5. Speculative Economics (`P4, P9, P11, P12`)
 
-- **Why longer drafts lose on 6 GB VRAM:** In `DRAFT_N` ablation, `DRAFT_N=3` beat stock `DRAFT_N=7` by **`+74.9%`** on Rust (`31.77` vs `18.16 tok/s`) because rejected speculative tokens still trigger MoE expert fetches that thrash the 843-slot VRAM cache (`55.4%` vs `72.4%` hit, `35.2` vs `17.7 GiB` PCIe).
-- **`sm_86` DFlash2 Fusion (`P9`):** Fused `add_rmsnorm_rows_kernel` + shared-activation `Q8_1` quantization cuts `30` kernel launches/draft step.
-- **Cost-Aware Draft Depth (`P11`, `COST_DRAFT=1`):** Online EWMA controller selects `D* = argmax_D (committed / cycle_ms)` instead of optimizing acceptance rate alone.
-- **Zero-Cost Suffix-Copy Drafter (`P12`, `COPY_DRAFT=1`):** Matches `5–6`-token suffixes from recent context in `0.00 ms` with an 8-round cooldown on `<2` accepts (100% lossless via `verify+keep`), lifting `VERBATIM_EDIT` to a `43.67 tok/s` 5-trial median (`47.13 tok/s` peak).
+- **Cost-Aware Adaptive DFlash2 (`P11`):** Dynamically selects draft length `K in [1..7]` from acceptance EMA vs miss penalty.
+- **Suffix-Copy Speculation (`P12`):** Zero-compute `n`-gram suffix copy for verbatim edits and tool templates (`VERBATIM_EDIT` `40.52–43.67 tok/s`, `5/5` AST pass).
 
-## 6. Falsified Hypotheses
+## 6. Falsified Hypotheses (Archived & Reverted)
 
-| Hypothesis | Result on Silicon | Disposition |
-|---|---|---|
-| Smaller RAM/VRAM caps reduce pressure (`Exp #3`) | `4G` `22.02` < `6G` `27.14` < `8G` `31.26`; `VRAM_RES=1024M` `23.97` | **Killed** ([`exp3_ram_vram_sweep.json`](../benchmarks/exp3_ram_vram_sweep.json)) |
-| `HOST_CACHE_MIB=10240` safe default | `+45.9%` cold 1-workload, but `945 MiB` `VmSwap` on 5-trial suite (`SUSTAINED_2K` `11.96 -> 6.32`) | **Reverted to `8192 MiB`** |
-| `BYPASS_VERIFY=1` avoids verify cache pollution | `31.6 tok/s` (`68.5%` hit) vs `32.1 tok/s` (`72.4%` hit) when `0` | **Disabled by default** |
-| `DFlash2 Q4_0` frees VRAM for more speed | `35.59 tok/s` vs `Q8_0` `42.05 tok/s` (lower acceptance + scalar GEMV) | **Kept `Q8_0`** |
-| Uniform `COLD_CAP=3` or `COLD_MASS=0.85` | Failed `tool/weather_paris` (`8/10`) / math (`6.08 tok/s`) | **Rejected** (`P5` outer-layer protection used) |
-| `moe_cpu_avx` row-tiled Phase 3 (`P14`) | `1.40x` faster inside L3, but `38.89 -> 43.75 ms/tok` in 40-layer DRAM streaming | **Reverted to P13** ([`p14_avx_superkernel.json`](../benchmarks/p14_avx_superkernel.json)) |
-| `COPY_DRAFT` `mlen >= 3` | False-fired on Rust syntax (`let mut `, `-> Result<`), dropping `RUST_1K` to `30.41` | **Tightened to `mlen in {5, 6}` + cooldown** |
+| Experiment | Hypothesis | Measured Outcome | Decision |
+|---|---|---|---|
+| **P18 Zero-Copy Mapped Read** | Read `cudaHostAllocMapped` CPU MoE output directly in `moe_reduce_parts_kernel` | Uncached PCIe kernel reads stalled `sm_86` warps (`25.82 -> 20.74 tok/s`) vs bulk `cudaMemcpyAsync` DMA | Reverted (`2a9326a`), [receipt](../benchmarks/p18_zerocopy_mapped_approx_split.json) |
+| **P19 63-Token Copy-Verify** | Raise `verify()` to `M=64` (`16->32->63` suffix copy) for tensor-core amortization | Exceeded `21` VRAM slots/layer (`40–60` unique experts/layer), thrashing SSD `1,202 -> 2,933 MB`; `VERBATIM_EDIT` `40.52 -> 29.49`, `AGENTIC_REAL` `28.74 -> 23.55` | Reverted (`ea36855`), [receipts](../benchmarks/p19_copy63_approx.json) |
+| **P10 Host `mlock` + `HOST_CACHE_MIB=10240`** | Lock larger host RAM expert cache | Pushed `947 MiB` into `zram0` `VmSwap` on `SUSTAINED_2K` Exact (`6.32 tok/s`) | Reverted to `8192 MiB` |
