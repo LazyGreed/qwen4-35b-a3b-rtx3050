@@ -477,6 +477,15 @@ struct Session {
             const char* v = std::getenv("TINTERO_QWEN4_COPY_DRAFT");
             return !(v && *v && std::string_view(v) == "0");
         }();
+        // P23: cumulative DFlash2 survival-probability truncation before verify()
+        const double survival_tau = []() {
+            const char* v = std::getenv("TINTERO_QWEN4_DFLASH_SURVIVAL_TAU");
+            return (v && *v) ? std::clamp(std::atof(v), 0.0, 0.99) : 0.0;
+        }();
+        const int survival_min = []() {
+            const char* v = std::getenv("TINTERO_QWEN4_DFLASH_SURVIVAL_MIN");
+            return (v && *v) ? std::clamp(std::atoi(v), 1, 7) : 2;
+        }();
         // P11: per-depth empirical committed tokens / cycle ms (EWMA) for D in [1..7]
         double cost_commit[8] = {};
         double cost_ms[8] = {};
@@ -693,6 +702,18 @@ struct Session {
                     batch = gpu_model->draft_block(
                         id, n_draft, sample_draft ? req.sampling.temp : 0.0, sample_draft ? uniforms : nullptr);
                     got = static_cast<int>(batch.steps.size());
+                    if (survival_tau > 0.0 && got > survival_min) {
+                        double cum_surv = 1.0;
+                        int keep_n = got;
+                        for (int k = 0; k < got; ++k) {
+                            cum_surv *= batch.steps[k].surv_prob;
+                            if (cum_surv < survival_tau) {
+                                keep_n = std::max(survival_min, k + 1);
+                                break;
+                            }
+                        }
+                        got = std::min(got, keep_n);
+                    }
                     for (int k = 0; k < got; ++k) seq[k + 1] = batch.steps[k].token;
                 }
                 const auto t_d1 = Clock::now();

@@ -16,6 +16,7 @@ struct DraftStep {
     int n_candidates = 0;
     int cand_ids[kMaxCandidates] = {};
     double cand_probs[kMaxCandidates] = {};
+    double surv_prob = 1.0;
 };
 
 struct DraftBatch {

@@ -404,6 +404,7 @@ struct SelectorStepOut {
     int token;
     int cand_ids[16];
     double cand_probs[16];
+    double surv_prob;
 };
 
 // DFlash2 conditional lattice walk over top-K (<=16) candidates for rows 0..n_draft-1.
@@ -493,6 +494,7 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
                     }
                 }
                 res.token = s_ids[picked];
+                res.surv_prob = probs[picked];
                 for (int i = 0; i < top_k; ++i) {
                     res.cand_ids[i] = s_ids[i];
                     res.cand_probs[i] = probs[i];
@@ -503,6 +505,12 @@ __global__ void selector_walk_kernel(const RankedLogit* __restrict__ top20_rows,
                 }
             } else {
                 res.token = s_ids[best];
+                double sum = 0.0;
+                const double smax = double(s_scores[best]);
+                for (int i = 0; i < top_k; ++i) {
+                    sum += exp(double(s_scores[i]) - smax);
+                }
+                res.surv_prob = (sum > 0.0) ? (1.0 / sum) : 1.0;
                 for (int i = 0; i < top_k; ++i) {
                     res.cand_ids[i] = s_ids[i];
                     res.cand_probs[i] = (i == best) ? 1.0 : 0.0;

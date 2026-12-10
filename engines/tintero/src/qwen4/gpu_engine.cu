@@ -13608,6 +13608,7 @@ struct GpuModel::Impl {
             DraftStep& st = out.steps[r];
             st.token = h_steps[r].token;
             st.n_candidates = tk;
+            st.surv_prob = h_steps[r].surv_prob;
             for (int k = 0; k < tk; ++k) {
                 st.cand_ids[k] = h_steps[r].cand_ids[k];
                 st.cand_probs[k] = h_steps[r].cand_probs[k];
