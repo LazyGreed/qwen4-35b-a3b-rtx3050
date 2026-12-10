@@ -5968,25 +5968,52 @@ __global__ void moe_grouped_down_slot_kernel(const uint8_t* __restrict__ down_ex
 
 // Fast compact grouped Q4_K x Q8_1 __dp4a MoE gate+up+SwiGLU for M in [2, 32).
 // Handles 1..8 tokens per expert in a SINGLE weight read!
-template <int NT>
-__device__ __forceinline__ void moe_q4k_gate_up_step(const uint8_t* __restrict__ g_row,
-                                                     const uint8_t* __restrict__ u_row,
-                                                     const int8_t* __restrict__ xq_base,
-                                                     const __half2* __restrict__ xds_base,
-                                                     const int* __restrict__ bucket_tok,
-                                                     float* __restrict__ moe_mid,
-                                                     int t, int row, int K, int ff_dim, int lane) {
+template <int NT, int MAX_NT>
+__device__ __forceinline__ void moe_q4k_gate_up_q8_step(const uint8_t* __restrict__ g_base, size_t g_rb,
+                                                        const uint8_t* __restrict__ u_base, size_t u_rb,
+                                                        const int8_t* __restrict__ xq_base,
+                                                        const __half2* __restrict__ xds_base,
+                                                        const int* __restrict__ bucket_tok,
+                                                        int8_t* __restrict__ moe_mid_q,
+                                                        __half2* __restrict__ moe_mid_ds,
+                                                        float (&s_mid)[MAX_NT][32],
+                                                        int t, int row_base, int K, int ff_dim, int warp, int lane) {
     int tids[NT];
     #pragma unroll
     for (int k = 0; k < NT; ++k) tids[k] = bucket_tok[t + k];
-    float g[NT], u[NT];
-    dot_q4k_q8_1_gate_up_rows<NT>(g_row, u_row, xq_base, xds_base, tids, K, lane, g, u);
-    if (lane == 0) {
-        #pragma unroll
-        for (int k = 0; k < NT; ++k) {
-            moe_mid[size_t(t + k) * ff_dim + row] = (g[k] * d_sigmoid(g[k])) * u[k];
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        float g[NT], u[NT];
+        dot_q4k_q8_1_gate_up_rows<NT>(g_base + size_t(r) * g_rb, u_base + size_t(r) * u_rb,
+                                      xq_base, xds_base, tids, K, lane, g, u);
+        if (lane == 0) {
+            #pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                s_mid[k][warp * 4 + r] = (g[k] * d_sigmoid(g[k])) * u[k];
+            }
         }
     }
+    __syncthreads();
+
+    if (warp < NT) {
+        const float v = s_mid[warp][lane];
+        float amax = fabsf(v);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+        const float d = amax * (1.0f / 127.0f);
+        const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int q = __float2int_rn(v * id);
+        moe_mid_q[size_t(t + warp) * ff_dim + row_base + lane] = static_cast<int8_t>(q);
+
+        int qsum = q;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) qsum += __shfl_xor_sync(0xffffffff, qsum, off);
+        if (lane == 0) {
+            moe_mid_ds[size_t(t + warp) * (ff_dim >> 5) + blockIdx.x] = __floats2half2_rn(d, d * float(qsum));
+        }
+    }
+    __syncthreads();
 }
 
 template <int MAX_NT>
@@ -5995,7 +6022,8 @@ __global__ void moe_grouped_gate_up_q4k_q8_kernel(const uint8_t* __restrict__ ga
                                                   const int8_t* __restrict__ hidden_q, const __half2* __restrict__ hidden_ds,
                                                   const int* __restrict__ exp_offsets,
                                                   const int* __restrict__ bucket_tok,
-                                                  float* __restrict__ moe_mid,
+                                                  int8_t* __restrict__ moe_mid_q,
+                                                  __half2* __restrict__ moe_mid_ds,
                                                   int K, int ff_dim,
                                                   const int* __restrict__ slot_of,
                                                   const int* __restrict__ active_experts,
@@ -6005,32 +6033,38 @@ __global__ void moe_grouped_gate_up_q4k_q8_kernel(const uint8_t* __restrict__ ga
     const int start = exp_offsets[exp];
     const int end = exp_offsets[exp + 1];
     if (start == end) return;
-    const int row = blockIdx.x * blockDim.y + threadIdx.y;
-    if (row >= ff_dim) return;
+    const int row_base = blockIdx.x * 32;
+    if (row_base >= ff_dim) return;
+    const int warp = threadIdx.y;
     const int lane = threadIdx.x;
     const size_t e_idx = size_t(slot_of ? slot_of[exp] : exp);
-    const uint8_t* g_row = gate_exps + e_idx * g_eb + size_t(row) * g_rb;
-    const uint8_t* u_row = up_exps + e_idx * u_eb + size_t(row) * u_rb;
+    const uint8_t* g_base = gate_exps + e_idx * g_eb + size_t(row_base + warp * 4) * g_rb;
+    const uint8_t* u_base = up_exps + e_idx * u_eb + size_t(row_base + warp * 4) * u_rb;
+    __shared__ float s_mid[MAX_NT][32];
 
     for (int t = start; t < end; ) {
         const int rem = end - t;
         if constexpr (MAX_NT >= 4) {
             if (rem >= 4) {
-                moe_q4k_gate_up_step<4>(g_row, u_row, hidden_q, hidden_ds, bucket_tok, moe_mid, t, row, K, ff_dim, lane);
+                moe_q4k_gate_up_q8_step<4, MAX_NT>(g_base, g_rb, u_base, u_rb, hidden_q, hidden_ds,
+                                                   bucket_tok, moe_mid_q, moe_mid_ds, s_mid, t, row_base, K, ff_dim, warp, lane);
                 t += 4;
                 continue;
             }
             if (rem == 3) {
-                moe_q4k_gate_up_step<3>(g_row, u_row, hidden_q, hidden_ds, bucket_tok, moe_mid, t, row, K, ff_dim, lane);
+                moe_q4k_gate_up_q8_step<3, MAX_NT>(g_base, g_rb, u_base, u_rb, hidden_q, hidden_ds,
+                                                   bucket_tok, moe_mid_q, moe_mid_ds, s_mid, t, row_base, K, ff_dim, warp, lane);
                 t += 3;
                 continue;
             }
         }
         if (rem >= 2) {
-            moe_q4k_gate_up_step<2>(g_row, u_row, hidden_q, hidden_ds, bucket_tok, moe_mid, t, row, K, ff_dim, lane);
+            moe_q4k_gate_up_q8_step<2, MAX_NT>(g_base, g_rb, u_base, u_rb, hidden_q, hidden_ds,
+                                               bucket_tok, moe_mid_q, moe_mid_ds, s_mid, t, row_base, K, ff_dim, warp, lane);
             t += 2;
         } else {
-            moe_q4k_gate_up_step<1>(g_row, u_row, hidden_q, hidden_ds, bucket_tok, moe_mid, t, row, K, ff_dim, lane);
+            moe_q4k_gate_up_q8_step<1, MAX_NT>(g_base, g_rb, u_base, u_rb, hidden_q, hidden_ds,
+                                               bucket_tok, moe_mid_q, moe_mid_ds, s_mid, t, row_base, K, ff_dim, warp, lane);
             t += 1;
         }
     }
@@ -11250,27 +11284,27 @@ struct GpuModel::Impl {
                     d_active_experts.as<int>(), d_n_active.as<int>(),
                     d_hit_rows.as<int>(), row_filter, want_hit, d_bucket_pos.as<int>());
 
-                if (M == 2) {
-                    moe_grouped_gate_up_q4k_q8_kernel<2><<<dim3((ff_dim + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
-                        gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
-                        up_data, up_tv.row_bytes, up_tv.expert_bytes,
-                        d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid.as<float>(),
-                        width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
-                } else {
-                    moe_grouped_gate_up_q4k_q8_kernel<4><<<dim3((ff_dim + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
-                        gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
-                        up_data, up_tv.row_bytes, up_tv.expert_bytes,
-                        d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid.as<float>(),
-                        width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
-                }
-
                 const int m_blks = static_cast<int>(pairs) * (ff_dim >> 5);
                 d_moe_mid_q8.alloc(pairs * ff_dim * sizeof(int8_t));
                 d_moe_mid_ds.alloc(size_t(m_blks) * sizeof(__half2));
-                quantize_to_q8_1_kernel<float><<<(m_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
-                    d_moe_mid.as<float>(), d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(), m_blks);
+
+                if (M == 2) {
+                    moe_grouped_gate_up_q4k_q8_kernel<2><<<dim3(ff_dim >> 5, max_active), dim3(32, 8), 0, stream>>>(
+                        gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                        up_data, up_tv.row_bytes, up_tv.expert_bytes,
+                        d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
+                        d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                        width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
+                } else {
+                    moe_grouped_gate_up_q4k_q8_kernel<4><<<dim3(ff_dim >> 5, max_active), dim3(32, 8), 0, stream>>>(
+                        gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                        up_data, up_tv.row_bytes, up_tv.expert_bytes,
+                        d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
+                        d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                        width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
+                }
 
                 if (M == 2) {
                     moe_grouped_down_slot_q4k_q8_kernel<2><<<dim3((width + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
@@ -11444,27 +11478,27 @@ struct GpuModel::Impl {
             if (use_q4k_dp4a) {
                 ensure_hidden_q8(M);
                 const uint8_t* up_data = L.moe_fused ? (gate_tv.data + size_t(ff_dim) * gate_tv.row_bytes) : up_tv.data;
-                if (M == 2) {
-                    moe_grouped_gate_up_q4k_q8_kernel<2><<<dim3((ff_dim + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
-                        gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
-                        up_data, up_tv.row_bytes, up_tv.expert_bytes,
-                        d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid.as<float>(),
-                        width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
-                } else {
-                    moe_grouped_gate_up_q4k_q8_kernel<4><<<dim3((ff_dim + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
-                        gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
-                        up_data, up_tv.row_bytes, up_tv.expert_bytes,
-                        d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
-                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(), d_moe_mid.as<float>(),
-                        width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
-                }
-
                 const int m_blks = static_cast<int>(pairs) * (ff_dim >> 5);
                 d_moe_mid_q8.alloc(pairs * ff_dim * sizeof(int8_t));
                 d_moe_mid_ds.alloc(size_t(m_blks) * sizeof(__half2));
-                quantize_to_q8_1_kernel<float><<<(m_blks + 3) / 4, dim3(32, 4), 0, stream>>>(
-                    d_moe_mid.as<float>(), d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(), m_blks);
+
+                if (M == 2) {
+                    moe_grouped_gate_up_q4k_q8_kernel<2><<<dim3(ff_dim >> 5, max_active), dim3(32, 8), 0, stream>>>(
+                        gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                        up_data, up_tv.row_bytes, up_tv.expert_bytes,
+                        d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
+                        d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                        width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
+                } else {
+                    moe_grouped_gate_up_q4k_q8_kernel<4><<<dim3(ff_dim >> 5, max_active), dim3(32, 8), 0, stream>>>(
+                        gate_tv.data, gate_tv.row_bytes, gate_tv.expert_bytes,
+                        up_data, up_tv.row_bytes, up_tv.expert_bytes,
+                        d_hidden_q8.as<int8_t>(), d_hidden_ds.as<__half2>(),
+                        d_exp_offsets.as<int>(), d_bucket_tok.as<int>(),
+                        d_moe_mid_q8.as<int8_t>(), d_moe_mid_ds.as<__half2>(),
+                        width, ff_dim, L.slot_of(), d_active_experts.as<int>(), d_n_active.as<int>());
+                }
 
                 if (M == 2) {
                     moe_grouped_down_slot_q4k_q8_kernel<2><<<dim3((width + 7) / 8, max_active), dim3(32, 8), 0, stream>>>(
