@@ -672,6 +672,19 @@ struct HostExpertStore {
 
     bool has_in_ram(int l, int e) const { return active && loc[(size_t)l * E + e] >= 0; }
 
+    // Zero-alloc direct RAM lookup + LFU touch for CPU-side MoE fast path (P18).
+    const uint8_t* get_ram_ptr_touch(int l, int e, bool allow_evict) {
+        if (!active) return nullptr;
+        const int idx = l * E + e;
+        const int s = loc[idx];
+        if (s < 0) return nullptr;
+        Pool& P = pools[layer_pool[l]];
+        ++ram_hits;
+        P.stamp[s] = ++tick;
+        if (allow_evict && P.freq[s] < 7) ++P.freq[s];
+        return P.data + (size_t)s * P.slot_bytes;
+    }
+
     // Configure per-size-class RAM pools to fit within `ram_budget`, open DirectFile handles,
     // and start the parallel disk I/O worker pool.
     void init(const std::vector<std::string>& shard_paths, int n_layers_in, int E_in,

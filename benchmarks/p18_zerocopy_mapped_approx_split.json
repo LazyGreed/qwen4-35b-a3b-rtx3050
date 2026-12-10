@@ -1,0 +1,106 @@
+[
+  {
+    "label": "EXACT_P18_T8_SPLIT_70",
+    "env": {
+      "TINTERO_QWEN4_COLD_CAP": "0",
+      "TINTERO_QWEN4_COLD_MID_CAP": "0",
+      "TINTERO_QWEN4_CPU_MOE": "1",
+      "TINTERO_QWEN4_CPU_THREADS": "8",
+      "TINTERO_QWEN4_CPU_SPLIT_PCT": "70"
+    },
+    "cold_tps": 19.6,
+    "warm_tps": 20.74,
+    "cold_ttft": 1.43,
+    "warm_ttft": 0.71,
+    "stats": [
+      "tintero: Qwen4 expert cache: 843 of 10240 experts, 1.39 GiB (1 size class, overlap=on)",
+      "qwen4 expert cache: 39673 hits, 107248 misses (27.0% hit), 39317 decode hits, 101974 decode misses (27.8% decode hit, 0 bypass)",
+      "qwen4 expert traffic, decode: 604 tokens, 168.831 misses/token, 78.564 MiB/token uploaded, 17.610 MiB/token from disk (6303 disk reads), 46.34 GiB uploaded in total",
+      "qwen4 host store: 97136 ram hits, 10099 disk reads (16.64 GiB from disk, 90.6% ram hit, 22460 demotes)"
+    ]
+  },
+  {
+    "label": "EXACT_P18_T12_SPLIT_80",
+    "env": {
+      "TINTERO_QWEN4_COLD_CAP": "0",
+      "TINTERO_QWEN4_COLD_MID_CAP": "0",
+      "TINTERO_QWEN4_CPU_MOE": "1",
+      "TINTERO_QWEN4_CPU_THREADS": "12",
+      "TINTERO_QWEN4_CPU_SPLIT_PCT": "80"
+    },
+    "cold_tps": 19.7,
+    "warm_tps": 23.67,
+    "cold_ttft": 1.47,
+    "warm_ttft": 0.7,
+    "stats": [
+      "tintero: Qwen4 expert cache: 843 of 10240 experts, 1.39 GiB (1 size class, overlap=on)",
+      "qwen4 expert cache: 42581 hits, 86773 misses (32.9% hit), 42241 decode hits, 81483 decode misses (34.1% decode hit, 7 bypass)",
+      "qwen4 expert traffic, decode: 480 tokens, 169.756 misses/token, 55.023 MiB/token uploaded, 20.173 MiB/token from disk (5738 disk reads), 25.79 GiB uploaded in total",
+      "qwen4 host store: 77356 ram hits, 9408 disk reads (15.50 GiB from disk, 89.2% ram hit, 11671 demotes)"
+    ]
+  },
+  {
+    "label": "APPROX_P18_GPU_0",
+    "env": {
+      "TINTERO_QWEN4_COLD_CAP": "4",
+      "TINTERO_QWEN4_COLD_MID_CAP": "3",
+      "TINTERO_QWEN4_COLD_MID_START": "6",
+      "TINTERO_QWEN4_COLD_MID_END": "34",
+      "TINTERO_QWEN4_CPU_MOE": "0"
+    },
+    "cold_tps": 32.37,
+    "warm_tps": 36.94,
+    "cold_ttft": 1.51,
+    "warm_ttft": 0.48,
+    "stats": [
+      "tintero: Qwen4 expert cache: 843 of 10240 experts, 1.39 GiB (1 size class, overlap=on)",
+      "qwen4 expert cache: 36349 hits, 27252 misses (57.2% hit), 35929 decode hits, 22042 decode misses (62.0% decode hit, 11 bypass)",
+      "qwen4 expert traffic, decode: 509 tokens, 43.305 misses/token, 73.076 MiB/token uploaded, 7.224 MiB/token from disk (2179 disk reads), 36.32 GiB uploaded in total",
+      "qwen4 host store: 22258 ram hits, 4994 disk reads (8.23 GiB from disk, 81.7% ram hit, 0 demotes)"
+    ]
+  },
+  {
+    "label": "APPROX_P18_T8_SPLIT_35",
+    "env": {
+      "TINTERO_QWEN4_COLD_CAP": "4",
+      "TINTERO_QWEN4_COLD_MID_CAP": "3",
+      "TINTERO_QWEN4_COLD_MID_START": "6",
+      "TINTERO_QWEN4_COLD_MID_END": "34",
+      "TINTERO_QWEN4_CPU_MOE": "1",
+      "TINTERO_QWEN4_CPU_THREADS": "8",
+      "TINTERO_QWEN4_CPU_SPLIT_PCT": "35"
+    },
+    "cold_tps": 39.38,
+    "warm_tps": 34.89,
+    "cold_ttft": 1.44,
+    "warm_ttft": 0.47,
+    "stats": [
+      "tintero: Qwen4 expert cache: 843 of 10240 experts, 1.39 GiB (1 size class, overlap=on)",
+      "qwen4 expert cache: 36405 hits, 25447 misses (58.9% hit), 35935 decode hits, 20287 decode misses (63.9% decode hit, 11 bypass)",
+      "qwen4 expert traffic, decode: 498 tokens, 40.737 misses/token, 46.105 MiB/token uploaded, 7.892 MiB/token from disk (2329 disk reads), 22.42 GiB uploaded in total",
+      "qwen4 host store: 20303 ram hits, 5144 disk reads (8.48 GiB from disk, 79.8% ram hit, 0 demotes)"
+    ]
+  },
+  {
+    "label": "APPROX_P18_T8_SPLIT_50",
+    "env": {
+      "TINTERO_QWEN4_COLD_CAP": "4",
+      "TINTERO_QWEN4_COLD_MID_CAP": "3",
+      "TINTERO_QWEN4_COLD_MID_START": "6",
+      "TINTERO_QWEN4_COLD_MID_END": "34",
+      "TINTERO_QWEN4_CPU_MOE": "1",
+      "TINTERO_QWEN4_CPU_THREADS": "8",
+      "TINTERO_QWEN4_CPU_SPLIT_PCT": "50"
+    },
+    "cold_tps": 37.5,
+    "warm_tps": 29.01,
+    "cold_ttft": 1.54,
+    "warm_ttft": 0.5,
+    "stats": [
+      "tintero: Qwen4 expert cache: 843 of 10240 experts, 1.39 GiB (1 size class, overlap=on)",
+      "qwen4 expert cache: 41538 hits, 20963 misses (66.5% hit), 41249 decode hits, 15622 decode misses (72.5% decode hit, 3 bypass)",
+      "qwen4 expert traffic, decode: 482 tokens, 32.411 misses/token, 23.940 MiB/token uploaded, 7.762 MiB/token from disk (2217 disk reads), 11.27 GiB uploaded in total",
+      "qwen4 host store: 15931 ram hits, 5032 disk reads (8.29 GiB from disk, 76.0% ram hit, 0 demotes)"
+    ]
+  }
+]

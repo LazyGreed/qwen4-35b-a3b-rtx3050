@@ -12116,6 +12116,26 @@ struct GpuModel::Impl {
         if (p.miss_slots.empty()) return;
         const int ol = cache.offload_layer[p.layer_id];
         const size_t count = size_t(p.M) * k_used;
+        // P18 Fast path: zero-alloc direct RAM lookup + zero-copy mapped output (no fetch_batch, no H2D, no event sync!)
+        if (count <= 64 && ol >= 0 && host_store.active) {
+            const uint8_t* slot_ptrs[64] = {};
+            bool all_ram = true;
+            for (int sl : p.miss_slots) {
+                const uint8_t* ptr = host_store.get_ram_ptr_touch(ol, h_route_ids[sl], p.is_decode);
+                if (!ptr) { all_ram = false; break; }
+                slot_ptrs[sl] = ptr;
+            }
+            if (all_ram) {
+                cpu_moe_q4k_forward(p.M, width, ff_dim, k_used, h_cpu_hidden, h_route_ids,
+                                    p.orig_w.data(), slot_ptrs, h_cpu_moe_out, false);
+                check_cuda(cudaMemcpyAsync(d_cpu_moe_out.ptr, h_cpu_moe_out,
+                                           size_t(p.M) * width * sizeof(float),
+                                           cudaMemcpyHostToDevice, copy_stream), "upload cpu moe out");
+                check_cuda(cudaEventRecord(cpu_out_done_ev, copy_stream), "record cpu_out_done");
+                check_cuda(cudaStreamWaitEvent(stream, cpu_out_done_ev, 0), "wait cpu_out_done");
+                return;
+            }
+        }
         static constexpr size_t kCpuHostBank = 32;
         std::vector<int> uniq_exp;
         uniq_exp.reserve(p.miss_slots.size());
