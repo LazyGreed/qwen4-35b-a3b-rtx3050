@@ -1,13 +1,10 @@
 __pycache__/
+**/__pycache__/
 *.pyc
 logs/
 .wt/
 *.log
 scripts/local.sh
-engines/llama.cpp/build/
 .venv/
-
-engines/tintero/build/
-**/__pycache__/
-engines/zako/zako
 .venv-lamq/
+engines/zako/zako
