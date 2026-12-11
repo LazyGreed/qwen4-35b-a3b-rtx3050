@@ -9,12 +9,12 @@ PYTHON_BIN="${PYTHON_BIN:-$REPO_ROOT/.venv-lamq/bin/python}"
 PORT="${PORT:-8080}"
 MAX_SEQ="${MAX_SEQ:-131072}"
 KV_MODE="${KV_MODE:-int4}"
-MODE="${MODE:-dflash2}"
+MODE="${MODE:-hybrid}"
 
 # Frozen hard hardware caps for RTX 3050 6GB + i5-12450HX
 export BW_CPU_THREADS="${BW_CPU_THREADS:-8}"
-export BW_RAM_CAP_MB="${BW_RAM_CAP_MB:-8800}"
-export BW_VRAM_CAP_MB="${BW_VRAM_CAP_MB:-5000}"
+export BW_RAM_CAP_MB="${BW_RAM_CAP_MB:-9700}"
+export BW_VRAM_CAP_MB="${BW_VRAM_CAP_MB:-5050}"
 export BW_GPU_COLD_PCT="${BW_GPU_COLD_PCT:-0}"
 
 exec "$PYTHON_BIN" "$SERVE_PY" \

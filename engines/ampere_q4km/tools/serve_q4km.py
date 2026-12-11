@@ -933,11 +933,15 @@ class LightweightQwen4Tokenizer:
 
 
 def load_qwen4_tokenizer(tok_dir: Path) -> Any:
-    try:
-        from transformers import AutoTokenizer
-        return AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=False)
-    except ImportError:
-        return LightweightQwen4Tokenizer(tok_dir)
+    # Prefer LightweightQwen4Tokenizer (~135 MiB RSS vs ~930 MiB for transformers+torch)
+    # so host RAM stays strictly < 10 GiB while maximizing engine DDR5 expert residency.
+    if (tok_dir / "tokenizer.json").exists():
+        try:
+            return LightweightQwen4Tokenizer(tok_dir)
+        except Exception:
+            pass
+    from transformers import AutoTokenizer
+    return AutoTokenizer.from_pretrained(str(tok_dir), trust_remote_code=False)
 
 
 def make_handler(ctx: ServerContext):

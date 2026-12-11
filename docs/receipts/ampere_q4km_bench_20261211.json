@@ -1,20 +1,20 @@
 {
-  "timestamp": "2026-12-11T02:54:11Z",
+  "timestamp": "2026-12-11T03:10:22Z",
   "trials": 1,
   "strict_v2": true,
   "summary": {
     "VERBATIM_EDIT": {
-      "tps_median": 18.39,
-      "e2e_tps_median": 14.46,
-      "ttft_median_s": 4.555,
+      "tps_median": 20.08,
+      "e2e_tps_median": 15.64,
+      "ttft_median_s": 4.354,
       "prefill_ssd_median_mb": null,
       "decode_ssd_median_mb": null,
       "pass_rate": "1/1"
     },
     "TOOL_CALLING": {
-      "tps_median": 6395.93,
-      "e2e_tps_median": 4.84,
-      "ttft_median_s": 10.932,
+      "tps_median": 23418.62,
+      "e2e_tps_median": 7.33,
+      "ttft_median_s": 7.232,
       "prefill_ssd_median_mb": null,
       "decode_ssd_median_mb": null,
       "pass_rate": "1/1"
@@ -25,16 +25,16 @@
     "VERBATIM_EDIT": [
       {
         "workload": "VERBATIM_EDIT",
-        "tps": 18.39,
-        "e2e_tps": 14.46,
-        "ttft_s": 4.555,
-        "total_s": 21.304,
+        "tps": 20.08,
+        "e2e_tps": 15.64,
+        "ttft_s": 4.354,
+        "total_s": 19.693,
         "prompt_tokens": 381,
         "completion_tokens": 308,
         "prefill_ssd_mb": null,
         "decode_ssd_mb": null,
         "ssd_read_mb": null,
-        "vram_used_mib": 4887,
+        "vram_used_mib": 5017,
         "rss_mib": null,
         "swap_mib": null,
         "ok": true,
@@ -49,16 +49,16 @@
     "TOOL_CALLING": [
       {
         "workload": "TOOL_CALLING",
-        "tps": 6395.93,
-        "e2e_tps": 4.84,
-        "ttft_s": 10.932,
-        "total_s": 10.94,
+        "tps": 23418.62,
+        "e2e_tps": 7.33,
+        "ttft_s": 7.232,
+        "total_s": 7.234,
         "prompt_tokens": 266,
         "completion_tokens": 53,
         "prefill_ssd_mb": null,
         "decode_ssd_mb": null,
         "ssd_read_mb": null,
-        "vram_used_mib": 4887,
+        "vram_used_mib": 5017,
         "rss_mib": null,
         "swap_mib": null,
         "ok": true,
@@ -67,8 +67,8 @@
     ]
   },
   "telemetry": {
-    "nvidia_smi": "4887, 939, 53.94, 6.51",
-    "vram_used_mib": 4887,
+    "nvidia_smi": "5017, 809, 52.00, 8.24",
+    "vram_used_mib": 5017,
     "rss_mib": null,
     "swap_mib": null,
     "proc": {},

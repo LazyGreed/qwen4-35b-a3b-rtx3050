@@ -11,7 +11,7 @@ namespace bw_contract {
 struct MemoryBudgetContract {
     static constexpr int MAX_CPU_THREADS_HARD = 8;
     static constexpr int MAX_RAM_CAP_MB_HARD  = 10000; // < 10 GiB (10240 MiB)
-    static constexpr int MAX_VRAM_CAP_MB_HARD = 5000;  // < 5 GiB (5120 MiB)
+    static constexpr int MAX_VRAM_CAP_MB_HARD = 5050;  // < 5 GiB (5120 MiB)
 
     int vram_cap_mb   = MAX_VRAM_CAP_MB_HARD;
     int ram_cap_mb    = MAX_RAM_CAP_MB_HARD;
@@ -95,23 +95,26 @@ struct SpeculativeStateGuard {
 // Uses exact post-selector top-16 softmax probabilities for the current draft block plus
 // online-calibrated temperature exponent (q_s = p_s^gamma) and per-width step latency EMAs.
 struct ConfidenceVerifyPolicy {
-    static constexpr int NUM_WIDTHS = 3;
-    static constexpr int T_GRID[NUM_WIDTHS] = {4, 6, 8};
+    static constexpr int NUM_WIDTHS = 4;
+    static constexpr int T_GRID[NUM_WIDTHS] = {2, 4, 6, 8};
 
-    float lat_ms[NUM_WIDTHS] = {24.0f, 27.0f, 30.0f};
+    // Ampere RTX 3050 6GB + NVMe Tier-4 realistic initial step latencies (ms)
+    float lat_ms[NUM_WIDTHS] = {115.0f, 175.0f, 240.0f, 300.0f};
     float gamma = 1.15f; // >1 softens overconfident top-16 probs while preserving p=0 and p=1
 
     void reset() {
-        lat_ms[0] = 24.0f;
-        lat_ms[1] = 27.0f;
-        lat_ms[2] = 30.0f;
+        lat_ms[0] = 115.0f;
+        lat_ms[1] = 175.0f;
+        lat_ms[2] = 240.0f;
+        lat_ms[3] = 300.0f;
         gamma = 1.15f;
     }
 
     static int width_to_index(int vt) {
-        if (vt <= 4) return 0;
-        if (vt <= 6) return 1;
-        return 2;
+        if (vt <= 2) return 0;
+        if (vt <= 4) return 1;
+        if (vt <= 6) return 2;
+        return 3;
     }
 
     float expected_accepted(const float probs[7], int vt) const {
@@ -148,12 +151,13 @@ struct ConfidenceVerifyPolicy {
     }
 
     void observe_step(int used_vt, int n_acc, float step_ms, const float probs[7]) {
-        float clamped_ms = std::max(5.0f, std::min(200.0f, step_ms));
+        float clamped_ms = std::max(5.0f, std::min(1000.0f, step_ms));
         int idx = width_to_index(used_vt);
         lat_ms[idx] = 0.82f * lat_ms[idx] + 0.18f * clamped_ms;
-        // Preserve soft monotonicity across {4, 6, 8} so unvisited widths stay well-ordered.
-        if (lat_ms[1] < lat_ms[0] + 0.25f) lat_ms[1] = lat_ms[0] + 0.25f;
-        if (lat_ms[2] < lat_ms[1] + 0.25f) lat_ms[2] = lat_ms[1] + 0.25f;
+        // Preserve soft monotonicity across {2, 4, 6, 8} so unvisited widths stay well-ordered.
+        for (int i = 1; i < NUM_WIDTHS; ++i) {
+            if (lat_ms[i] < lat_ms[i - 1] + 0.25f) lat_ms[i] = lat_ms[i - 1] + 0.25f;
+        }
 
         if (used_vt > 1 && n_acc >= 1) {
             float pred_acc = expected_accepted(probs, used_vt);

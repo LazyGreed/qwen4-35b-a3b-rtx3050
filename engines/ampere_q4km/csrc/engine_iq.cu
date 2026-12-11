@@ -430,10 +430,11 @@ struct Qwen4IQEngine {
     int      nvme_cold_pct  = -1; // -1 = dynamic RAM-budget auto-partitioning for <10 GiB host RAM
     int      exp_direct_fd  = -1;
     bool     exp_direct_io  = false;
-    static constexpr size_t NVME_EXP_WAYS  = 4;
-    static constexpr size_t NVME_EXP_SLOTS = 128 * NVME_EXP_WAYS; // 512 slots (~865 MiB)
-    std::array<uint8_t, 128> nvme_set_rr{}; // 256 * 1.69 MiB = 432 MiB
-    struct NvmeExpSlot { int32_t layer = -1; int32_t exp = -1; };
+    static constexpr size_t NVME_EXP_SETS  = 64;
+    static constexpr size_t NVME_EXP_WAYS  = 8;
+    static constexpr size_t NVME_EXP_SLOTS = NVME_EXP_SETS * NVME_EXP_WAYS; // 512 slots (~864 MiB), 8-way Clock
+    std::array<uint8_t, NVME_EXP_SETS> nvme_set_rr{};
+    struct NvmeExpSlot { int32_t layer = -1; int32_t exp = -1; uint8_t ref = 0; };
     std::vector<NvmeExpSlot> nvme_exp_slots;
     uint8_t* nvme_exp_data  = nullptr;
     size_t   nvme_slot_bytes = 0;
@@ -1319,7 +1320,7 @@ struct Qwen4IQEngine {
             }
             size_t cap_b = (size_t)hard_vcap_mb << 20;
             size_t used_now = total_b - free_b;
-            size_t cap_avail = (cap_b > used_now + (192ULL << 20)) ? (cap_b - used_now - (192ULL << 20)) : 0;
+            size_t cap_avail = (cap_b > used_now + (112ULL << 20)) ? (cap_b - used_now - (112ULL << 20)) : 0;
             if (cap_avail < avail_for_exp) avail_for_exp = cap_avail;
             // Keep use_async_pf_stage=true: stages Tier-3/Tier-4 cold experts during prefill and doubles as dynamic decode VRAM cache!
         }
@@ -1382,7 +1383,7 @@ struct Qwen4IQEngine {
         }
         size_t ram_cap_bytes = (size_t)ram_cap_mb << 20;
         // Reserve current RSS + NVMe aligned cache + 512 MiB runtime/CUDA host headroom so total RSS stays strictly < ram_cap_mb
-        size_t host_reserve_bytes = cur_rss_bytes + nvme_cache_est + (768ULL << 20);
+        size_t host_reserve_bytes = cur_rss_bytes + nvme_cache_est + (480ULL << 20);
         size_t uva_budget_bytes = (ram_cap_bytes > host_reserve_bytes) ? (ram_cap_bytes - host_reserve_bytes) : 0;
         int nvme_quota = 0;
         int forced_nvme_start = (nvme_cold_pct >= 0) ? (total_exp_all - (total_exp_all * nvme_cold_pct) / 100) : total_exp_all;
@@ -2250,12 +2251,15 @@ struct Qwen4IQEngine {
     }
 
     // Wave 65: Repurpose idle d_exp_stage slab (~332 MiB) during decode as dynamic hot-expert VRAM cache (0 extra VRAM!)
-    uint8_t* alloc_nvme_slot(int l, int e, bool& hit) {
-        size_t set_idx = (((uint64_t)(l * NUM_EXPERTS + e) * 11400714819323198485ULL) >> 57) & 127;
+    uint8_t* alloc_nvme_slot(int l, int e, bool& hit, uint8_t* pin_mask = nullptr) {
+        size_t set_idx = (((uint64_t)(l * NUM_EXPERTS + e) * 11400714819323198485ULL) >> 58) & (NVME_EXP_SETS - 1);
         size_t base = set_idx * NVME_EXP_WAYS;
+        uint8_t pm = pin_mask ? *pin_mask : 0;
         for (size_t w = 0; w < NVME_EXP_WAYS; ++w) {
             auto& sl = nvme_exp_slots[base + w];
             if (sl.layer == l && sl.exp == e) {
+                sl.ref = 1;
+                if (pin_mask) *pin_mask |= (uint8_t)(1u << w);
                 hit = true;
                 return nvme_exp_data + (base + w) * nvme_slot_bytes;
             }
@@ -2263,14 +2267,35 @@ struct Qwen4IQEngine {
         hit = false;
         size_t victim = 0;
         for (size_t w = 0; w < NVME_EXP_WAYS; ++w) {
-            if (nvme_exp_slots[base + w].layer < 0) { victim = w; goto found_v; }
+            if ((pm & (1u << w)) == 0 && nvme_exp_slots[base + w].layer < 0) { victim = w; goto found_v; }
         }
-        victim = nvme_set_rr[set_idx] % NVME_EXP_WAYS;
-        nvme_set_rr[set_idx] = (uint8_t)((victim + 1) % NVME_EXP_WAYS);
+        // Second-chance (Clock) replacement: protect recently hit & batch-pinned experts
+        {
+            size_t hand = nvme_set_rr[set_idx] % NVME_EXP_WAYS;
+            for (size_t step = 0; step < NVME_EXP_WAYS * 2; ++step) {
+                if ((pm & (1u << hand)) == 0) {
+                    auto& cand = nvme_exp_slots[base + hand];
+                    if (cand.ref == 0) {
+                        victim = hand;
+                        nvme_set_rr[set_idx] = (uint8_t)((hand + 1) % NVME_EXP_WAYS);
+                        goto found_v;
+                    }
+                    cand.ref = 0;
+                }
+                hand = (hand + 1) % NVME_EXP_WAYS;
+            }
+            for (size_t w = 0; w < NVME_EXP_WAYS; ++w) {
+                if ((pm & (1u << w)) == 0) { victim = w; goto found_v; }
+            }
+            victim = hand;
+            nvme_set_rr[set_idx] = (uint8_t)((hand + 1) % NVME_EXP_WAYS);
+        }
     found_v:
         size_t idx = base + victim;
         nvme_exp_slots[idx].layer = l;
         nvme_exp_slots[idx].exp = e;
+        nvme_exp_slots[idx].ref = 1;
+        if (pin_mask) *pin_mask |= (uint8_t)(1u << victim);
         return nvme_exp_data + idx * nvme_slot_bytes;
     }
 
@@ -2327,32 +2352,38 @@ struct Qwen4IQEngine {
         struct MissJob { int e; uint8_t* dst; };
         MissJob jobs[256];
         int n_jobs = 0;
-        uint8_t set_used[128]{};
+        uint8_t set_pin[NVME_EXP_SETS]{};
         int overflow[256];
         int n_ov = 0;
 
+        // Pass 1: pin all cache hits in this batch first so misses can NEVER evict a hit!
+        uint8_t is_hit[256]{};
         for (int i = 0; i < n_eids; ++i) {
             int e = eids[i];
-            size_t set_idx = (((uint64_t)(l * NUM_EXPERTS + e) * 11400714819323198485ULL) >> 57) & 127;
-            // Check hit first without evicting
+            size_t set_idx = (((uint64_t)(l * NUM_EXPERTS + e) * 11400714819323198485ULL) >> 58) & (NVME_EXP_SETS - 1);
             size_t base = set_idx * NVME_EXP_WAYS;
-            bool hit = false;
             for (size_t w = 0; w < NVME_EXP_WAYS; ++w) {
                 auto& sl = nvme_exp_slots[base + w];
                 if (sl.layer == l && sl.exp == e) {
+                    sl.ref = 1;
+                    set_pin[set_idx] |= (uint8_t)(1u << w);
                     out_ptrs[i] = nvme_exp_data + (base + w) * nvme_slot_bytes;
-                    hit = true;
+                    is_hit[i] = 1;
                     break;
                 }
             }
-            if (hit) continue;
-            if (set_used[set_idx] >= NVME_EXP_WAYS) {
+        }
+        // Pass 2: allocate unpinned victim slots for misses
+        for (int i = 0; i < n_eids; ++i) {
+            if (is_hit[i]) continue;
+            int e = eids[i];
+            size_t set_idx = (((uint64_t)(l * NUM_EXPERTS + e) * 11400714819323198485ULL) >> 58) & (NVME_EXP_SETS - 1);
+            if (set_pin[set_idx] == 0xFFu) {
                 overflow[n_ov++] = i;
                 continue;
             }
-            set_used[set_idx]++;
             bool h2 = false;
-            uint8_t* dst = alloc_nvme_slot(l, e, h2);
+            uint8_t* dst = alloc_nvme_slot(l, e, h2, &set_pin[set_idx]);
             out_ptrs[i] = dst;
             if (!h2) {
                 jobs[n_jobs++] = {e, dst};
@@ -4331,6 +4362,7 @@ struct Qwen4IQEngine {
             int n_acc = 1;
             int used_vt = 0;
             if (got_lookup) {
+                used_B = T;
                 h_io->in.pos = cur_pos;
                 CUDA_CHECK(cudaMemcpyAsync(d_pos, &h_io->in.pos, sizeof(int), cudaMemcpyHostToDevice, stream));
                 CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, draft_blk, (size_t)T * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
