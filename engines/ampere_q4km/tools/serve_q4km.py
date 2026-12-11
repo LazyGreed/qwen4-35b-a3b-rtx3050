@@ -1630,6 +1630,9 @@ def main() -> None:
     ap.add_argument("--dflash", default=None, help="Path to packed DFlash2 drafter .q4iq file")
     ap.add_argument("--kv", "--kv-mode", dest="kv", choices=["bf16", "fp8", "int8", "int4"], default="int4", help="KV cache precision (default: int4)")
     ap.add_argument("--expert-profile", default=None, help="Optional expert residency profile (.bin)")
+    ap.add_argument("--lamq-experts", default=None, help="Path to packed native LAMQ experts (.bin)")
+    ap.add_argument("--lamq-meta", default=None, help="Path to packed native LAMQ metadata (.bin)")
+    ap.add_argument("--router-mode", choices=["stock", "balanced", "sweetspot", "turbo"], default="sweetspot", help="LAMQ router mode")
     ap.add_argument("--mode", choices=["hybrid", "hybrid-copy", "dflash2", "nospec"], default="dflash2", help="Decode mode (default: dflash2)")
     ap.add_argument("--max-slots", type=int, default=1, help="Concurrent slots (>1 enables --serve-batch)")
     ap.add_argument("--reasoning-effort", choices=["xhigh", "high", "low", "off"], default="high", help="Default Qwen4 reasoning effort")
@@ -1664,6 +1667,12 @@ def main() -> None:
             cmd += ["--dflash", args.dflash]
         if args.expert_profile:
             cmd += ["--expert-profile", args.expert_profile]
+        if args.lamq_experts:
+            cmd += ["--lamq-experts", args.lamq_experts]
+        if args.lamq_meta:
+            cmd += ["--lamq-meta", args.lamq_meta]
+        if args.lamq_experts and args.router_mode:
+            cmd += ["--router-mode", args.router_mode]
         if args.max_seq:
             cmd += ["--max-seq", str(args.max_seq)]
         if args.kv:

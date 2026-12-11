@@ -33,3 +33,18 @@ g++ -O2 -std=c++20 -Iengines/ampere_q4km/csrc tests/test_contracts.cpp -o /tmp/t
 - **Standalone C++ (`max_new=64`, `131K` INT4 KV):**
   - Real Rust SPSC prompt (`hybrid`): **`14.4 tok/s`** (**2.0x** vs v1 `7.2 tok/s`), `nospec`: `13.7 tok/s` (+33%)
   - Default benchmark (`dflash2`): **`47.9 tok/s`** (+28% vs v1 `37.5 tok/s`), `nospec`: `27.7 tok/s` (+33%)
+
+## Native LookAtMyQuant (`rtr3`/`rtr4`) C++/CUDA Backend
+Native `sm_86` Rotated Trellis (`rtr3`/`rtr4`) MoE backend with 4 switchable routers (`stock`, `balanced`, `sweetspot`, `turbo`), bit-exact against official LAMQ (`max_abs_diff = 2.794e-08`), GPU-mapped NVMe Clock cache (`BW_GPU_COLD_PCT=100`, 100% GPU expert execution), and CUDA-Graph-safe expert-grouped `B > 1` kernels (`k_lamq_group_slots` + `k_moe_{gu,dn}_lamq_grouped_sm86`).
+
+```bash
+# Launch native LAMQ OpenAI server on :8080 (default ROUTER_MODE=sweetspot; override with ROUTER_MODE=turbo)
+./scripts/launch_lamq.sh
+ROUTER_MODE=turbo ./scripts/launch_lamq.sh
+```
+
+### Verified LAMQ Receipts (`docs/receipts/lamq_native_rtx3050_20261211.json`)
+- **Standalone Parity (`--mode both --max-new 128`, `32K` ctx):** `sweetspot` & `turbo` both **`128/128 exact match (0-DIFF PASS)`**, prefill `43.6 tok/s` (`sweetspot`) / `66.0 tok/s` (`turbo`).
+- **OpenAI Server (`./scripts/launch_lamq.sh`, `131K` INT4 KV, `MODE=hybrid`, `8/8` pinned cores):**
+  - `sweetspot`: `VERBATIM_EDIT` **`37.2 tok/s`** decode (`26.72` e2e, **1.85x** vs Q4_K_M), `TOOL_CALLING` **`29.9 tok/s`** decode (`25.09` e2e, **2.72x** vs Q4_K_M), `RUST_1K` **`21.6 tok/s`** decode (`20.22` e2e) | `PEAK_VRAM=4,977 MiB (< 5 GiB)`, `PEAK_TOT_RSS=9,723 MiB (< 10 GiB)`
+  - `turbo`: `VERBATIM_EDIT` **`40.31 tok/s`** decode (`29.22` e2e, **2.01x** vs Q4_K_M), `TOOL_CALLING` **`27.37 tok/s`** decode (`23.56` e2e), `RUST_1K` **`25.71 tok/s`** decode (`23.85` e2e) | `PEAK_VRAM=4,977 MiB (< 5 GiB)`, `PEAK_TOT_RSS=7,626 MiB (< 10 GiB)`
