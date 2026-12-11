@@ -136,9 +136,9 @@ TOOLS_SCHEMA = [
 ]
 
 
-def find_tintero_pid():
+def find_zako_pid():
     try:
-        out = subprocess.check_output(["pgrep", "-x", "tintero"], text=True).strip()
+        out = subprocess.check_output(["pgrep", "-x", "zako"], text=True).strip()
         return int(out.splitlines()[0]) if out else None
     except Exception:
         return None
@@ -469,7 +469,7 @@ def main():
     ap.add_argument("--out", default="benchmarks/cyber_workloads.json")
     args = ap.parse_args()
 
-    pid = find_tintero_pid()
+    pid = find_zako_pid()
     chat_req(args.url, [{"role": "user", "content": "Say ok."}], 16, pid=pid)
 
     summary = {}

@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 350" width="880" height="350" role="img" aria-label="zako 4-tier memory hierarchy">
+<defs>
+  <linearGradient id="bg3" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b1020"/><stop offset="100%" stop-color="#111827"/></linearGradient>
+  <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/></marker>
+</defs>
+<rect width="880" height="350" rx="14" fill="url(#bg3)" stroke="#1f2937" stroke-width="1.5"/>
+<text x="32" y="36" fill="#f8fafc" font-family="ui-sans-serif, system-ui, sans-serif" font-size="17" font-weight="700">zako 4-Tier Expert Memory &amp; Execution Architecture</text>
+<text x="32" y="56" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12">10,240 MoE Experts (11.85 GiB LAMQ / 20 GiB Cyber) compressed into &lt;5 GiB VRAM + &lt;10 GiB Combined Host RAM</text>
+<rect x="32" y="82" width="186" height="152" rx="10" fill="#131c31" stroke="#f43f5e" stroke-width="1.8"/>
+<rect x="32" y="82" width="186" height="28" rx="10" fill="#f43f5e" fill-opacity="0.18"/>
+<text x="125" y="100" fill="#f43f5e" font-family="ui-monospace, monospace" font-size="11" font-weight="700" text-anchor="middle">TIER 1 · GDDR6 VRAM</text>
+<text x="125" y="126" fill="#e2e8f0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11" font-weight="600" text-anchor="middle">192 GB/s · Zero-Copy GPU</text>
+<text x="125" y="152" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" text-anchor="middle">1,426 Hot LAMQ Experts (1.62 GiB)</text>
+<text x="125" y="172" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" text-anchor="middle">Dense s8tc + INT4 KV + QSA (3.22 GiB)</text>
+<text x="125" y="192" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" text-anchor="middle">Peak: 4,963 MiB (&lt; 5 GiB cap)</text>
+<rect x="242" y="82" width="186" height="152" rx="10" fill="#131c31" stroke="#38bdf8" stroke-width="1.8"/>
+<rect x="242" y="82" width="186" height="28" rx="10" fill="#38bdf8" fill-opacity="0.18"/>
+<text x="335" y="100" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="11" font-weight="700" text-anchor="middle">TIER 2 · DDR5 UVA</text>
+<text x="335" y="126" fill="#e2e8f0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11" font-weight="600" text-anchor="middle">PCIe 4.0 x8 · GPU Direct Read</text>
+<text x="335" y="152" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" text-anchor="middle">~6,423 Warm Experts (7.30 GiB)</text>
+<text x="335" y="172" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" text-anchor="middle">Pinned cudaHostAllocMapped</text>
+<text x="335" y="192" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" text-anchor="middle">Zero CPU copy on GPU dispatch</text>
+<rect x="452" y="82" width="186" height="152" rx="10" fill="#131c31" stroke="#f59e0b" stroke-width="1.8"/>
+<rect x="452" y="82" width="186" height="28" rx="10" fill="#f59e0b" fill-opacity="0.18"/>
+<text x="545" y="100" fill="#f59e0b" font-family="ui-monospace, monospace" font-size="11" font-weight="700" text-anchor="middle">TIER 3 · 8-WAY CLOCK</text>
+<text x="545" y="126" fill="#e2e8f0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11" font-weight="600" text-anchor="middle">O_DIRECT NVMe -&gt; Mapped RAM</text>
+<text x="545" y="152" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" text-anchor="middle">772 MiB 4K-Aligned Clock Cache</text>
+<text x="545" y="172" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" text-anchor="middle">Batch-pinned hits + 8-thread pread()</text>
+<text x="545" y="192" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" text-anchor="middle">GPU reads mapped slots directly!</text>
+<rect x="662" y="82" width="186" height="152" rx="10" fill="#131c31" stroke="#64748b" stroke-width="1.8"/>
+<rect x="662" y="82" width="186" height="28" rx="10" fill="#64748b" fill-opacity="0.18"/>
+<text x="755" y="100" fill="#64748b" font-family="ui-monospace, monospace" font-size="11" font-weight="700" text-anchor="middle">TIER 4 · NVMe SSD</text>
+<text x="755" y="126" fill="#e2e8f0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11" font-weight="600" text-anchor="middle">Samsung PM9A1 · O_DIRECT</text>
+<text x="755" y="152" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" text-anchor="middle">2,391 Cold Experts (11.85 GiB file)</text>
+<text x="755" y="172" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" text-anchor="middle">Bypasses Linux OS page cache</text>
+<text x="755" y="192" fill="#94a3b8" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" text-anchor="middle">Zero swap · Zero RAM bloat</text>
+<line x1="240" y1="158" x2="220" y2="158" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+<line x1="450" y1="158" x2="430" y2="158" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+<line x1="660" y1="158" x2="640" y2="158" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="32" y="256" width="816" height="68" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+<text x="50" y="280" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="12" font-weight="700">SM_86 EXECUTION ENGINE (zako)</text>
+<text x="50" y="302" fill="#cbd5e1" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">LAMQ Mode: 100% GPU Rotated Trellis (rtr3/rtr4 + FWHT) + Grouped B&gt;1 Kernels (1x PCIe read per unique eid) · Cyber Mode: Hybrid GPU + 8-Core AVX-VNNI Pool</text>
+</svg>

@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 390" width="880" height="390" role="img" aria-label="zako dual-model throughput benchmark">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0%" stop-color="#0b1020"/><stop offset="100%" stop-color="#111827"/>
+  </linearGradient>
+  <linearGradient id="turboGrad" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#f43f5e"/><stop offset="100%" stop-color="#fb7185"/>
+  </linearGradient>
+  <linearGradient id="sweetGrad" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#0ea5e9"/><stop offset="100%" stop-color="#38bdf8"/>
+  </linearGradient>
+</defs>
+<rect width="880" height="390" rx="14" fill="url(#bg)" stroke="#1f2937" stroke-width="1.5"/>
+<text x="32" y="38" fill="#f8fafc" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="18" font-weight="700">zako Dual-Model Decode Throughput — RTX 3050 6GB Laptop</text>
+<text x="32" y="59" fill="#94a3b8" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12">131K INT4 KV · Hybrid DFlash2 · Strict Caps: &lt; 5 GiB VRAM · &lt; 10 GiB Combined RAM · 8/8 Pinned Cores</text>
+<rect x="32" y="70" width="11" height="11" rx="2.5" fill="#64748b"/>
+<text x="49" y="80" fill="#cbd5e1" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="500">Cyber-Q4_K_M (4-bit GGUF)</text>
+<rect x="247" y="70" width="11" height="11" rx="2.5" fill="#38bdf8"/>
+<text x="264" y="80" fill="#cbd5e1" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="500">LAMQ sweetspot (rtr3/rtr4)</text>
+<rect x="457" y="70" width="11" height="11" rx="2.5" fill="#f43f5e"/>
+<text x="474" y="80" fill="#cbd5e1" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="500">LAMQ turbo (rtr3/rtr4)</text>
+<line x1="175.0" y1="100" x2="175.0" y2="328" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="175.0" y="346" fill="#64748b" font-family="ui-monospace, monospace" font-size="11" text-anchor="middle">0 tok/s</text>
+<line x1="322.8" y1="100" x2="322.8" y2="328" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="322.8" y="346" fill="#64748b" font-family="ui-monospace, monospace" font-size="11" text-anchor="middle">10 tok/s</text>
+<line x1="470.6" y1="100" x2="470.6" y2="328" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="470.6" y="346" fill="#64748b" font-family="ui-monospace, monospace" font-size="11" text-anchor="middle">20 tok/s</text>
+<line x1="618.3" y1="100" x2="618.3" y2="328" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="618.3" y="346" fill="#64748b" font-family="ui-monospace, monospace" font-size="11" text-anchor="middle">30 tok/s</text>
+<line x1="766.1" y1="100" x2="766.1" y2="328" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
+<text x="766.1" y="346" fill="#64748b" font-family="ui-monospace, monospace" font-size="11" text-anchor="middle">40 tok/s</text>
+<text x="161" y="144" fill="#e2e8f0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="end">Verbatim Code Edit</text>
+<rect x="175" y="110" width="186.8" height="19" rx="4" fill="#64748b"/>
+<text x="369.8" y="123.5" fill="#f1f5f9" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">12.64 tok/s</text>
+<rect x="175" y="134" width="506.0" height="19" rx="4" fill="url(#sweetGrad)"/>
+<text x="689.0" y="147.5" fill="#f1f5f9" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">34.24 tok/s (2.71x)</text>
+<rect x="175" y="158" width="606.8" height="19" rx="4" fill="url(#turboGrad)"/>
+<text x="789.8" y="171.5" fill="#f1f5f9" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">41.06 tok/s (3.25x)</text>
+<text x="161" y="224" fill="#e2e8f0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="end">JSON SQL Tool Call</text>
+<rect x="175" y="190" width="132.9" height="19" rx="4" fill="#64748b"/>
+<text x="315.9" y="203.5" fill="#f1f5f9" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">8.99 tok/s</text>
+<rect x="175" y="214" width="408.6" height="19" rx="4" fill="url(#sweetGrad)"/>
+<text x="591.6" y="227.5" fill="#f1f5f9" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">27.65 tok/s (3.08x)</text>
+<rect x="175" y="238" width="416.4" height="19" rx="4" fill="url(#turboGrad)"/>
+<text x="599.4" y="251.5" fill="#f1f5f9" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">28.18 tok/s (3.13x)</text>
+<text x="161" y="304" fill="#e2e8f0" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="600" text-anchor="end">Rust Lock-Free SPSC</text>
+<rect x="175" y="270" width="113.5" height="19" rx="4" fill="#64748b"/>
+<text x="296.5" y="283.5" fill="#f1f5f9" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">7.68 tok/s</text>
+<rect x="175" y="294" width="339.2" height="19" rx="4" fill="url(#sweetGrad)"/>
+<text x="522.2" y="307.5" fill="#f1f5f9" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">22.95 tok/s (2.99x)</text>
+<rect x="175" y="318" width="360.0" height="19" rx="4" fill="url(#turboGrad)"/>
+<text x="543.0" y="331.5" fill="#f1f5f9" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">24.36 tok/s (3.17x)</text>
+<text x="32" y="376" fill="#64748b" font-family="ui-monospace, monospace" font-size="10.5">Source: docs/receipts/zako_dual_model_bench_20261211.json · Peak VRAM 4.85–4.90 GiB · Peak Total RSS 9.51–9.54 GiB</text>
+</svg>

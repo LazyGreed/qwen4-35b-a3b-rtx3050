@@ -1,32 +1,34 @@
-# `zako` — Native `sm_86` Dual-Model Qwen4-35B-A3B Engine
+# `engines/zako` — Inference Core Bounded Context
 
-Single native C++/CUDA (`sm_86`) inference engine supporting **both** `Cyber-Q4_K_M` (`Q4_K_M`/`IQ4_NL`) and `LookAtMyQuant-5.3-13.5GB` (`rtr3`/`rtr4` Rotated Trellis + 4 switchable routers: `stock`, `balanced`, `sweetspot`, `turbo`) on RTX 3050 6GB Laptop + i5-12450HX under hard hardware caps:
-- **CPU Cores:** `<= 8` pinned cores (`CPUs=[0,2,4,6,8,9,10,11]`, `errors=0`)
-- **Combined Host RAM:** `< 10 GiB` (`zako` + `serve_zako.py`, `BW_RAM_CAP_MB=9700`)
-- **Peak VRAM:** `< 5 GiB` (`BW_VRAM_CAP_MB=5050`)
-- **Context:** `131,072` (`INT4 KV`, `QSA-Top2048 INT8-TC`, `hybrid` DFlash2 + Wave 4.5 4-gram AIMD)
+Developer reference for the `zako` C++/CUDA (`sm_86`) inference engine. For high-level architecture, benchmarks, and the full 180-commit research chronicle, see [`../../docs/02-architecture.md`](../../docs/02-architecture.md).
 
-## Build & Test
+## Source Map
+| File | Responsibility |
+| :--- | :--- |
+| `csrc/engine_contracts.hpp` | Compile- & runtime invariants (`MemoryBudgetContract`, `SpeculativeStateGuard`, `ConfidenceVerifyPolicy`) |
+| `csrc/engine_iq.cu` | Unified dual-model runtime (Cyber-Q4_K_M + LookAtMyQuant), CUDA Graphs, 4-tier memory manager |
+| `csrc/kernels_lamq_sm86.cuh` | Native `sm_86` `rtr3`/`rtr4` FWHT + trellis LUT + CUDA-Graph-safe grouped `B > 1` kernels |
+| `csrc/kernels_iq_sm86.cuh` | Native `sm_86` `s8tc` dense GEMM/GEMV, `Q4_K` MoE, `INT4` KV, & `QSA-Top2048` attention |
+| `csrc/lamq_rtr_common.hpp` | Packed `lamq_meta.bin` / `lamq_experts.bin` wire schema & FWHT helpers |
+| `csrc/model_format_iq.hpp` | `.q4iq` binary container schema for Cyber-Q4_K_M & DFlash2 |
+| `csrc/cpu_cold_moe.hpp` | Persistent 8-core pinned AVX2/AVX-VNNI cold MoE worker pool (Cyber mode) |
+| `csrc/cpu_cold_lamq.hpp` | 8-core AVX2 LAMQ reference / fallback kernel |
+| `tools/pack_lamq_experts.py` | Packs `LookAtMyQuant-5.3-13.5GB` safetensors into 4K-aligned `lamq_experts.bin` + `lamq_meta.bin` |
+| `tools/pack_q4km.py` | Packs `Cyber-Q4_K_M` GGUF into `.q4iq` |
+| `tools/serve_zako.py` | Lightweight Rust-`tokenizers` OpenAI-compatible HTTP server (`~139 MiB` RSS) |
+
+## Build & Contract Test
 ```bash
 make -C engines/zako -j4
 g++ -O2 -std=c++17 tests/test_contracts.cpp -o /tmp/test_contracts && /tmp/test_contracts && rm -f /tmp/test_contracts
 ```
 
-## Launchers (OpenAI-Compatible Server on `:8080`)
+## Key CLI Flags
 ```bash
-# LookAtMyQuant-5.3-13.5GB (default ROUTER_MODE=sweetspot; also supports turbo|balanced|stock)
-./scripts/launch_zako_lamq.sh
-ROUTER_MODE=turbo ./scripts/launch_zako_lamq.sh
-
-# Cyber-Q4_K_M
-./scripts/launch_zako_cyber.sh
+./engines/zako/zako \
+  --model <cyber_q4km.q4iq> \
+  --ple-gguf <Qwen4-35B-A3B-Cyber-Q4_K_M.gguf> \
+  --dflash <dflash2_q4.q4iq> \
+  [--lamq-experts <lamq_experts.bin> --lamq-meta <lamq_meta.bin> --router-mode stock|balanced|sweetspot|turbo] \
+  --max-seq 131072 --kv int4 --mode hybrid
 ```
-
-## Verified Dual-Model Receipts (`docs/receipts/zako_dual_model_bench_20261211.json`)
-Same `zako` binary, `131K` INT4 KV, `MODE=hybrid`, `8/8` pinned cores:
-
-| Model / Router | `VERBATIM_EDIT` | `TOOL_CALLING` | `RUST_1K` | Peak VRAM | Peak Combined RSS |
-|---|---|---|---|---|---|
-| **Cyber-Q4_K_M** | `12.64 tok/s` (TTFT `2.46s`) | `8.99 tok/s` (TTFT `2.19s`) | `7.68 tok/s` (TTFT `2.92s`) | `5,013 MiB` | `9,764 MiB` |
-| **LAMQ `sweetspot`** | `34.24 tok/s` (TTFT `2.41s`) | `27.65 tok/s` (TTFT `1.04s`) | `22.95 tok/s` (TTFT `0.66s`) | `4,963 MiB` | `9,742 MiB` |
-| **LAMQ `turbo`** | **`41.06 tok/s`** (TTFT `2.36s`) | **`28.18 tok/s`** (TTFT `1.03s`) | **`24.36 tok/s`** (TTFT `0.62s`) | `4,963 MiB` | `9,740 MiB` |
