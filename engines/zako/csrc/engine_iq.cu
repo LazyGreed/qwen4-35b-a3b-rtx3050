@@ -1483,7 +1483,8 @@ struct Qwen4IQEngine {
         for (int l = 0; l < NUM_LAYERS; ++l)
             for (int e = 0; e < NUM_EXPERTS; ++e)
                 total_exp_bytes_all += align256(exp_blob_bytes(l, e));
-        size_t stage_res_bytes = use_lamq ? (304ULL << 20) : (436ULL << 20);
+        if (use_lamq) use_async_pf_stage = false;
+        size_t stage_res_bytes = use_lamq ? 0ULL : (436ULL << 20);
         size_t stage_reserve = (use_async_pf_stage && total_exp_bytes_all > avail_for_exp) ? stage_res_bytes : 0;
         size_t eff_avail_exp = (avail_for_exp > stage_reserve) ? (avail_for_exp - stage_reserve) : avail_for_exp;
 
@@ -4515,6 +4516,14 @@ struct Qwen4IQEngine {
         float lat_slope = 1.2f;
         int cur_df_T = cold_adaptive ? 8 : df_verify_T;
         bw_contract::ConfidenceVerifyPolicy conf_policy;
+        if (use_lamq) {
+            // Native LAMQ GPU+Grouped B>1 has flat verify latency across T=2..8
+            conf_policy.lat_ms[0] = 48.0f;
+            conf_policy.lat_ms[1] = 54.0f;
+            conf_policy.lat_ms[2] = 60.0f;
+            conf_policy.lat_ms[3] = 68.0f;
+            conf_policy.gamma = 1.05f;
+        }
         int64_t* draft_blk  = h_io->draft_blk;
         int64_t* verify_ids = h_io->verify_ids;
         uint64_t rf_steps[17]{}, rf_acc[17]{}, rf_uniq[17]{}, rf_bytes[17]{}, rf_cassign[17]{}, rf_tassign[17]{};

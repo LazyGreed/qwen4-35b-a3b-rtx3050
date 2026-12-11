@@ -4,16 +4,17 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODEL_DIR="${MODEL_DIR:-/home/k/.cache/qwen4/models/Cyber-Q4_K_M}"
 LAMQ_DIR="${LAMQ_DIR:-/home/k/.cache/qwen4/models/LookAtMyQuant-5.3-13.5GB}"
-ENGINE_BIN="${ENGINE_BIN:-$REPO_ROOT/engines/ampere_q4km/ampere_q4km}"
-SERVE_PY="${SERVE_PY:-$REPO_ROOT/engines/ampere_q4km/tools/serve_q4km.py}"
+ENGINE_BIN="${ENGINE_BIN:-$REPO_ROOT/engines/zako/zako}"
+SERVE_PY="${SERVE_PY:-$REPO_ROOT/engines/zako/tools/serve_zako.py}"
 PYTHON_BIN="${PYTHON_BIN:-$REPO_ROOT/.venv-lamq/bin/python}"
+[ -x "$PYTHON_BIN" ] || PYTHON_BIN="python3"
 PORT="${PORT:-8080}"
 MAX_SEQ="${MAX_SEQ:-131072}"
 KV_MODE="${KV_MODE:-int4}"
 MODE="${MODE:-hybrid}"
 ROUTER_MODE="${ROUTER_MODE:-sweetspot}"
 
-# Frozen hard hardware caps for RTX 3050 6GB + i5-12450HX
+# Hard hardware caps for RTX 3050 6GB + i5-12450HX
 export BW_CPU_THREADS="${BW_CPU_THREADS:-8}"
 export BW_RAM_CAP_MB="${BW_RAM_CAP_MB:-9700}"
 export BW_VRAM_CAP_MB="${BW_VRAM_CAP_MB:-5050}"

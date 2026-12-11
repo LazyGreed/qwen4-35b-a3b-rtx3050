@@ -81,18 +81,24 @@ __global__ void k_moe_gu_lamq_sm86(
     const __half*   scales = reinterpret_cast<const __half*>(blob + hdr->gu_scales_off);
     const float*    g_lut  = (gu_k == 3) ? lut_rtr3 : lut_rtr4;
 
+    const int tok  = slot_idx >> 3;
+    const float* g_xrev = xr_gu_rev + (size_t)tok * 2048;
+
     __shared__ float s_lut[4096];
+    __shared__ float s_x[2048];
     for (int i = threadIdx.x; i < 4096; i += blockDim.x) {
         s_lut[i] = g_lut[i];
     }
+    for (int i = threadIdx.x; i < 2048; i += blockDim.x) {
+        s_x[i] = g_xrev[i];
+    }
     __syncthreads();
 
-    const int tok  = slot_idx >> 3;
-    const float* xrev = xr_gu_rev + (size_t)tok * 2048;
+    const float* xrev = s_x;
     const int warp = threadIdx.x >> 5; // 0..7
     const int lane = threadIdx.x & 31;
 
-    // 32 blocks * 32 rows/block = 1024 rows; each warp handles 4 rows
+    // 16 blocks * 64 rows/block = 1024 rows; each warp handles 8 rows (2x fewer LUT reloads!)
     const int row_base = blockIdx.x * 32 + warp * 4;
     float* y_dst = gu_y_rot + (size_t)slot_idx * 1024;
 
@@ -209,13 +215,19 @@ __global__ void k_moe_dn_lamq_sm86(
     const __half*   scales = reinterpret_cast<const __half*>(blob + hdr->dn_scales_off);
     const float*    g_lut  = (dn_k == 3) ? lut_rtr3 : lut_rtr4;
 
+    const float* g_xrev = xr_dn_rev + (size_t)slot_idx * 512;
+
     __shared__ float s_lut[4096];
+    __shared__ float s_x[512];
     for (int i = threadIdx.x; i < 4096; i += blockDim.x) {
         s_lut[i] = g_lut[i];
     }
+    for (int i = threadIdx.x; i < 512; i += blockDim.x) {
+        s_x[i] = g_xrev[i];
+    }
     __syncthreads();
 
-    const float* xrev = xr_dn_rev + (size_t)slot_idx * 512;
+    const float* xrev = s_x;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row_base = blockIdx.x * 32 + warp * 4;

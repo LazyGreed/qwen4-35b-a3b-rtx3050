@@ -9,4 +9,5 @@ engines/llama.cpp/build/
 
 engines/tintero/build/
 **/__pycache__/
-engines/ampere_q4km/ampere_q4km
+engines/zako/zako
+.venv-lamq/
