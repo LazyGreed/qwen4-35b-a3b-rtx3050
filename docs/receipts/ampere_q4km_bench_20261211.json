@@ -1,0 +1,77 @@
+{
+  "timestamp": "2026-12-11T02:54:11Z",
+  "trials": 1,
+  "strict_v2": true,
+  "summary": {
+    "VERBATIM_EDIT": {
+      "tps_median": 18.39,
+      "e2e_tps_median": 14.46,
+      "ttft_median_s": 4.555,
+      "prefill_ssd_median_mb": null,
+      "decode_ssd_median_mb": null,
+      "pass_rate": "1/1"
+    },
+    "TOOL_CALLING": {
+      "tps_median": 6395.93,
+      "e2e_tps_median": 4.84,
+      "ttft_median_s": 10.932,
+      "prefill_ssd_median_mb": null,
+      "decode_ssd_median_mb": null,
+      "pass_rate": "1/1"
+    }
+  },
+  "cold_traces": {},
+  "traces": {
+    "VERBATIM_EDIT": [
+      {
+        "workload": "VERBATIM_EDIT",
+        "tps": 18.39,
+        "e2e_tps": 14.46,
+        "ttft_s": 4.555,
+        "total_s": 21.304,
+        "prompt_tokens": 381,
+        "completion_tokens": 308,
+        "prefill_ssd_mb": null,
+        "decode_ssd_mb": null,
+        "ssd_read_mb": null,
+        "vram_used_mib": 4887,
+        "rss_mib": null,
+        "swap_mib": null,
+        "ok": true,
+        "check": {
+          "has_edits": true,
+          "py_ast_ok": true,
+          "py_ast_err": ""
+        },
+        "trial": 0
+      }
+    ],
+    "TOOL_CALLING": [
+      {
+        "workload": "TOOL_CALLING",
+        "tps": 6395.93,
+        "e2e_tps": 4.84,
+        "ttft_s": 10.932,
+        "total_s": 10.94,
+        "prompt_tokens": 266,
+        "completion_tokens": 53,
+        "prefill_ssd_mb": null,
+        "decode_ssd_mb": null,
+        "ssd_read_mb": null,
+        "vram_used_mib": 4887,
+        "rss_mib": null,
+        "swap_mib": null,
+        "ok": true,
+        "trial": 0
+      }
+    ]
+  },
+  "telemetry": {
+    "nvidia_smi": "4887, 939, 53.94, 6.51",
+    "vram_used_mib": 4887,
+    "rss_mib": null,
+    "swap_mib": null,
+    "proc": {},
+    "io_read_bytes": null
+  }
+}
