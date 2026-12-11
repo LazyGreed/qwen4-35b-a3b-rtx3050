@@ -1628,12 +1628,12 @@ def main() -> None:
     ap.add_argument("--model", default=None, help="Path to packed .q4iq model file")
     ap.add_argument("--ple-gguf", dest="ple_gguf", default=None, help="Path to source GGUF for PLE weights")
     ap.add_argument("--dflash", default=None, help="Path to packed DFlash2 drafter .q4iq file")
-    ap.add_argument("--kv", "--kv-mode", dest="kv", choices=["bf16", "fp8", "int8", "int4"], default="int4", help="KV cache precision (default: int4)")
+    ap.add_argument("--kv", "--kv-mode", dest="kv", choices=["bf16", "fp8", "int8", "int4"], default="int8", help="KV cache precision (default: int8)")
     ap.add_argument("--expert-profile", default=None, help="Optional expert residency profile (.bin)")
     ap.add_argument("--lamq-experts", default=None, help="Path to packed native LAMQ experts (.bin)")
     ap.add_argument("--lamq-meta", default=None, help="Path to packed native LAMQ metadata (.bin)")
-    ap.add_argument("--router-mode", choices=["stock", "balanced", "sweetspot", "turbo"], default="sweetspot", help="LAMQ router mode")
-    ap.add_argument("--mode", choices=["hybrid", "hybrid-copy", "dflash2", "nospec"], default="dflash2", help="Decode mode (default: dflash2)")
+    ap.add_argument("--router-mode", choices=["stock", "balanced", "sweetspot", "turbo"], default="stock", help="LAMQ router mode (default: stock for max accuracy)")
+    ap.add_argument("--mode", choices=["hybrid", "hybrid-copy", "dflash2", "nospec"], default="hybrid", help="Decode mode (default: hybrid)")
     ap.add_argument("--max-slots", type=int, default=1, help="Concurrent slots (>1 enables --serve-batch)")
     ap.add_argument("--reasoning-effort", choices=["xhigh", "high", "low", "off"], default="high", help="Default Qwen4 reasoning effort")
     ap.add_argument("--max-tokens", type=int, default=16384, help="Default max_tokens when omitted by client")
@@ -1679,10 +1679,10 @@ def main() -> None:
             cmd += ["--kv", args.kv]
         if args.max_slots and args.max_slots > 1:
             cmd += ["--serve-batch", "--max-slots", str(args.max_slots)]
-            backend_desc = f"ampere_q4km (batch x{args.max_slots}, kv={args.kv})"
+            backend_desc = f"zako (batch x{args.max_slots}, kv={args.kv})"
         else:
             cmd += ["--serve-stdin"]
-            backend_desc = f"ampere_q4km (kv={args.kv})"
+            backend_desc = f"zako (kv={args.kv})"
     else:
         prec_flag = "--fp4" if args.fp4 else "--fp6"
         cmd, backend_desc = build_default_engine_cmd(
@@ -1726,7 +1726,7 @@ def main() -> None:
     ui_url = f"http://{args.host}:{args.port}"
     base_url = f"{ui_url}/v1"
     print(
-        f"\n=== qwen4_fast ready ===\n"
+        f"\n=== zako ready ===\n"
         f"  Chat UI  : {ui_url}\n"
         f"  API / v1 : {base_url}\n"
         f"  Model ID : {args.model_id}\n"

@@ -11,6 +11,8 @@ PORT="${PORT:-8080}"
 MAX_SEQ="${MAX_SEQ:-131072}"
 KV_MODE="${KV_MODE:-int4}"
 MODE="${MODE:-hybrid}"
+REASONING_EFFORT="${REASONING_EFFORT:-high}"
+SAMPLING_PRESET="${SAMPLING_PRESET:-qwen4}"
 
 # Hard hardware caps for RTX 3050 6GB + i5-12450HX
 export BW_CPU_THREADS="${BW_CPU_THREADS:-8}"
@@ -29,4 +31,6 @@ exec "$PYTHON_BIN" "$SERVE_PY" \
   --max-seq "$MAX_SEQ" \
   --kv "$KV_MODE" \
   --mode "$MODE" \
+  --reasoning-effort "$REASONING_EFFORT" \
+  --sampling-preset "$SAMPLING_PRESET" \
   "$@"

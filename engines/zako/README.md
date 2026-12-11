@@ -30,5 +30,5 @@ g++ -O2 -std=c++17 tests/test_contracts.cpp -o /tmp/test_contracts && /tmp/test_
   --ple-gguf <Qwen4-35B-A3B-Cyber-Q4_K_M.gguf> \
   --dflash <dflash2_q4.q4iq> \
   [--lamq-experts <lamq_experts.bin> --lamq-meta <lamq_meta.bin> --router-mode stock|balanced|sweetspot|turbo] \
-  --max-seq 131072 --kv int4 --mode hybrid
+  --max-seq 131072 --kv int8 --mode hybrid
 ```

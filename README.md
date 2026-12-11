@@ -72,7 +72,7 @@ g++ -O2 -std=c++17 tests/test_contracts.cpp -o /tmp/test_contracts && /tmp/test_
 
 ### 2. Launch the OpenAI-Compatible Server (`:8080`)
 ```bash
-# LookAtMyQuant-5.3-13.5GB (default: sweetspot router; also supports turbo | balanced | stock)
+# LookAtMyQuant-5.3-13.5GB (quality-first default: stock router + INT8 KV; override with sweetspot | turbo)
 ./scripts/launch_zako_lamq.sh
 ROUTER_MODE=turbo ./scripts/launch_zako_lamq.sh
 
